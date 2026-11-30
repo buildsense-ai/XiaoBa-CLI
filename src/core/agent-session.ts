@@ -214,6 +214,8 @@ export interface HandleMessageOptions {
   runtimeFeedback?: RuntimeFeedbackInput[];
   /** Pulls user messages that arrived while this session was busy. */
   pendingUserInputProvider?: PendingUserInputProvider;
+  /** Pulls explicit supplemental text admitted into this run by its channel. */
+  taskFollowupProvider?: PendingUserInputProvider;
   transcriptInputIds?: string[];
 }
 
@@ -877,6 +879,7 @@ export class AgentSession {
           || 'callbacks' in callbacksOrOptions
           || 'runtimeFeedback' in callbacksOrOptions
           || 'pendingUserInputProvider' in callbacksOrOptions
+          || 'taskFollowupProvider' in callbacksOrOptions
           || 'transcriptInputIds' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
@@ -900,7 +903,11 @@ export class AgentSession {
           localFileGrants = opts.localFileGrants;
           runtimeFeedbackInputs = opts.runtimeFeedback || [];
           // Queued user goals must reach their own start gate after this task ends.
-          pendingUserInputProvider = this.creditTask?.snapshot.enabled === true ? undefined : opts.pendingUserInputProvider;
+          const queuedInput = this.creditTask?.snapshot.enabled === true ? undefined : opts.pendingUserInputProvider;
+          const followup = opts.taskFollowupProvider;
+          pendingUserInputProvider = followup
+            ? async () => (await followup()) ?? queuedInput?.()
+            : queuedInput;
           transcriptInputIds = opts.transcriptInputIds;
         } else {
           // 旧签名 SessionCallbacks

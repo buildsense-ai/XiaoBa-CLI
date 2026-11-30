@@ -367,6 +367,42 @@ test('credit queued inputs stay queued and each subsequent user goal starts a fr
   assert.notEqual(starts[0].task_id, starts[1].task_id);
 });
 
+for (const allowed of [true, false]) {
+  test(`explicit follow-up ${allowed ? 'uses the current root' : 'expires without entering history'} at the next credit gate`, async t => {
+    const f = await relay(t);
+    f.control.decide = action => action === 'status' && f.calls.length === 1 && !allowed
+      ? { allowed: false, state: 'paused' }
+      : {};
+    const s = session(f.config);
+    let staged = false;
+    let consumed = 0;
+    let rejected = 0;
+    const text = 'append this run constraint';
+    const result = await s.handleMessage('original task', {
+      pendingUserInputProvider: () => assert.fail('ordinary queued input must keep its own admission'),
+      taskFollowupProvider: () => {
+        if (staged) return null;
+        staged = true;
+        return {
+          content: text,
+          onConsumed: () => { consumed++; },
+          onRejected: () => { rejected++; },
+        };
+      },
+    });
+    const starts = f.actions.filter(action => action.action === 'start');
+    assert.equal(starts.length, 1);
+    assert.equal(consumed, allowed ? 1 : 0);
+    assert.equal(rejected, allowed ? 0 : 1);
+    assert.equal(f.calls.length, allowed ? 2 : 1);
+    assert.ok(f.calls.every(call => call.headers['x-catsco-root-task-id'] === starts[0].task_id));
+    assert.equal(f.calls.some(call => JSON.stringify(call.body).includes(text)), allowed);
+    assert.equal(SessionStore.getInstance().loadContext(s.key).some(message => message.content === text), allowed);
+    if (allowed) assert.equal(result.taskOutcome, 'completed');
+    else assert.equal(result.text, '余额不足');
+  });
+}
+
 test('a Wiki-only Relay rejection finishes its own task and leaves the foreground running', async t => {
   const f = await relay(t);
   const root = new CreditTaskRuntime(f.config);

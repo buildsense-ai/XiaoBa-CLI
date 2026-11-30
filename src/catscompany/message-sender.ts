@@ -4,6 +4,7 @@ import * as path from 'path';
 import { Logger } from '../utils/logger';
 import { RuntimePlanSnapshot } from '../core/plan-runtime';
 import type { WikiInjectionDisplay } from '../core/synthetic-observation';
+import { buildTaskControlResultMetadata, type TaskControlResultReceipt } from './task-controls';
 
 const MAX_MSG_LENGTH = 4000;
 
@@ -49,7 +50,10 @@ export function stripInternalAnnotations(text: string): string {
   return out.trim();
 }
 
-type CatsMessageType = 'thinking' | 'tool_use' | 'tool_result' | 'runtime_plan' | 'task_status' | 'text' | 'image' | 'file';
+// `stream_delta` is the transient frame type used for task-control receipts
+// (see task-controls.ts). It is deliberately absent from DURABLE_MESSAGE_TYPES:
+// the server relays it to the requester and never stores it as a chat message.
+type CatsMessageType = 'thinking' | 'tool_use' | 'tool_result' | 'runtime_plan' | 'task_status' | 'stream_delta' | 'text' | 'image' | 'file';
 
 export type ConversationTaskState = 'running' | 'completed' | 'failed' | 'cancelled' | 'stale';
 
@@ -351,6 +355,23 @@ export class MessageSender {
   async sendTaskStatus(topic: string, status: ConversationTaskStatusInput): Promise<void> {
     await this.send(topic, 'task_status', status);
     Logger.info(`Task status 已发送: topic=${topic}, state=${status.state}, run=${status.run_id}`);
+  }
+
+  /**
+   * Publishes the outcome of one run-scoped task control (stop / follow-up).
+   *
+   * The frame is transient by protocol and belongs to one requester, so this
+   * deliberately stays on the WebSocket instead of going through `send()`: the
+   * HTTP fallback would create a durable conversation message out of a control
+   * receipt that is only meaningful to the client that asked for it.
+   */
+  async sendTaskControlResult(topic: string, receipt: TaskControlResultReceipt): Promise<void> {
+    await this.bot.sendStructuredMessage({
+      topic_id: topic,
+      type: 'stream_delta',
+      content: '',
+      metadata: buildTaskControlResultMetadata(receipt),
+    });
   }
 
   async sendText(topic: string, text: string, options?: { replyTo?: number; metadata?: Record<string, unknown> }): Promise<number> {

@@ -10,6 +10,7 @@ import { Logger } from '../utils/logger';
 import { catsCoDomainFamily, catsCoEndpointCandidates, catsCoUrlForFamily, orderCatsCoCandidatesWithCoolOff, siblingCatsCoUrl, type CatsCoDomainFamily, type CatsCoFamilyCoolOff } from '../utils/catsco-domains';
 import { uploadCatsLocalFile, type UploadResult } from './upload';
 import type { CatsGroupRosterMember } from './types';
+import { TASK_CONTROL_CAPABILITY } from './task-controls';
 import { normalizeSessionForkControl, type CatsSessionForkCompletion, type CatsSessionForkStatus } from './session-fork';
 export type { CatsSessionForkControl, CatsSessionForkCompletion, CatsSessionForkStatus } from './session-fork';
 
@@ -318,7 +319,10 @@ const CATSCOMPANY_PROTOCOL_VERSION = '0.1.0';
 const CATSCOMPANY_CLIENT_UA = 'CatsCo/1.0';
 // This is an additive handshake capability, not a server protocol version. A
 // server that does not recognize it simply ignores the field.
-const CATSCOMPANY_RUNTIME_CAPABILITIES = ['device-targets.v1', 'group-device-share.v1'];
+// `task-control.v1` is what lets the server deliver a run-scoped stop or
+// follow-up frame to this connection at all; without it the button reports
+// "Agent upgrade required" instead of silently doing nothing.
+const CATSCOMPANY_RUNTIME_CAPABILITIES = ['device-targets.v1', 'group-device-share.v1', TASK_CONTROL_CAPABILITY];
 const DEFAULT_WS_CONNECT_TIMEOUT_MS = 20_000;
 const DEFAULT_WS_READY_TIMEOUT_MS = 20_000;
 const DEFAULT_RECONNECT_BASE_DELAY_MS = 1_000;

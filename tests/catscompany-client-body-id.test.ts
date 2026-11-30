@@ -5,6 +5,8 @@ import { createServer as createNetServer, type Server as NetServer, type Socket 
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 import { CatsClient, type CatsDeviceRpcMessage } from '../src/catscompany/client';
+import { MessageSender } from '../src/catscompany/message-sender';
+import { parseTaskControlCommand } from '../src/catscompany/task-controls';
 
 describe('CatsCompany client body identity', () => {
   const servers: WebSocketServer[] = [];
@@ -102,7 +104,64 @@ describe('CatsCompany client body identity', () => {
     assert.equal(headers['x-catsco-body-id'], 'body-test');
     assert.equal(headers['x-catsco-installation-id'], 'install-test');
     assert.equal(headers['x-catsco-runtime-credential'], 'runtime-credential-test');
-    assert.deepEqual(hello.hi.runtime_capabilities, ['device-targets.v1', 'group-device-share.v1']);
+    // `task-control.v1` gates the transient run-scoped stop/follow-up frames.
+    assert.deepEqual(
+      hello.hi.runtime_capabilities,
+      ['device-targets.v1', 'group-device-share.v1', 'task-control.v1'],
+    );
+  });
+
+  test('receives a transient task control and sends a matching WebSocket receipt', async t => {
+    clearIdentityEnv();
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    servers.push(server);
+    await new Promise<void>(resolve => server.once('listening', resolve));
+    const topic = 'p2p_7_42';
+    const command = { control: 'stop_task', run_id: 'run-a', stream_id: 'request-a', target_bot_uid: 42 };
+    const publication = new Promise<any>(resolve => {
+      server.once('connection', socket => {
+        socket.on('message', payload => {
+          const message = JSON.parse(payload.toString());
+          if (message.hi) {
+            socket.send(JSON.stringify({ ctrl: { code: 200, params: { build: 'catscompany', uid: 42, name: 'Bot' } } }));
+            socket.send(JSON.stringify({ data: {
+              topic, from: 'usr7', type: 'stream_delta', content: '', seq: 0,
+              metadata: { ...command, stream_event: 'task_control' },
+            } }));
+          } else if (message.pub) {
+            resolve(message.pub);
+            socket.send(JSON.stringify({ ctrl: { id: message.pub.id, code: 200 } }));
+          }
+        });
+      });
+    });
+    const client = new CatsClient({
+      serverUrl: `ws://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      apiKey: 'cc-test-key', botUid: '42', bodyId: 'body-test', installationId: 'install-test',
+    });
+    t.after(() => client.disconnect());
+    client.on('error', () => undefined);
+    const delivery = new Promise<Parameters<typeof parseTaskControlCommand>[0] & {
+      seq: number; text: string; senderId: string;
+    }>(resolve => client.once('message', resolve));
+    client.connect();
+    const frame = await withTimeout(delivery);
+    const parsed = parseTaskControlCommand(frame);
+    assert.ok(parsed);
+    assert.equal(frame.seq, 0);
+    assert.equal(frame.text, '');
+    assert.equal(parsed.control, 'stop_task');
+    await new MessageSender(client).sendTaskControlResult(topic, {
+      streamId: parsed.streamId, runId: parsed.runId, requesterUid: frame.senderId, result: 'accepted',
+    });
+    const pub = await withTimeout(publication);
+    assert.equal(pub.topic, topic);
+    assert.equal(pub.type, 'stream_delta');
+    assert.equal(pub.content, '');
+    const { client_msg_id: _, ...metadata } = pub.metadata;
+    assert.deepEqual(metadata, {
+      control: 'task_control_result', run_id: 'run-a', stream_id: 'request-a', requester_uid: 7, result: 'accepted',
+    });
   });
 
   test('does not send the privileged Runtime header when no credential is configured', async () => {
