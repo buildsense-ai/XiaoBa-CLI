@@ -516,11 +516,25 @@ jobs:
           upload_source_file() {
             local source_file="$1"
             local target_key="$2"
+            local attempt
 
-            aws s3 cp "$source_file" "s3://${TOS_SOURCE_BUCKET}/$target_key" \
-              --endpoint-url "$SOURCE_ENDPOINT_URL" \
-              --cache-control "$IMMUTABLE_CACHE_CONTROL" \
-              --only-show-errors
+            # The Hong Kong source bucket occasionally accepts the whole body and
+            # then never answers, which fails the release on a single PUT. Retry
+            # with a short read timeout so a stalled attempt fails fast instead
+            # of hanging the job; re-uploading the same key is idempotent.
+            for attempt in 1 2 3 4 5; do
+              if aws s3 cp "$source_file" "s3://${TOS_SOURCE_BUCKET}/$target_key" \
+                --endpoint-url "$SOURCE_ENDPOINT_URL" \
+                --cache-control "$IMMUTABLE_CACHE_CONTROL" \
+                --only-show-errors \
+                --cli-read-timeout 180 \
+                --cli-connect-timeout 30; then
+                return 0
+              fi
+              echo "::warning::upload attempt ${attempt} failed for ${source_file}"
+              sleep $((attempt * 15))
+            done
+            return 1
           }
 
           target_key_for_file() {
@@ -836,11 +850,21 @@ jobs:
             local target_key="$2"
             [ -f "$source_file" ] || return 0
 
-            aws s3 cp "$source_file" "s3://${TOS_TARGET_BUCKET}/$target_key" \
-              --endpoint-url "$TARGET_ENDPOINT_URL" \
-              --acl public-read \
-              --cache-control "$METADATA_CACHE_CONTROL" \
-              --only-show-errors
+            local attempt
+            for attempt in 1 2 3 4 5; do
+              if aws s3 cp "$source_file" "s3://${TOS_TARGET_BUCKET}/$target_key" \
+                --endpoint-url "$TARGET_ENDPOINT_URL" \
+                --acl public-read \
+                --cache-control "$METADATA_CACHE_CONTROL" \
+                --only-show-errors \
+                --cli-read-timeout 120 \
+                --cli-connect-timeout 30; then
+                return 0
+              fi
+              echo "::warning::metadata upload attempt ${attempt} failed for ${source_file}"
+              sleep $((attempt * 10))
+            done
+            return 1
           }
 
           upload_metadata_file release-mac/x64/latest-mac.yml update/macos-x64/latest-mac.yml
