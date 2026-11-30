@@ -165,6 +165,10 @@ export interface PendingUserInput {
   transcriptInputIds?: string[];
   /** Restore a dequeued batch when cancellation wins the asynchronous handoff. */
   onRejected?: () => void;
+  /** Rechecks a run-scoped input after the next model step passes its credit gate. */
+  canConsume?: () => boolean;
+  /** Runs after a gated input is added to the model context. */
+  onConsumed?: () => void;
   currentUserApprovalInputs?: CurrentUserApprovalInput[] | null;
   /** Replaces the current turn's short-lived Artifact context ref when present, including explicit undefined. */
   artifactContextRef?: string;
@@ -323,6 +327,7 @@ export class ConversationRunner {
   private maxTurns?: number;
   private sessionLabel: string;
   private pendingUserInputProvider?: PendingUserInputProvider;
+  private stagedPendingInput?: PendingUserInput;
   private readonly onTranscript?: (event: SessionTranscriptEvent) => { event_id: string; timestamp: string } | void;
   private promptTraceLogger: PromptTraceLogger;
   private cacheTraceSink?: CacheTraceSink;
@@ -433,6 +438,8 @@ export class ConversationRunner {
       lease.stop();
       clearInterval(timer);
       this.deviceGrantLease = undefined;
+      this.stagedPendingInput?.onRejected?.();
+      this.stagedPendingInput = undefined;
     }
   }
 
@@ -487,6 +494,13 @@ export class ConversationRunner {
           messages,
           newMessages,
         };
+      }
+      if (this.toolExecutionContext?.abortSignal?.aborted || this.shouldContinue?.() === false) break;
+      const staged = this.stagedPendingInput;
+      this.stagedPendingInput = undefined;
+      if (staged) {
+        if (staged.canConsume?.() === false) staged.onRejected?.();
+        else this.commitPendingUserInput(staged, messages, newMessages, turns);
       }
       this.injectSyntheticObservations(messages, turns, newMessages, pendingWiki);
       const manualCreditResume = isManualCreditResume(this.toolExecutionContext?.sessionId);
@@ -1000,6 +1014,23 @@ export class ConversationRunner {
 
     const pending = await this.pendingUserInputProvider();
     if (!pending) return false;
+    if (isPendingUserInput(pending) && pending.onConsumed) {
+      if (this.shouldContinue?.() === false || this.toolExecutionContext?.abortSignal?.aborted) {
+        pending.onRejected?.();
+        return false;
+      }
+      this.stagedPendingInput = pending;
+      return true;
+    }
+    return this.commitPendingUserInput(pending, messages, newMessages, turns);
+  }
+
+  private commitPendingUserInput(
+    pending: string | ContentBlock[] | PendingUserInput,
+    messages: Message[],
+    newMessages: Message[],
+    turns: number,
+  ): boolean {
     const inputIds = isPendingUserInput(pending) ? pending.transcriptInputIds || [] : [];
     const content = isPendingUserInput(pending) ? pending.content : pending;
     if (!inputIds.length) {
@@ -1092,6 +1123,10 @@ export class ConversationRunner {
     };
     messages.push(userMessage);
     newMessages.push(userMessage);
+    if (isPendingUserInput(pending) && pending.onConsumed) {
+      pending.onConsumed();
+      return true;
+    }
 
     const preview = typeof content === 'string'
       ? content

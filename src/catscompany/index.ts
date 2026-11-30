@@ -113,6 +113,15 @@ import { formatSpeakerLabel } from './speaker-label';
 import { mergeQueuedMessageContents } from './queued-message-merge';
 import { BotCallReplyTracker } from './bot-call-reply-tracker';
 import {
+  isTaskControlMessage,
+  parseTaskControlCommand,
+  TASK_FOLLOWUP_MAX_BYTES,
+  TASK_FOLLOWUP_TTL_MS,
+  type TaskControlCommand,
+  type TaskControlOutcome,
+  type TaskControlResultReceipt,
+} from './task-controls';
+import {
   buildServiceRunReceiptPrompt,
   serviceRunReceiptRouter,
   type ServiceRunReceipt,
@@ -228,6 +237,43 @@ interface ActiveConversationTask {
    * gone by the time shutdown runs.
    */
   deviceContext?: InterruptedTurnDeviceContext;
+  /**
+   * Normalized uid of the human who started this run.
+   *
+   * A follow-up is only ever the continuation of the same person's episode, so
+   * the control path compares the authenticated sender against this and not
+   * against whatever the session key happens to encode.
+   */
+  originatingSenderId?: string;
+  /** Platform tool dispatch: another Agent is waiting, so this is not a human episode. */
+  dispatchedAsTool?: boolean;
+  /** A run-scoped stop was accepted; the run's own unwind publishes the terminal. */
+  stopRequested?: { requestId: string; receivedAt: number };
+}
+/**
+ * One bounded, run-scoped follow-up waiting inside the active turn.
+ *
+ * Kept out of `messageQueue` on purpose: the ordinary queue is drained into a
+ * separate turn with its own scope and admission rules, while this text belongs
+ * to the run the user pressed the button on and must reach that run's next model
+ * boundary (or expire with it).
+ */
+interface TaskControlFollowUp {
+  sessionKey: string;
+  runId: string;
+  streamId: string;
+  /** Normalized requester uid, so the result reaches the person who asked. */
+  requesterUid: string;
+  topic: string;
+  text: string;
+  transcriptInputId: string;
+  createdAt: number;
+  expiresAt: number;
+  /** Taken by the runner once; a second hand-off would duplicate the text. */
+  taken: boolean;
+  /** A receipt has been sent (or the record was dropped); never taken twice. */
+  settled: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 type DeviceCallGuard = (target: InterruptedTurnRemoteTarget, toolName: string, grant?: ScopedDeviceGrant) =>
@@ -283,6 +329,13 @@ const DEVICE_REGISTRATION_REFRESH_MS = 120_000;
 const DEVICE_RPC_DEFAULT_TTL_MS = 60_000;
 const ARTIFACT_TASK_RECEIPT_TTL_MS = 24 * 60 * 60 * 1_000;
 const ARTIFACT_TASK_RECEIPT_MAX_ENTRIES = 4_096;
+/**
+ * How many ended runs stay recognizable. A control that arrives after its run
+ * finished (the common stop/answer race) must answer `expired` rather than
+ * `rejected` -- "there was nothing left to stop" and "that run was never yours"
+ * are different answers, and only a bounded window of run ids can tell them apart.
+ */
+const TASK_CONTROL_RETIRED_RUN_LIMIT = 256;
 
 /**
  * Auto-resume bounds for turns killed mid-flight. The window keeps a restart
@@ -662,6 +715,16 @@ export class CatsCompanyBot {
   private taskStatusRetryDelaysMs = [1_000, 3_000];
   /** Tracks the visible user turn for cancellation and retry handling. */
   private activeConversationTasks = new Map<string, ActiveConversationTask>();
+  /**
+   * At most one run-scoped follow-up per session, and it only ever belongs to
+   * the run named on the control. This is deliberately not `messageQueue`: the
+   * ordinary queue starts a separate turn with its own scope/admission, while
+   * this text must stay inside the episode the user pressed the button on.
+   */
+  private taskControlFollowUps = new Map<string, TaskControlFollowUp>();
+  /** Ended run ids, so a late control can answer `expired` instead of `rejected`. */
+  private retiredRunIDs = new Set<string>();
+  private retiredRunOrder: string[] = [];
   /** Bounds one-shot Artifact task receipts so server recovery can safely replay a turn. */
   private artifactTaskReceipts = new Map<string, number>();
   /**
@@ -2111,6 +2174,15 @@ export class CatsCompanyBot {
   }
 
   private async onMessage(ctx: MessageContext): Promise<void> {
+    // Run-scoped task controls are transient signals, not chat: seq 0, empty
+    // content, and no legitimate read of anything except the run they name.
+    // They are answered here, before the bot-call channel note, the self-sender
+    // filter, the envelope reconstruction, queueing and turn admission -- a
+    // control must never be able to start, join or pollute a model turn.
+    if (isTaskControlMessage(ctx)) {
+      await this.handleTaskControlMessage(ctx);
+      return;
+    }
     // 平台代调用方写进来的 prompt（`catsco_bot_call` + `catsco_caller_uid` 等于自己是
     // 「平台在拿我当工具通道」的确凿信号）。这条消息本身按「自己发的」忽略，但会话要
     // 记下来：之后目标 bot 在这个会话里的进度/答复都不是给我的新任务。
@@ -2603,7 +2675,13 @@ export class CatsCompanyBot {
           // destroy() even when a pre-turn await resumed afterwards.
           return;
         }
-        const captureTarget = captureInterruptedDeviceTarget(task);
+        const activeTask = task;
+        // Attribution for run-scoped controls: a follow-up belongs to the person
+        // who started this run, and a platform tool dispatch is not a human
+        // episode at all.
+        activeTask.originatingSenderId = normalizeCatsUid(msg.senderId);
+        activeTask.dispatchedAsTool = msg.envelope?.dispatchedAsTool === true;
+        const captureTarget = captureInterruptedDeviceTarget(activeTask);
         const result = await session.handleMessage(userMessage, {
           transcriptInputIds,
           channel,
@@ -2625,12 +2703,9 @@ export class CatsCompanyBot {
           thinToolRpc: this.maybeBuildThinToolRpcTransport(captureTarget),
           localFileGrants,
           runtimeFeedback,
+          taskFollowupProvider: () => this.takeTaskControlFollowUp(key, activeTask.runID),
           pendingUserInputProvider: () => this.consumeQueuedUserInput(
-            key,
-            msg.executionScope,
-            entryClearGeneration,
-            msg.artifactTaskRef,
-            entryStopGeneration,
+            key, msg.executionScope, entryClearGeneration, msg.artifactTaskRef, entryStopGeneration,
           ),
           callbacks: this.buildSessionCallbacks(msg.topic, {
             sessionKey: key,
@@ -2871,6 +2946,19 @@ export class CatsCompanyBot {
     const tasks = this.activeConversationTasks ??= new Map<string, ActiveConversationTask>();
     if (tasks.get(sessionKey) === task) {
       tasks.delete(sessionKey);
+    }
+    // A control that arrives after this run ends (the classic stop/answer race)
+    // must answer `expired`, so the id stays recognizable for a bounded window.
+    this.rememberRetiredRun(task.runID);
+    // A follow-up that never reached the model boundary dies with its run. This
+    // is the primary bound on task-scoped pending text: it survives exactly as
+    // long as the episode the user pressed the button on.
+    this.expireTaskControlFollowUpForRun(sessionKey, task.runID, 'run_finished');
+    if (task.stopRequested) {
+      Logger.info(
+        `[${sessionKey}] 任务控制 stop 已退出: run=${task.runID}, request=${task.stopRequested.requestId}, `
+        + `state=${status.state}, elapsedMs=${Date.now() - task.stopRequested.receivedAt}`,
+      );
     }
     this.enqueueConversationTaskStatus(task, status);
   }
@@ -4554,6 +4642,339 @@ export class CatsCompanyBot {
     Logger.info(`[${key}] 收到 CatsCompany 取消事件，已请求中断当前回合`);
   }
 
+  /**
+   * Resolves one transient task control against the run it names.
+   *
+   * Everything here is run-scoped. The run id identifies the work, so the
+   * active task's own session key is used instead of rebuilding a DM key from
+   * the frame: a group topic, a tool-dispatched turn and an auto-resume all
+   * derive different keys, and a rebuilt key could address another session.
+   */
+  private async handleTaskControlMessage(ctx: MessageContext): Promise<void> {
+    const command = parseTaskControlCommand(ctx);
+    // Not a well-formed command: the server rejects these before delivery, and a
+    // frame without a run/request id cannot be matched or answered.
+    if (!command) return;
+    const requesterUid = normalizeCatsUid(ctx.senderId);
+    const reply = (result: TaskControlOutcome) => this.publishTaskControlResult(ctx.topic, {
+      streamId: command.streamId,
+      runId: command.runId,
+      requesterUid,
+      result,
+    });
+    // Shutdown: no receipt can be delivered and no run survives this process.
+    if (this.shuttingDown) return;
+    const selfUid = normalizeCatsUid(this.botUid);
+    if (!selfUid || !command.targetBotUid || normalizeCatsUid(command.targetBotUid) !== selfUid) {
+      // Addressed to another Agent sharing the link: not this bot's answer to give.
+      Logger.warning(
+        `[CatsCompany] 忽略非本机 bot 的任务控制: control=${command.control}, run=${command.runId}, `
+        + `request=${command.streamId}, target=${command.targetBotUid || '-'}, self=${selfUid || '-'}`,
+      );
+      return;
+    }
+    // Only an authenticated human sender may act on a run; the server enforces
+    // the same rule and sends that account as the frame's sender.
+    if (!requesterUid || requesterUid === selfUid) {
+      Logger.warning(
+        `[CatsCompany] 忽略缺少可信请求人的任务控制: run=${command.runId}, request=${command.streamId}`,
+      );
+      return;
+    }
+
+    const active = this.findActiveConversationTaskByRun(command.runId);
+    if (!active) {
+      // A run that already ended answers 'expired' (the press raced the answer);
+      // an unknown run id answers 'rejected'.
+      const expired = (this.retiredRunIDs ??= new Set<string>()).has(command.runId);
+      Logger.info(
+        `[CatsCompany] 任务控制未命中活动任务: control=${command.control}, run=${command.runId}, `
+        + `request=${command.streamId}, result=${expired ? 'expired' : 'rejected'}`,
+      );
+      await reply(expired ? 'expired' : 'rejected');
+      return;
+    }
+
+    const { sessionKey, task } = active;
+    if (task.topic !== ctx.topic) {
+      // The run id is unique per turn: a frame whose topic disagrees with the run
+      // it names is misrouted or forged and must not touch that run.
+      Logger.warning(
+        `[${sessionKey}] 任务控制与目标运行不匹配: control=${command.control}, run=${command.runId}, `
+        + `request=${command.streamId}, topic=${ctx.topic || '-'}, runTopic=${task.topic || '-'}`,
+      );
+      await reply('rejected');
+      return;
+    }
+
+    if (command.control === 'stop_task') {
+      const accepted = this.acceptTaskControlStop(sessionKey, task, command);
+      Logger.info(
+        `[${sessionKey}] 任务控制 stop: run=${command.runId}, request=${command.streamId}, `
+        + `result=${accepted ? 'accepted' : 'rejected'}`,
+      );
+      await reply(accepted ? 'accepted' : 'rejected');
+      return;
+    }
+
+    const rejection = this.taskControlFollowUpRejection(sessionKey, task, command, requesterUid);
+    if (rejection) {
+      Logger.info(
+        `[${sessionKey}] 任务控制 follow-up 被拒绝: run=${command.runId}, request=${command.streamId}, `
+        + `reason=${rejection}`,
+      );
+      await reply('rejected');
+      return;
+    }
+    this.queueTaskControlFollowUp(sessionKey, task, command, requesterUid, ctx.topic);
+    Logger.info(
+      `[${sessionKey}] 任务控制 follow-up 已受理: run=${command.runId}, request=${command.streamId}, `
+      + `chars=${command.followupText?.length ?? 0}, ttlMs=${TASK_FOLLOWUP_TTL_MS}`,
+    );
+    await reply('accepted');
+  }
+
+  /** Looks up the active run by id; run ids are minted per turn and never reused. */
+  private findActiveConversationTaskByRun(
+    runId: string,
+  ): { sessionKey: string; task: ActiveConversationTask } | undefined {
+    const tasks = this.activeConversationTasks;
+    if (!tasks || !runId) return undefined;
+    for (const [sessionKey, task] of tasks) {
+      if (task.runID === runId && !task.finished) return { sessionKey, task };
+    }
+    return undefined;
+  }
+
+  /**
+   * Accepts a stop for exactly one run.
+   *
+   * The terminal `cancelled` is deliberately NOT published here. The run's own
+   * unwind owns it: when the turn returns it sees a stale stop generation, drops
+   * the reply and publishes cancelled for that run. Publishing now would claim
+   * the work had ended while the model or a tool was still running, and the real
+   * terminal would then race it (or never arrive if the run hung).
+   */
+  private acceptTaskControlStop(
+    sessionKey: string,
+    task: ActiveConversationTask,
+    command: TaskControlCommand,
+  ): boolean {
+    if (this.shuttingDown || task.finished) return false;
+    if (task.stopRequested) return true;
+    const startedAt = Date.now();
+    task.stopRequested = { requestId: command.streamId, receivedAt: startedAt };
+    const stopGeneration = this.bumpSessionStopGeneration(sessionKey);
+    // Ordinary user messages still own their next turn. Drop runtime feedback
+    // for the stopped run and carry independent messages across the stop fence.
+    const queuedUserMessages = (this.messageQueue?.get(sessionKey) ?? [])
+      .filter(item => item.source === 'user' && (item.stopGeneration ?? stopGeneration - 1) === stopGeneration - 1);
+    if (queuedUserMessages.length) {
+      this.messageQueue.set(sessionKey, queuedUserMessages.map(item => ({ ...item, stopGeneration })));
+    } else {
+      this.messageQueue?.delete(sessionKey);
+    }
+    this.expireTaskControlFollowUpForRun(sessionKey, task.runID, 'stop_accepted');
+    const completionBatch = this.subAgentCompletionBatches?.get(sessionKey);
+    if (completionBatch?.timer) clearTimeout(completionBatch.timer);
+    this.subAgentCompletionBatches?.delete(sessionKey);
+    // A stopped run is the user's decision, so it must never be auto-resumed.
+    try {
+      stopResumingInterruptedTurn(sessionKey);
+    } catch (error: any) {
+      Logger.warning(`[${sessionKey}] 任务控制 stop 清除中断标记失败: ${error?.message || error}`);
+    }
+    const session = (this.sessionManager as any)?.get?.(sessionKey) ?? null;
+    session?.requestInterrupt?.({ keepMemory: true });
+    Logger.info(
+      `[${sessionKey}] 任务控制 stop 已接受: run=${task.runID}, request=${command.streamId}, `
+      + `generation=${stopGeneration}, sessionBusy=${session?.isBusy?.() === true}, `
+      + `elapsedMs=${Date.now() - startedAt}`,
+    );
+    return true;
+  }
+
+  /**
+   * Why a follow-up may not join this run, or undefined when it may.
+   *
+   * Each rejection is a boundary the text must not cross: another person's
+   * episode, an Artifact task's one-shot context, a platform tool dispatch, a
+   * bot-call channel, a run that is already stopping, or an internal (non-user)
+   * turn sitting ahead in the queue.
+   */
+  private taskControlFollowUpRejection(
+    sessionKey: string,
+    task: ActiveConversationTask,
+    command: TaskControlCommand,
+    requesterUid: string,
+  ): string | undefined {
+    const text = String(command.followupText ?? '').trim();
+    if (!text) return 'empty_text';
+    if (Buffer.byteLength(text, 'utf8') > TASK_FOLLOWUP_MAX_BYTES) return 'text_too_long';
+    if (task.stopRequested) return 'stop_in_progress';
+    // A follow-up continues the same person's episode; it never injects someone
+    // else's input into it.
+    if (!task.originatingSenderId || task.originatingSenderId !== requesterUid) return 'sender_mismatch';
+    if (task.artifactTaskRef) return 'artifact_task';
+    if (task.dispatchedAsTool) return 'dispatched_as_tool';
+    if (defaultBotCallWindow.isInCall(task.topic)) return 'bot_call_channel';
+    const existing = this.taskControlFollowUps?.get(sessionKey);
+    if (existing && !existing.settled) return 'already_pending';
+    const queue = this.messageQueue?.get(sessionKey) || [];
+    if (queue.some(item => item.source !== 'user' || item.artifactTaskRef || item.nativeFeishuContext)) {
+      return 'queue_boundary';
+    }
+    return undefined;
+  }
+
+  private queueTaskControlFollowUp(
+    sessionKey: string,
+    task: ActiveConversationTask,
+    command: TaskControlCommand,
+    requesterUid: string,
+    topic: string,
+  ): void {
+    // Trimmed once, at admission, so what the runner later receives is exactly
+    // the text that was measured against the limit.
+    const text = String(command.followupText ?? '').trim();
+    const now = Date.now();
+    const followUp: TaskControlFollowUp = {
+      sessionKey,
+      runId: task.runID,
+      streamId: command.streamId,
+      requesterUid,
+      topic,
+      text,
+      transcriptInputId: randomUUID(),
+      createdAt: now,
+      expiresAt: now + TASK_FOLLOWUP_TTL_MS,
+      taken: false,
+      settled: false,
+    };
+    const timer = setTimeout(
+      () => this.expireTaskControlFollowUp(followUp, 'ttl'),
+      TASK_FOLLOWUP_TTL_MS,
+    );
+    timer.unref?.();
+    followUp.timer = timer;
+    const followUps = this.taskControlFollowUps ??= new Map<string, TaskControlFollowUp>();
+    followUps.set(sessionKey, followUp);
+  }
+
+  /**
+   * Hands the pending follow-up to the runner when it belongs to this run.
+   *
+   * Callers use this *before* the ordinary queue consumer, which is exactly the
+   * precedence the contract asks for: explicit task-scoped text first, queued
+   * messages second. The input carries text only, so a follow-up can never
+   * introduce a new execution scope, grant, route or approval input.
+   */
+  private takeTaskControlFollowUp(sessionKey: string, runId: string): PendingUserInput | null {
+    if (this.shuttingDown) return null;
+    const followUp = this.taskControlFollowUps?.get(sessionKey);
+    if (!followUp || followUp.settled || followUp.taken || followUp.runId !== runId) return null;
+    if (Date.now() >= followUp.expiresAt) {
+      this.expireTaskControlFollowUp(followUp, 'expired_before_handoff');
+      return null;
+    }
+    followUp.taken = true;
+    return {
+      content: followUp.text,
+      transcriptInputIds: [followUp.transcriptInputId],
+      // 'consumed' is only truthful once the runner released the text to the
+      // model boundary with its credit gate already passed (see onConsumed).
+      canConsume: () => !followUp.settled && Date.now() < followUp.expiresAt,
+      onConsumed: () => this.markTaskControlFollowUpConsumed(followUp),
+      onRejected: () => this.expireTaskControlFollowUp(followUp, 'handoff_cancelled'),
+    };
+  }
+
+  private markTaskControlFollowUpConsumed(followUp: TaskControlFollowUp): void {
+    if (followUp.settled) return;
+    this.settleTaskControlFollowUp(followUp);
+    Logger.info(
+      `[${followUp.sessionKey}] 任务控制 follow-up 已进入模型上下文: run=${followUp.runId}, `
+      + `request=${followUp.streamId}, pendingMs=${Date.now() - followUp.createdAt}`,
+    );
+    void this.publishTaskControlResult(followUp.topic, {
+      streamId: followUp.streamId,
+      runId: followUp.runId,
+      requesterUid: followUp.requesterUid,
+      result: 'consumed',
+    });
+  }
+
+  // Drops one follow-up and reports it as expired. The text never reaches a log:
+  // only the ids, the reason, and how long it waited.
+  private expireTaskControlFollowUp(followUp: TaskControlFollowUp, reason: string): void {
+    if (followUp.settled) return;
+    this.settleTaskControlFollowUp(followUp);
+    Logger.info(
+      `[${followUp.sessionKey}] 任务控制 follow-up 已过期: run=${followUp.runId}, `
+      + `request=${followUp.streamId}, reason=${reason}, pendingMs=${Date.now() - followUp.createdAt}`,
+    );
+    void this.publishTaskControlResult(followUp.topic, {
+      streamId: followUp.streamId,
+      runId: followUp.runId,
+      requesterUid: followUp.requesterUid,
+      result: 'expired',
+    });
+  }
+
+  /** Marks the record terminal and forgets it. Safe to call more than once. */
+  private settleTaskControlFollowUp(followUp: TaskControlFollowUp): void {
+    followUp.settled = true;
+    if (followUp.timer) clearTimeout(followUp.timer);
+    followUp.timer = undefined;
+    const followUps = this.taskControlFollowUps;
+    if (followUps?.get(followUp.sessionKey) === followUp) followUps.delete(followUp.sessionKey);
+  }
+
+  /** Expires the follow-up that belongs to one run, if any. */
+  private expireTaskControlFollowUpForRun(sessionKey: string, runId: string, reason: string): void {
+    const followUp = this.taskControlFollowUps?.get(sessionKey);
+    if (!followUp || followUp.runId !== runId) return;
+    this.expireTaskControlFollowUp(followUp, reason);
+  }
+
+  /**
+   * Best-effort receipt for one control. It is a UI signal, so a failed send is
+   * logged (without the text) and never retried into the reply path.
+   */
+  private async publishTaskControlResult(
+    topic: string,
+    receipt: TaskControlResultReceipt,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      await this.sender.sendTaskControlResult(topic, receipt);
+      Logger.info(
+        `[CatsCompany] 任务控制结果已上报: run=${receipt.runId}, request=${receipt.streamId}, `
+        + `result=${receipt.result}, elapsedMs=${Date.now() - startedAt}`,
+      );
+    } catch (error: any) {
+      Logger.warning(
+        `[CatsCompany] 任务控制结果上报失败: run=${receipt.runId}, request=${receipt.streamId}, `
+        + `result=${receipt.result}, elapsedMs=${Date.now() - startedAt}: ${error?.message || error}`,
+      );
+    }
+  }
+
+  /** Bounded record of ended runs, so a late control can answer `expired`. */
+  private rememberRetiredRun(runId: string): void {
+    if (!runId) return;
+    const set = this.retiredRunIDs ??= new Set<string>();
+    const order = this.retiredRunOrder ??= [];
+    if (!set.has(runId)) {
+      order.push(runId);
+      set.add(runId);
+    }
+    while (order.length > TASK_CONTROL_RETIRED_RUN_LIMIT) {
+      const oldest = order.shift();
+      if (oldest) set.delete(oldest);
+    }
+  }
+
   private startTypingHeartbeat(topic: string, intervalMs = TYPING_HEARTBEAT_INTERVAL_MS): () => void {
     let stopped = false;
     const send = () => {
@@ -4692,8 +5113,14 @@ export class CatsCompanyBot {
             msg.deviceContext,
           );
           if (!task) return;
+          // Attribution for run-scoped controls; a queued tool dispatch keeps the
+          // dispatch marker so it can never receive a human follow-up.
+          task.originatingSenderId = normalizeCatsUid(msg.senderId);
+          task.dispatchedAsTool = msg.dispatchedAsTool === true;
+          Logger.info(`[${sessionKey}] 队列任务已启动: run=${task.runID}, queueWaitMs=${Date.now() - msg.receivedAt}`);
         }
-        const captureTarget = captureInterruptedDeviceTarget(task);
+        const activeTask = task;
+        const captureTarget = captureInterruptedDeviceTarget(activeTask);
         const result = msg.source !== 'user'
           ? await session.handleRuntimeObservation(msg.userMessage as string, {
             channel,
@@ -4730,12 +5157,9 @@ export class CatsCompanyBot {
             thinToolRpc: this.maybeBuildThinToolRpcTransport(captureTarget),
             runtimeFeedback: msg.runtimeFeedback,
             localFileGrants: msg.localFileGrants,
+            taskFollowupProvider: activeTask ? () => this.takeTaskControlFollowUp(sessionKey, activeTask.runID) : undefined,
             pendingUserInputProvider: () => this.consumeQueuedUserInput(
-              sessionKey,
-              msg.executionScope,
-              clearGeneration,
-              msg.artifactTaskRef,
-              stopGeneration,
+              sessionKey, msg.executionScope, clearGeneration, msg.artifactTaskRef, stopGeneration,
             ),
             callbacks: this.buildSessionCallbacks(msg.topic, {
               sessionKey,
