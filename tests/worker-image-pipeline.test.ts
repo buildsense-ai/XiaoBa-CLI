@@ -874,7 +874,9 @@ if ($failure -notmatch 'permission denied') {
     assert.match(workflow, /artifact upload start: bytes=/);
     assert.match(workflow, /artifact upload complete: seconds=/);
     assert.match(workflow, /cross-region replication complete: seconds=/);
-    assert.match(workflow, /-threshold=52428800 -p=8 -ps=16777216/);
+    assert.match(workflow, /multipart_options=\(-p=8 -ps=16777216\)/);
+    assert.match(workflow, /if \[\[ "\$WORKER_DEPLOYMENT_PROFILE" == public_ip \]\]; then\s+multipart_options=\(-p=3 -ps=8388608\)/);
+    assert.match(workflow, /-threshold=52428800 "\$\{multipart_options\[@\]\}"/);
     assert.match(workflow, /tosutil presign/);
     assert.match(workflow, /method: "PUT"/);
     assert.match(workflow, /TOS SDK did not return a valid presigned PUT URL/);

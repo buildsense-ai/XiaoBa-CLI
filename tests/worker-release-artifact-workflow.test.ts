@@ -52,7 +52,7 @@ test('desktop releases are pruned only after publication with bounded retention'
       < releaseJob.indexOf('Prune old desktop releases in both TOS buckets'),
     'release checkout must run before the retention planner',
   );
-  assert.match(releaseWorkflow, /group: desktop-release-\$\{\{ github\.ref \}\}/);
+  assert.match(releaseWorkflow, /group: desktop-release-\$\{\{ inputs\.release_tag \|\| github\.ref_name \}\}/);
   assert.match(releaseWorkflow, /- name: Publish GitHub Release[\s\S]*?- name: Prune old desktop releases in both TOS buckets/);
   assert.match(releaseWorkflow, /--keep-versions 2/);
   assert.match(releaseWorkflow, /--min-age-days 30/);
