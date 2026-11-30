@@ -11,7 +11,7 @@ import type {
 } from '../types/session-identity';
 import type { TargetRoute, TargetRoutes, GroupRosterEntry } from '../types/tool';
 import { parseSessionKeyV2 } from './session-router';
-import { getCatsCoAttachmentCacheSessionRoot } from '../catscompany/attachment-cache';
+import { findCatsCoAttachmentCacheSessionRoot } from '../catscompany/attachment-cache';
 import { renderMachineResourcesForPrompt } from '../utils/machine-resources';
 
 export const TRANSIENT_RUNTIME_CONTEXT_PREFIX = '[transient_runtime_context]';
@@ -71,7 +71,7 @@ export function buildRuntimeContextMessage(params: BuildRuntimeContextParams): M
   if (!shouldInjectRuntimeContext(params)) return null;
   const content = buildRuntimeContextText(
     params.targetRoutes,
-    getCatsCoAttachmentCacheSessionRoot(params.sessionKey),
+    findCatsCoAttachmentCacheSessionRoot(params.sessionKey),
     params.groupRoster,
     params.deviceSelection,
   );
@@ -98,9 +98,12 @@ export function buildRuntimeContextText(
   const lines = [TRANSIENT_RUNTIME_CONTEXT_PREFIX];
   if (attachmentDirectory) {
     lines.push(`当前会话附件缓存目录（XiaoBa 本地运行体）：${attachmentDirectory}`);
-    lines.push('仅在用户请求涉及本会话附件时，用不带 target 的 glob 查看该目录；找到具体文件后再传给 read_file、grep 或本机脚本。用户指定的设备不可确认时，不要把附件缓存当作替代搜索位置。');
-    lines.push('');
+    lines.push('仅在任务涉及本会话上传的附件且未提供具体附件路径时，用不带 target 的 glob 查看该目录。找到具体文件后再传给 read_file、grep 或本机脚本。目录已不存在时，请用户重新上传所需附件。');
+  } else {
+    lines.push('当前会话在 XiaoBa 本地运行体没有可用的附件缓存。需要读取聊天附件时，请用户上传所需文件。');
   }
+  lines.push('用户在文字中提供的路径应在其所属设备上处理。若目标设备未能确认或当前不可访问，请说明情况，询问设备或请用户上传文件。不要把会话附件缓存当作该设备路径的替代搜索位置。');
+  lines.push('');
   // 群成员名单：让这个助手知道群里谁是人、谁是同伴。
   //
   // 每轮重建、不进历史：它是会变的状态，写进历史就会过期。人和助手都显式标注，

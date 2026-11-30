@@ -5,8 +5,9 @@ import * as os from 'os';
 import * as path from 'path';
 import { AgentSession } from '../src/core/agent-session';
 import { TurnContextBuilder } from '../src/core/turn-context-builder';
-import { TRANSIENT_RUNTIME_CONTEXT_PREFIX } from '../src/core/runtime-context-builder';
-import { getCatsCoAttachmentCacheSessionRoot } from '../src/catscompany/attachment-cache';
+import { buildRuntimeContextMessage, TRANSIENT_RUNTIME_CONTEXT_PREFIX } from '../src/core/runtime-context-builder';
+import { refreshTransientRuntimeContext } from '../src/core/conversation-runner';
+import { buildCatsCoAttachmentCachePath, cleanupCatsCoAttachmentCache } from '../src/catscompany/attachment-cache';
 import { createDeviceGrant, createUserDevice } from '../src/core/device-grants';
 import { createExecutionScopeFromRoute, createSessionRoute } from '../src/core/session-router';
 import type { Message } from '../src/types';
@@ -71,8 +72,8 @@ describe('runtime context builder', () => {
     const runtimeText = String(result.messages[runtimeIndex].content || '');
     assert.match(runtimeText, /^\[transient_runtime_context\]/);
     assert.match(runtimeText, /\[\/transient_runtime_context\]$/);
-    assert.ok(runtimeText.includes(`当前会话附件缓存目录（XiaoBa 本地运行体）：${getCatsCoAttachmentCacheSessionRoot(route.sessionKey)}`));
-    assert.match(runtimeText, /用不带 target 的 glob 查看该目录/);
+    assert.match(runtimeText, /没有可用的附件缓存/);
+    assert.doesNotMatch(runtimeText, /当前会话附件缓存目录|用不带 target 的 glob 查看该目录/);
     assert.match(runtimeText, /默认不要传 target/);
     assert.match(runtimeText, /你的电脑\/XiaoBa 的电脑\/bot 的电脑/);
     assert.doesNotMatch(runtimeText, /可在用户电脑执行的工具/);
@@ -86,6 +87,76 @@ describe('runtime context builder', () => {
 
     const durable = builder.removeTransientMessages(result.messages);
     assert.equal(durable.some(isRuntimeContextMessage), false);
+  });
+
+  test('runtime context tracks completed attachments in the current session', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-attachment-context-'));
+    const previousRoot = process.env.XIAOBA_USER_DATA_DIR;
+    process.env.XIAOBA_USER_DATA_DIR = root;
+    t.after(() => {
+      if (previousRoot === undefined) delete process.env.XIAOBA_USER_DATA_DIR;
+      else process.env.XIAOBA_USER_DATA_DIR = previousRoot;
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const sessionKey = 'cc_group:grp_8157';
+    const attachment = buildCatsCoAttachmentCachePath(sessionKey, 'notes.md');
+    const sessionRoot = path.dirname(attachment);
+    const builder = new TurnContextBuilder();
+    const userMessage: Message = { role: 'user', content: '读取 D:\\project\\notes.md' };
+    const { messages } = await builder.build({
+      sessionKey,
+      sessionType: 'catscompany',
+      durableMessages: [userMessage],
+      runtimeFeedback: [],
+      skillRuntime: emptySkillRuntime(),
+    });
+    const contextText = () => {
+      const contexts = messages.filter(isRuntimeContextMessage);
+      assert.equal(contexts.length, 1);
+      return String(contexts[0].content);
+    };
+    const refresh = () => refreshTransientRuntimeContext(messages, buildRuntimeContextMessage({
+      sessionKey,
+      sessionType: 'catscompany',
+    }));
+    const assertUnavailable = () => {
+      const text = contextText();
+      assert.match(text, /没有可用的附件缓存/);
+      assert.match(text, /目标设备未能确认或当前不可访问/);
+      assert.ok(!text.includes(sessionRoot));
+    };
+
+    assert.equal(fs.existsSync(sessionRoot), false);
+    assertUnavailable();
+
+    const otherAttachment = buildCatsCoAttachmentCachePath('cc_group:another', 'notes.md');
+    fs.mkdirSync(path.dirname(otherAttachment), { recursive: true });
+    fs.writeFileSync(otherAttachment, 'different conversation');
+    fs.mkdirSync(sessionRoot, { recursive: true });
+    refresh();
+    assertUnavailable();
+
+    const download = `${attachment}.part-${process.pid}-${Date.now()}`;
+    fs.mkdirSync(path.join(sessionRoot, 'subdirectory.md'));
+    fs.writeFileSync(`${attachment}.part`, 'partial read-tool download');
+    fs.writeFileSync(download, 'downloaded notes');
+    refresh();
+    assertUnavailable();
+
+    fs.renameSync(download, attachment);
+    refresh();
+    assert.ok(contextText().includes(`当前会话附件缓存目录（XiaoBa 本地运行体）：${sessionRoot}`));
+    assert.match(contextText(), /用不带 target 的 glob 查看该目录/);
+
+    const cleanup = await cleanupCatsCoAttachmentCache(path.dirname(sessionRoot), {
+      now: Date.now() + 60_000,
+      maxAgeMs: 1_000,
+    });
+    assert.equal(cleanup.removed, 2);
+    assert.equal(fs.existsSync(sessionRoot), true);
+    refresh();
+    assertUnavailable();
   });
 
   test('AgentSession sends runtime context to the provider every turn without persisting it', async () => {

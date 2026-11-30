@@ -47,6 +47,17 @@ export function getCatsCoAttachmentCacheSessionRoot(sessionKey: string | undefin
   return path.join(getCatsCoAttachmentCacheRoot(), sessionSegment);
 }
 
+export function findCatsCoAttachmentCacheSessionRoot(sessionKey: string): string | undefined {
+  const dir = getCatsCoAttachmentCacheSessionRoot(sessionKey);
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    if (entries.some(entry => entry.isFile() && !/\.part(?:-\d+-\d+)?$/.test(entry.name))) return dir;
+  } catch {
+    // An absent or unreadable cache should not prevent the conversation from running.
+  }
+  return undefined;
+}
+
 export function isInsideCatsCoAttachmentCacheRoot(filePath: string): boolean {
   return isPathInsideRoot(filePath, getCatsCoAttachmentCacheRoot());
 }

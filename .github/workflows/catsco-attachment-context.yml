@@ -1,0 +1,52 @@
+name: CatsCo attachment context
+
+on:
+  pull_request:
+    paths:
+      - 'src/catscompany/attachment-cache.ts'
+      - 'src/catscompany/message-sender.ts'
+      - 'src/core/runtime-context-builder.ts'
+      - 'src/core/turn-context-builder.ts'
+      - 'src/core/conversation-runner.ts'
+      - 'src/tools/read-tool.ts'
+      - 'src/utils/path-resolver.ts'
+      - 'tests/catscompany-attachment-cache.test.ts'
+      - 'tests/runtime-context-builder.test.ts'
+      - 'tests/transient-runtime-context-refresh.test.ts'
+      - '.github/workflows/catsco-attachment-context.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Attachment context (${{ matrix.environment }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: Windows
+            runner: windows-2022
+          - environment: macOS
+            runner: macos-15
+          - environment: Linux container
+            runner: ubuntu-24.04
+            container: node:20-bookworm
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit --fund=false
+      - run: npm run build
+      - name: Test cache state and runtime context
+        run: >-
+          node node_modules/tsx/dist/cli.mjs --test
+          tests/catscompany-attachment-cache.test.ts
+          tests/runtime-context-builder.test.ts
+          tests/transient-runtime-context-refresh.test.ts
