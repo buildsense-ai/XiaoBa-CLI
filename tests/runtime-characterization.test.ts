@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createRequire } from 'node:module';
+import { normalizePromptText, renderPromptTemplate } from '../src/utils/prompt-template';
 
 const require = createRequire(import.meta.url);
 
@@ -65,9 +66,13 @@ describe('runtime characterization', () => {
     assert.doesNotMatch(prompt, /150字以上/);
     assert.doesNotMatch(prompt, /500字以上/);
     assert.doesNotMatch(prompt, /send_file 工具写成文件发送/);
-    assert.match(prompt, /已发送、见附件、可下载/);
-    assert.match(prompt, /send_text 只能代表普通文本/);
-    assert.match(prompt, /任何通道（CatsCompany 网页、微信、飞书、控制台、邮件 IMAP 回执）/);
+    const bundledTemplate = fs.readFileSync(new URL('../prompts/system-prompt.md', import.meta.url), 'utf8');
+    const expectedBase = renderPromptTemplate(normalizePromptText(bundledTemplate), {
+      displayName: 'RuntimeTestAgent',
+      platform: 'characterization',
+      date: today,
+    });
+    assert.ok(prompt.startsWith(`${expectedBase}\n\n`));
   });
 
   test('ToolManager registers the current default tool set', () => {
