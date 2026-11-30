@@ -85,12 +85,14 @@ describe('prompt-template', () => {
     }
   });
 
-  test('default delivery prompt standardizes newly generated Excel files on XLSX', () => {
+  test('bundled system prompt renders the optional display name', () => {
     const prompt = fs.readFileSync(path.join(process.cwd(), 'prompts', 'system-prompt.md'), 'utf-8');
+    const named = renderPromptTemplate(prompt, { displayName: 'CatsCo' }).trim();
+    const unnamed = renderPromptTemplate(prompt, {}).trim();
 
-    assert.match(prompt, /新生成的 Excel 表格统一使用标准 \.xlsx/);
-    assert.match(prompt, /不新建旧版 \.xls/);
-    assert.match(prompt, /不把 HTML 或 CSV 文本伪装成 \.xls/);
+    assert.ok(unnamed.length > 0);
+    assert.equal(named, `我是 CatsCo。${unnamed}`);
+    assert.doesNotMatch(named, /\{\{[#/]?displayName\}\}/);
   });
 });
 
