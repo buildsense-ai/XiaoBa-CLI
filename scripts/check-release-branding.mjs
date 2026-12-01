@@ -71,7 +71,7 @@ assertIncludes('connector title', readText('dashboard/connector.html'), '<title>
 assertIncludes('electron window title', readText('electron/main.js'), "title: 'CatsCo Connector'");
 assertIncludes('electron tray tooltip', readText('electron/main.js'), "tray.setToolTip('CatsCo Connector')");
 const releaseWorkflow = readText('.github/workflows/release.yml');
-assertIncludes('GitHub release title', releaseWorkflow, 'name: CatsCo ${{ github.ref_name }}');
+assertIncludes('GitHub release title', releaseWorkflow, 'name: CatsCo ${{ env.RELEASE_TAG }}');
 assertLine('macOS build ZIP artifact upload', releaseWorkflow, 'release/*.zip');
 assertLine('macOS x64 ZIP release upload', releaseWorkflow, 'release-mac/x64/*.zip');
 assertLine('macOS arm64 ZIP release upload', releaseWorkflow, 'release-mac/arm64/*.zip');
@@ -80,7 +80,7 @@ assertIncludes('draft GitHub release', releaseWorkflow, 'draft: true');
 assertIncludes(
   'GitHub release publication after verification',
   releaseWorkflow,
-  'gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false',
+  'gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false',
 );
 assertIncludes('Windows install shortcut', readText('install.ps1'), 'CatsCo Connector');
 assertIncludes('Unix install launcher', readText('install.sh'), 'CatsCo Connector');

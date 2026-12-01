@@ -241,12 +241,16 @@ jobs:
 
           # --- 1. Upload to the upload-near bucket (US runner -> Hong Kong) ---
           artifact_size="$(stat --format='%s' "$WORKER_ARTIFACT_PATH")"
-          echo "artifact upload start: bytes=$artifact_size bucket=$upload_bucket key=$key"
+          multipart_options=(-p=8 -ps=16777216)
+          if [[ "$WORKER_DEPLOYMENT_PROFILE" == public_ip ]]; then
+            multipart_options=(-p=3 -ps=8388608)
+          fi
+          echo "artifact upload start: bytes=$artifact_size bucket=$upload_bucket key=$key multipart=${multipart_options[*]}"
           upload_started="$(date +%s)"
           timeout --signal=TERM --kill-after=30s 20m \
             tosutil cp "$WORKER_ARTIFACT_PATH" "tos://${upload_bucket}/${key}" \
             -acl=private -meta="sha256:${WORKER_ARTIFACT_SHA256}" \
-            -vchecksum -threshold=52428800 -p=8 -ps=16777216 \
+            -vchecksum -threshold=52428800 "${multipart_options[@]}" \
             -conf="$upload_config"
           echo "artifact upload complete: seconds=$(( $(date +%s) - upload_started ))"
           script_sha="$(sha256sum ops/ctyun-worker-image/prepare-image.sh | awk '{print $1}')"
