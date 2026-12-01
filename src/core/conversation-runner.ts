@@ -188,6 +188,12 @@ export type PendingUserInputProvider = () =>
   | undefined
   | Promise<string | ContentBlock[] | PendingUserInput | null | undefined>;
 
+/** Takes a text correction for the current run without reading the ordinary queue. */
+export interface TaskFollowupProvider {
+  (): PendingUserInput | null | undefined;
+  close?: () => void;
+}
+
 function isPendingUserInput(value: string | ContentBlock[] | PendingUserInput): value is PendingUserInput {
   return Boolean(value)
     && typeof value === 'object'
@@ -231,6 +237,7 @@ export interface RunnerOptions {
   toolExecutionContext?: Partial<ToolExecutionContext>;
   /** Pulls user messages that arrived while the current run was busy. */
   pendingUserInputProvider?: PendingUserInputProvider;
+  taskFollowupProvider?: TaskFollowupProvider;
   /** Non-blocking runtime observations produced by sidecar branches. */
   syntheticObservationProvider?: SyntheticObservationProvider;
   /** Non-durable runtime system context produced by sidecar branches. */
@@ -327,7 +334,9 @@ export class ConversationRunner {
   private maxTurns?: number;
   private sessionLabel: string;
   private pendingUserInputProvider?: PendingUserInputProvider;
+  private taskFollowupProvider?: TaskFollowupProvider;
   private stagedPendingInput?: PendingUserInput;
+  private stagedTaskFollowup?: PendingUserInput;
   private readonly onTranscript?: (event: SessionTranscriptEvent) => { event_id: string; timestamp: string } | void;
   private promptTraceLogger: PromptTraceLogger;
   private cacheTraceSink?: CacheTraceSink;
@@ -373,6 +382,7 @@ export class ConversationRunner {
     this.toolExecutionContext = options?.toolExecutionContext;
     this.inheritedTargetResolutionState = options?.toolExecutionContext?.targetResolutionState;
     this.pendingUserInputProvider = options?.pendingUserInputProvider;
+    this.taskFollowupProvider = options?.taskFollowupProvider;
     this.syntheticObservationProvider = options?.syntheticObservationProvider;
     this.runtimeTransientProvider = options?.runtimeTransientProvider;
     this.episodeId = options?.episodeId;
@@ -440,6 +450,9 @@ export class ConversationRunner {
       this.deviceGrantLease = undefined;
       this.stagedPendingInput?.onRejected?.();
       this.stagedPendingInput = undefined;
+      this.stagedTaskFollowup?.onRejected?.();
+      this.stagedTaskFollowup = undefined;
+      this.taskFollowupProvider?.close?.();
     }
   }
 
@@ -496,9 +509,12 @@ export class ConversationRunner {
         };
       }
       if (this.toolExecutionContext?.abortSignal?.aborted || this.shouldContinue?.() === false) break;
-      const staged = this.stagedPendingInput;
+      const pendingInput = this.stagedPendingInput;
+      const followup = this.stagedTaskFollowup ?? (turns > 1 ? this.taskFollowupProvider?.() : undefined);
       this.stagedPendingInput = undefined;
-      if (staged) {
+      this.stagedTaskFollowup = undefined;
+      for (const staged of [pendingInput, followup]) {
+        if (!staged) continue;
         if (staged.canConsume?.() === false) staged.onRejected?.();
         else this.commitPendingUserInput(staged, messages, newMessages, turns);
       }
@@ -691,12 +707,6 @@ export class ConversationRunner {
         throw error;
       }
 
-      const transcriptText = stripAssistantTranscriptArtifacts(response.content || '');
-      if (transcriptText) this.observeTranscript({
-        type: 'assistant_message', text: transcriptText,
-        phase: response.toolCalls?.length ? 'tool_prelude' : 'reply', model_call: turns,
-      });
-
       // Providers may resolve successfully after cancellation (including reset/clear).
       // Never turn a late response into another tool execution or final reply.
       this.toolExecutionContext?.abortSignal?.throwIfAborted();
@@ -719,6 +729,13 @@ export class ConversationRunner {
           );
         }
       }
+
+      // This response was generated before the user's correction. Keep its
+      // usage, but discard its text and tool calls before they can be shown or run.
+      if (this.stageTaskFollowup()) continue;
+
+      const transcriptText = stripAssistantTranscriptArtifacts(response.content || '');
+      const transcriptPhase = response.toolCalls?.length ? 'tool_prelude' : 'reply';
 
       if ((!response.toolCalls || response.toolCalls.length === 0) && response.content) {
         const restored = restoreProviderReplayToolCalls(
@@ -763,6 +780,15 @@ export class ConversationRunner {
           response = { ...response, content: EMPTY_MAX_TOKENS_MESSAGE, toolCalls: [] };
         }
 
+        const pending = await this.readPendingUserInput();
+        if (this.stageTaskFollowup()) {
+          this.appendPendingUserInput(pending, messages, newMessages, turns);
+          continue;
+        }
+        if (transcriptText) this.observeTranscript({
+          type: 'assistant_message', text: transcriptText, phase: transcriptPhase, model_call: turns,
+        });
+
         let visibleContent = stripAssistantTranscriptArtifacts(response.content || '');
         if ((response.content || '') && visibleContent !== (response.content || '')) {
           Logger.warning(`[${this.sessionLabel}Turn ${turns}] 已过滤模型返回的内部历史回放占位文本`);
@@ -790,9 +816,7 @@ export class ConversationRunner {
           newMessages.push(finalAssistantMessage);
         }
 
-        if (await this.appendPendingUserInput(messages, newMessages, turns)) {
-          continue;
-        }
+        if (this.appendPendingUserInput(pending, messages, newMessages, turns)) continue;
 
         if (this.isMessageSurface()) {
           let finalText = visibleContent;
@@ -834,6 +858,9 @@ export class ConversationRunner {
         };
       }
 
+      if (transcriptText) this.observeTranscript({
+        type: 'assistant_message', text: transcriptText, phase: transcriptPhase, model_call: turns,
+      });
       if (response.content) {
         const visiblePrelude = stripAssistantTranscriptArtifacts(response.content);
         if (visiblePrelude !== response.content) {
@@ -862,8 +889,9 @@ export class ConversationRunner {
       const executionRecords: ToolExecutionRecord[] = [];
       let shouldPauseTurn = false;
 
-      const dispatchOne = async (toolCall: ToolCall): Promise<ToolExecutionOutcome> => {
+      const dispatchOne = async (toolCall: ToolCall): Promise<ToolExecutionOutcome | undefined> => {
         await checkCreditTask(this.aiService.getConfig?.() ?? {});
+        if (this.stageTaskFollowup()) return;
         return this.executeAndRecordToolCall({
           toolCall,
           messages,
@@ -890,6 +918,7 @@ export class ConversationRunner {
             firstError = firstError ?? { error: entry.error };
             continue;
           }
+          if (!entry.outcome) continue;
           executedToolCalls++;
           if (entry.outcome.record.toolName === PLAN_TOOL_NAME) {
             hasUpdatedPlan = true;
@@ -922,7 +951,7 @@ export class ConversationRunner {
             break;
           }
 
-          let outcome: ToolExecutionOutcome;
+          let outcome: ToolExecutionOutcome | undefined;
           try {
             outcome = await dispatchOne(toolCall);
           } catch (error) {
@@ -932,6 +961,7 @@ export class ConversationRunner {
             newMessages.push(...completed);
             throw error;
           }
+          if (!outcome) break;
           executedToolCalls++;
           if (outcome.record.toolName === PLAN_TOOL_NAME) {
             hasUpdatedPlan = true;
@@ -990,9 +1020,11 @@ export class ConversationRunner {
         };
       }
 
+      if (this.stageTaskFollowup()) continue;
+
       await this.coordinateCheckpointCandidateAtBoundary(messages, requestTools);
       await this.compactMidTurnIfNeeded(messages, requestTools, turns, callbacks);
-      await this.appendPendingUserInput(messages, newMessages, turns);
+      this.appendPendingUserInput(await this.readPendingUserInput(), messages, newMessages, turns);
     }
 
     return {
@@ -1003,16 +1035,25 @@ export class ConversationRunner {
     };
   }
 
-  private async appendPendingUserInput(
+  private stageTaskFollowup(): boolean {
+    if (this.stagedTaskFollowup) return true;
+    const followup = this.taskFollowupProvider?.();
+    if (!followup) return false;
+    this.stagedTaskFollowup = followup;
+    return true;
+  }
+
+  private readPendingUserInput(): ReturnType<PendingUserInputProvider> {
+    if (this.shouldContinue?.() === false || this.toolExecutionContext?.abortSignal?.aborted) return;
+    return this.pendingUserInputProvider?.();
+  }
+
+  private appendPendingUserInput(
+    pending: Awaited<ReturnType<PendingUserInputProvider>>,
     messages: Message[],
     newMessages: Message[],
     turns: number,
-  ): Promise<boolean> {
-    if (!this.pendingUserInputProvider) return false;
-    if (this.shouldContinue && !this.shouldContinue()) return false;
-    if (this.toolExecutionContext?.abortSignal?.aborted) return false;
-
-    const pending = await this.pendingUserInputProvider();
+  ): boolean {
     if (!pending) return false;
     if (isPendingUserInput(pending) && pending.onConsumed) {
       if (this.shouldContinue?.() === false || this.toolExecutionContext?.abortSignal?.aborted) {
@@ -2222,8 +2263,10 @@ export class ConversationRunner {
     turns: number;
     callbacks?: RunnerCallbacks;
     toolDefinitions: Map<string, ToolDefinition>;
-  }): Promise<ToolExecutionOutcome> {
+  }): Promise<ToolExecutionOutcome | undefined> {
     const { toolCall, messages, turns, callbacks, toolDefinitions } = args;
+    await this.deviceGrantLease?.refresh();
+    if (this.stageTaskFollowup()) return;
     const toolName = toolCall.function.name;
     const toolUseId = toolCall.id;
     // Parsing errors must reach the tool executor's recoverable argument handler.
@@ -2234,7 +2277,6 @@ export class ConversationRunner {
     callbacks?.onToolStart?.(toolName, toolUseId, toolInput);
     Logger.info(`[${this.sessionLabel}Turn ${turns}] 执行工具: ${toolName} | 参数: ${ConversationRunner.truncateForLog(toolCall.function.arguments, 500)}`);
     const toolStart = Date.now();
-    await this.deviceGrantLease?.refresh();
     const result = await this.executeToolWithRetry(
       toolCall, messages, this.toolExecutionContext || {}, turns,
     );
@@ -2289,6 +2331,7 @@ export class ConversationRunner {
       }
       if (context.abortSignal?.aborted) return lastResult;
       if (this.shouldContinue && !this.shouldContinue()) return lastResult;
+      if (this.stageTaskFollowup()) return lastResult;
       const delay = ConversationRunner.RETRY_BASE_DELAY_MS * attempt;
       Logger.warning(`[${this.sessionLabel}Turn ${turn}] ${toolCall.function.name} 触发限流 (429)，${delay}ms 后重试 (${attempt}/${ConversationRunner.MAX_RETRIES})`);
       try {
@@ -2299,6 +2342,7 @@ export class ConversationRunner {
       }
       if (context.abortSignal?.aborted) return lastResult;
       if (this.shouldContinue && !this.shouldContinue()) return lastResult;
+      if (this.stageTaskFollowup()) return lastResult;
       lastResult = await this.toolExecutor.executeTool(toolCall, messages, context);
     }
 
