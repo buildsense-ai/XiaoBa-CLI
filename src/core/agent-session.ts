@@ -47,7 +47,7 @@ import { SessionLifecycleManager } from './session-lifecycle-manager';
 import { prepareForkMessages, truncateAtTurn } from './session-fork';
 import { PlanRuntime } from './plan-runtime';
 import { SubAgentManager } from './sub-agent-manager';
-import type { PendingUserInputProvider } from './conversation-runner';
+import type { PendingUserInputProvider, TaskFollowupProvider } from './conversation-runner';
 import { resolveModelContextWindow } from '../utils/model-context-window';
 import { parseSessionKeyV2 } from './session-router';
 import {
@@ -215,7 +215,7 @@ export interface HandleMessageOptions {
   /** Pulls user messages that arrived while this session was busy. */
   pendingUserInputProvider?: PendingUserInputProvider;
   /** Pulls explicit supplemental text admitted into this run by its channel. */
-  taskFollowupProvider?: PendingUserInputProvider;
+  taskFollowupProvider?: TaskFollowupProvider;
   transcriptInputIds?: string[];
 }
 
@@ -858,6 +858,7 @@ export class AgentSession {
       let localFileGrants: ScopedLocalFileGrant[] | undefined;
       let runtimeFeedbackInputs: RuntimeFeedbackInput[] = [];
       let pendingUserInputProvider: PendingUserInputProvider | undefined;
+      let taskFollowupProvider: TaskFollowupProvider | undefined;
       let transcriptInputIds: string[] | undefined;
 
       if (callbacksOrOptions) {
@@ -903,11 +904,8 @@ export class AgentSession {
           localFileGrants = opts.localFileGrants;
           runtimeFeedbackInputs = opts.runtimeFeedback || [];
           // Queued user goals must reach their own start gate after this task ends.
-          const queuedInput = this.creditTask?.snapshot.enabled === true ? undefined : opts.pendingUserInputProvider;
-          const followup = opts.taskFollowupProvider;
-          pendingUserInputProvider = followup
-            ? async () => (await followup()) ?? queuedInput?.()
-            : queuedInput;
+          pendingUserInputProvider = this.creditTask?.snapshot.enabled === true ? undefined : opts.pendingUserInputProvider;
+          taskFollowupProvider = opts.taskFollowupProvider;
           transcriptInputIds = opts.transcriptInputIds;
         } else {
           // 旧签名 SessionCallbacks
@@ -1042,6 +1040,7 @@ export class AgentSession {
           dispatchedAsTool,
           localFileGrants,
           pendingUserInputProvider,
+          taskFollowupProvider,
           abortSignal: this.activeAbortController.signal,
           shouldContinue: () => !this.interruptRequested,
         });

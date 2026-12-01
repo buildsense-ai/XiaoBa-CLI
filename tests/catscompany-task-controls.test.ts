@@ -442,3 +442,70 @@ describe('ConversationRunner consumed acknowledgement', () => {
     assert.equal(requests.length, 1, 'the follow-up never reached a model attempt');
   });
 });
+
+describe('ConversationRunner active-task steering', () => {
+  for (const arrival of ['model response', 'running tool', 'final reply', 'final reply with queued input'] as const) {
+    const atFinalReply = arrival.startsWith('final reply');
+    const hasQueuedInput = arrival === 'final reply with queued input';
+    test(`discards stale output when a correction arrives during ${arrival}`, async () => {
+      const harness = createConnector();
+      const submitFollowup = () => harness.bot.onMessage(controlContext({}, {
+        control: 'followup_task', followup_text: '改用算力工具，取消本地方案。',
+      }));
+      const call = (id: string) => ({ id, type: 'function' as const, function: { name: 'noop', arguments: '{}' } });
+      const staleCalls = [call('local-preparation'), call('publish-old-file')];
+      const executed: string[] = [];
+      const requests: Message[][] = [];
+      const executor = createNoopToolExecutor();
+      const execute = executor.executeTool;
+      executor.executeTool = async (...args) => {
+        executed.push(args[0].id);
+        if (arrival === 'running tool' && args[0].id === 'local-preparation') await submitFollowup();
+        return execute(...args);
+      };
+      const aiService = {
+        chat: async (messages: Message[]) => {
+          requests.push(messages.map(message => ({ ...message })));
+          if (requests.length === 1) {
+            if (arrival === 'model response') await submitFollowup();
+            return { content: '旧方案', toolCalls: atFinalReply ? [] : staleCalls, usage };
+          }
+          return { content: '按新指令执行', toolCalls: [], usage };
+        },
+      } as any;
+      const runner = new ConversationRunner(aiService, executor, {
+        stream: false,
+        pendingUserInputProvider: async () => {
+          if (atFinalReply && requests.length === 1) {
+            await submitFollowup();
+            if (hasQueuedInput) return { content: '普通排队消息' };
+          }
+          return null;
+        },
+        taskFollowupProvider: harness.bot.createTaskFollowupProvider(SESSION_KEY, harness.task),
+      });
+
+      const result = await runner.run([{ role: 'user', content: '先在本机执行' }]);
+
+      assert.equal(result.response, '按新指令执行');
+      assert.deepEqual(executed, arrival === 'running tool' ? ['local-preparation'] : []);
+      assert.equal(requests.length, 2);
+      assert.ok(requests[1].some(message => message.role === 'user' && message.content === '改用算力工具，取消本地方案。'));
+      if (hasQueuedInput) {
+        const userInputs = requests[1].filter(message => message.role === 'user').map(message => message.content);
+        assert.deepEqual(userInputs.slice(-2), ['普通排队消息', '改用算力工具，取消本地方案。']);
+      }
+      if (arrival !== 'running tool') {
+        assert.ok(result.newMessages.every(message => message.content !== '旧方案'));
+        assert.ok(requests[1].every(message => message.content !== '旧方案'));
+      }
+      assert.deepEqual(requests[1].flatMap(message => message.tool_calls ?? []).map(call => call.id), executed);
+      assert.deepEqual(requests[1].flatMap(message => message.tool_call_id ?? []), executed);
+      assert.deepEqual(harness.receipts.map(receipt => receipt.result), ['accepted', 'consumed']);
+      await harness.bot.onMessage(controlContext({}, {
+        control: 'followup_task', stream_id: 'req-after-reply', followup_text: 'late correction',
+      }));
+      assert.equal(harness.receipts.at(-1)?.result, 'rejected');
+    });
+  }
+});

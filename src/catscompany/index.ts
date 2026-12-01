@@ -52,7 +52,7 @@ import { shouldSuppressSubAgentObservationReply } from '../core/sub-agent-observ
 import type { SubAgentInfo } from '../core/sub-agent-session';
 import { ChannelCallbacks, CurrentUserApprovalInput, DeviceRpcTransport, GroupRosterEntry, TargetRoutes, ThinToolRpcTransport, ToolErrorCode, ToolExecutionConfirmationRequest, ToolExecutionConfirmationResult, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
 import { ContentBlock } from '../types';
-import type { PendingUserInput } from '../core/conversation-runner';
+import type { PendingUserInput, TaskFollowupProvider } from '../core/conversation-runner';
 import type { StreamRetryInfo } from '../providers/provider';
 import type { DeviceGrantOperation, ExecutionScope, ScopedDeviceGrant, ScopedDeviceSelection, ScopedLocalDeviceGrant, ScopedLocalFileGrant, SkillConnectorGrant } from '../types/session-identity';
 import { AdapterRuntimeBundle, createAdapterRuntime } from '../runtime/adapter-runtime';
@@ -228,6 +228,7 @@ interface ActiveConversationTask {
   topic: string;
   artifactTaskRef?: string;
   finished: boolean;
+  followUpsClosed?: boolean;
   /**
    * Device metadata captured when the turn started.
    *
@@ -2703,7 +2704,7 @@ export class CatsCompanyBot {
           thinToolRpc: this.maybeBuildThinToolRpcTransport(captureTarget),
           localFileGrants,
           runtimeFeedback,
-          taskFollowupProvider: () => this.takeTaskControlFollowUp(key, activeTask.runID),
+          taskFollowupProvider: this.createTaskFollowupProvider(key, activeTask),
           pendingUserInputProvider: () => this.consumeQueuedUserInput(
             key, msg.executionScope, entryClearGeneration, msg.artifactTaskRef, entryStopGeneration,
           ),
@@ -4812,6 +4813,7 @@ export class CatsCompanyBot {
     if (!text) return 'empty_text';
     if (Buffer.byteLength(text, 'utf8') > TASK_FOLLOWUP_MAX_BYTES) return 'text_too_long';
     if (task.stopRequested) return 'stop_in_progress';
+    if (task.followUpsClosed) return 'runner_finished';
     // A follow-up continues the same person's episode; it never injects someone
     // else's input into it.
     if (!task.originatingSenderId || task.originatingSenderId !== requesterUid) return 'sender_mismatch';
@@ -4859,6 +4861,15 @@ export class CatsCompanyBot {
     followUp.timer = timer;
     const followUps = this.taskControlFollowUps ??= new Map<string, TaskControlFollowUp>();
     followUps.set(sessionKey, followUp);
+  }
+
+  private createTaskFollowupProvider(sessionKey: string, task: ActiveConversationTask): TaskFollowupProvider {
+    const take: TaskFollowupProvider = () => this.takeTaskControlFollowUp(sessionKey, task.runID);
+    take.close = () => {
+      task.followUpsClosed = true;
+      this.expireTaskControlFollowUpForRun(sessionKey, task.runID, 'runner_finished');
+    };
+    return take;
   }
 
   /**
@@ -5157,7 +5168,7 @@ export class CatsCompanyBot {
             thinToolRpc: this.maybeBuildThinToolRpcTransport(captureTarget),
             runtimeFeedback: msg.runtimeFeedback,
             localFileGrants: msg.localFileGrants,
-            taskFollowupProvider: activeTask ? () => this.takeTaskControlFollowUp(sessionKey, activeTask.runID) : undefined,
+            taskFollowupProvider: activeTask ? this.createTaskFollowupProvider(sessionKey, activeTask) : undefined,
             pendingUserInputProvider: () => this.consumeQueuedUserInput(
               sessionKey, msg.executionScope, clearGeneration, msg.artifactTaskRef, stopGeneration,
             ),

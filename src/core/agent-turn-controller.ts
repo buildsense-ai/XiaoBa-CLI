@@ -32,7 +32,7 @@ import {
 } from '../skills/turn-skill-snapshot';
 import { Logger } from '../utils/logger';
 import { MetricsCollector } from '../utils/metrics';
-import { ConversationRunner, RunnerCallbacks, PendingUserInputProvider } from './conversation-runner';
+import { ConversationRunner, RunnerCallbacks, PendingUserInputProvider, TaskFollowupProvider } from './conversation-runner';
 import { resolveSessionSurface } from './session-surface';
 import { TurnContextBuilder } from './turn-context-builder';
 import { TurnLogRecorder } from './turn-log-recorder';
@@ -230,6 +230,7 @@ export interface RunAgentTurnParams {
   dispatchedAsTool?: boolean;
   localFileGrants?: ScopedLocalFileGrant[];
   pendingUserInputProvider?: PendingUserInputProvider;
+  taskFollowupProvider?: TaskFollowupProvider;
   abortSignal?: AbortSignal;
   shouldContinue: () => boolean;
 }
@@ -429,6 +430,7 @@ export class AgentTurnController {
         currentUserInput: params.runtimeObservationSource ? null : params.input,
         currentUserApprovalInputs: params.runtimeObservationSource ? null : params.currentUserApprovalInputs,
         pendingUserInputProvider: params.pendingUserInputProvider,
+        taskFollowupProvider: params.taskFollowupProvider,
         confirmToolExecution: params.callbacks?.confirmToolExecution,
         episodeId,
         syntheticObservationProvider: progressMessages => {
@@ -632,6 +634,7 @@ export class AgentTurnController {
     currentUserInput?: string | ContentBlock[] | null;
     currentUserApprovalInputs?: CurrentUserApprovalInput[] | null;
     pendingUserInputProvider?: PendingUserInputProvider;
+    taskFollowupProvider?: TaskFollowupProvider;
     confirmToolExecution?: AgentTurnCallbacks['confirmToolExecution'];
     episodeId?: string;
     syntheticObservationProvider?: (progressMessages: readonly Message[]) => SyntheticObservation[];
@@ -649,6 +652,7 @@ export class AgentTurnController {
       {
         shouldContinue: options.shouldContinue,
         pendingUserInputProvider: options.pendingUserInputProvider,
+        taskFollowupProvider: options.taskFollowupProvider,
         onTranscript: options.onTranscript,
         syntheticObservationProvider: options.syntheticObservationProvider,
         episodeId: options.episodeId,
