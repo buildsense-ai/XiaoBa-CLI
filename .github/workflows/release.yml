@@ -514,37 +514,7 @@ jobs:
           path: release-worker
 
       - name: Verify collected release artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          require_single_artifact() {
-            local directory="$1"
-            local pattern="$2"
-            local label="$3"
-            local found
-
-            mapfile -t found < <(find "$directory" -maxdepth 1 -type f -name "$pattern")
-            if [ "${#found[@]}" -ne 1 ]; then
-              echo "Expected exactly one $label artifact ($directory/$pattern), found ${#found[@]}"
-              exit 1
-            fi
-          }
-
-          test -f release-win/latest.yml
-          test -f release-linux/latest-linux.yml
-
-          require_single_artifact release-win '*-win.exe' 'Windows installer'
-          require_single_artifact release-win '*-win.exe.blockmap' 'Windows blockmap'
-          require_single_artifact release-linux '*-linux.AppImage' 'Linux AppImage'
-          require_single_artifact release-linux '*-linux.deb' 'Linux deb'
-
-          for arch in x64 arm64; do
-            test -f "release-mac/$arch/latest-mac.yml"
-            for extension in dmg dmg.blockmap zip zip.blockmap; do
-              require_single_artifact "release-mac/$arch" "*-$arch.$extension" "macOS $arch .$extension"
-            done
-          done
+        run: bash scripts/upload-desktop-release-payloads.sh --verify
 
       - name: Ensure AWS CLI is available
         run: |
@@ -560,51 +530,10 @@ jobs:
           aws configure set default.s3.multipart_threshold 16MB
           aws configure set default.s3.multipart_chunksize 8MB
 
+      # For a stalled upload, use --from-run locally and rerun this release job.
+      # Matching objects still enter the replication and public hash checks below.
       - name: Upload release payloads to Hong Kong source bucket
-        run: |
-          set -euo pipefail
-
-          SOURCE_ENDPOINT_URL="https://tos-s3-${TOS_SOURCE_REGION}.volces.com"
-          IMMUTABLE_CACHE_CONTROL="public, max-age=31536000, immutable"
-          replicated_keys=()
-          replicated_sizes=()
-
-          target_key_for_file() {
-            local source_file="$1"
-            local name
-            name="$(basename "$source_file")"
-
-            case "$source_file" in
-              release-mac/x64/*)
-                printf 'update/macos-x64/%s\n' "$name"
-                ;;
-              release-mac/arm64/*)
-                printf 'update/macos-arm64/%s\n' "$name"
-                ;;
-              *)
-                printf 'update/%s\n' "$name"
-                ;;
-            esac
-          }
-
-          while IFS= read -r -d '' file; do
-            name="$(basename "$file")"
-            case "$name" in
-              latest*.yml)
-                continue
-                ;;
-            esac
-
-            target_key="$(target_key_for_file "$file")"
-            bash scripts/upload-tos-release-file.sh "$file" "$TOS_SOURCE_BUCKET" "$target_key" \
-              "$SOURCE_ENDPOINT_URL" "$IMMUTABLE_CACHE_CONTROL"
-            sha256="$(sha256sum < "$file")"
-            replicated_keys+=("$target_key")
-            replicated_sizes+=("${target_key}"$'\t'"$(stat --format='%s' "$file")"$'\t'"${sha256%% *}")
-          done < <(find release-mac release-win release-linux -type f -print0 | sort -z)
-
-          printf '%s\n' "${replicated_keys[@]}" > replicated-keys.txt
-          printf '%s\n' "${replicated_sizes[@]}" > replicated-sizes.tsv
+        run: bash scripts/upload-desktop-release-payloads.sh --ci
 
       - name: Wait for Guangzhou bucket replication
         run: |
