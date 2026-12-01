@@ -4,9 +4,9 @@
 
 ## 触发规则
 
-- 只有 `git push` 的 tag 匹配 `v*` 时，才会触发 GitHub Actions 发布流程
-- 普通分支 push 不会触发这条 CD
-- 当前 workflow 文件：`.github/workflows/release.yml`
+- 推送匹配 `v*` 的 tag 会触发 GitHub Actions 发布流程
+- 可以在 `main` 手动运行 Desktop Release CD，重试最新且尚未公开的稳定 tag
+- 当前 workflow 文件为 `.github/workflows/release.yml`
 
 ## 版本规则
 
@@ -26,7 +26,7 @@ git tag v0.1.2
 git push origin v0.1.2
 ```
 
-4. 等待 GitHub Actions 完成三端构建和 Release 发布
+5. 等待 GitHub Actions 完成各平台构建和 Release 发布
 
 ## Workflow 会做什么
 
@@ -38,6 +38,22 @@ git push origin v0.1.2
 6. 上传并确认 CDN 不可变产物
 7. 创建 draft GitHub Release，并挂载三端安装包
 8. 最后发布更新元数据，核对 CDN 内容后再公开 GitHub Release
+
+## TOS 上传失败时从本机补传
+
+适用于四个桌面平台和 Worker 已完成构建、`release` job 在上传阶段失败或取消，且该版本还未公开的情况。原运行必须使用本节对应的 workflow，且 Actions 制品仍在保留期内。
+
+1. 记下原运行的 Run ID。等待其结束，或取消卡住的运行并确认已停止。如果同一 tag 还有其他发布运行，等它停止后再补传。
+2. 在 Linux 或 Windows WSL 中准备 GNU coreutils、`gh`、`jq` 和 AWS CLI v2。用有权重跑 Actions 的账号登录 `gh`，在 AWS CLI 中配置有香港源桶对象读取和写入权限的 TOS profile。可在当前终端设置 `HTTPS_PROXY`，使用该终端能连到的本机代理。
+3. 在仓库目录运行以下命令。将 `tos-release`、`v1.2.3` 和 `123456789` 换成实际 profile、版本和 Run ID。
+
+   ```bash
+   AWS_PROFILE=tos-release bash scripts/upload-desktop-release-payloads.sh --from-run v1.2.3 123456789
+   ```
+
+4. 执行补传成功后打印的 `gh run rerun --repo buildsense-ai/XiaoBa-CLI --job ...`。它续跑原 `release` job，继续使用原运行的构建制品。
+
+本机脚本从原运行下载桌面安装包和 blockmap，上传到香港 `github-hk` 桶。对象大小、SHA-256 元数据和 Cache-Control 全部一致时跳过上传。Actions 续跑时执行同一检查，然后确认广州复制、发布私有 Worker 制品、下载校验公开桌面包、切换四个更新清单并公开 GitHub Release。
 
 ## 产物说明
 

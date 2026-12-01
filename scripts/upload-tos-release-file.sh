@@ -23,6 +23,16 @@ verify_uploaded_file() {
       '.ContentLength == $size and .Metadata.sha256 == $sha256 and .CacheControl == $cache' >/dev/null
 }
 
+# Only versioned desktop payloads opt in. The mutable latest*.yml files still
+# go through the normal publish step. A HEAD hit alone does not prove identity.
+if [[ "${1:-}" == --reuse-existing ]]; then
+  shift
+  if verify_uploaded_file 2>/dev/null; then
+    echo "Reusing verified TOS object $object ($size bytes)"
+    exit 0
+  fi
+fi
+
 for attempt in 1 2 3 4 5; do
   echo "Uploading $object ($size bytes, attempt $attempt/5)"
   if ! aws s3 cp "$file" "$object" "${aws_options[@]}" \
