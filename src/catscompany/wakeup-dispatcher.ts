@@ -37,6 +37,7 @@ export class WakeupDispatcher {
   private stopped = false;
   private readonly activeDrains = new Map<string, Promise<void>>();
   private readonly pendingReschedule = new Set<string>();
+  private readonly immediateReadySessions = new Set<string>();
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: WakeupDispatcherOptions) {
@@ -51,6 +52,7 @@ export class WakeupDispatcher {
   stop(): void {
     this.stopped = true;
     this.pendingReschedule.clear();
+    this.immediateReadySessions.clear();
     if (this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -59,6 +61,19 @@ export class WakeupDispatcher {
 
   isActive(): boolean {
     return this.activeDrains.size > 0;
+  }
+
+  /**
+   * Called when a session transitions back to idle (e.g. a human turn or `/resume`
+   * finishes) so a deferred head-of-line wakeup can run immediately instead of
+   * waiting for the remainder of its exponential backoff timer.
+   */
+  notifySessionReady(sessionKey: string): void {
+    const key = String(sessionKey || '').trim();
+    if (!key || this.stopped || !this.isOperational()) return;
+    if (!this.store.hasActionableInboxForSession(key)) return;
+    this.immediateReadySessions.add(key);
+    this.scheduleSession(key);
   }
 
   scheduleSession(sessionKey: string): void {
@@ -120,7 +135,8 @@ export class WakeupDispatcher {
     }
     const nextRetryAt = this.store.getNextDeferredRetryAt();
     if (nextRetryAt === null) return;
-    const delay = Math.max(25, nextRetryAt - Date.now());
+    // Add a small 5ms cushion so timer wakeups do not fire 1ms before nextAttemptAt.
+    const delay = Math.max(25, nextRetryAt - Date.now() + 5);
     this.retryTimer = setTimeout(() => {
       this.retryTimer = null;
       if (!this.stopped) {
@@ -135,7 +151,8 @@ export class WakeupDispatcher {
       if (this.isSessionBlocked(sessionKey)) {
         break;
       }
-      const record = await this.store.claimNextReadyForSession(sessionKey);
+      const ignoreBackoff = this.immediateReadySessions.delete(sessionKey);
+      const record = await this.store.claimNextReadyForSession(sessionKey, Date.now(), { ignoreBackoff });
       if (!record) {
         break;
       }

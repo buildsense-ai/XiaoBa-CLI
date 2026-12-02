@@ -51,6 +51,7 @@ export interface WakeupInboxRecord {
   metadata?: Record<string, WakeupScalarValue>;
   status: WakeupInboxStatus;
   attempts: number;
+  deferrals?: number;
   createdAt: string;
   updatedAt: string;
   deliveredAt?: string;
@@ -115,6 +116,7 @@ export interface WakeupStoreOptions {
   maxPendingInbox?: number;
   maxHistoryInbox?: number;
   maxDispatchAttempts?: number;
+  maxDeferrals?: number;
   maxRevokedTombstones?: number;
 }
 
@@ -123,6 +125,7 @@ export const DEFAULT_MAX_STORED_BINDINGS = 128;
 export const DEFAULT_MAX_PENDING_INBOX = 256;
 export const DEFAULT_MAX_HISTORY_INBOX = 512;
 export const DEFAULT_MAX_DISPATCH_ATTEMPTS = 5;
+export const DEFAULT_MAX_DEFERRALS = 120;
 export const DEFAULT_MAX_REVOKED_TOMBSTONES = 4096;
 
 const MAX_ID_LENGTH = 128;
@@ -336,6 +339,7 @@ export class WakeupStore {
   private readonly maxPendingInbox: number;
   private readonly maxHistoryInbox: number;
   private readonly maxDispatchAttempts: number;
+  private readonly maxDeferrals: number;
   private readonly maxRevokedTombstones: number;
 
   private state: WakeupStoreStateV1;
@@ -350,6 +354,7 @@ export class WakeupStore {
     this.maxPendingInbox = Math.max(1, options.maxPendingInbox ?? DEFAULT_MAX_PENDING_INBOX);
     this.maxHistoryInbox = Math.max(16, options.maxHistoryInbox ?? DEFAULT_MAX_HISTORY_INBOX);
     this.maxDispatchAttempts = Math.max(1, options.maxDispatchAttempts ?? DEFAULT_MAX_DISPATCH_ATTEMPTS);
+    this.maxDeferrals = Math.max(1, options.maxDeferrals ?? DEFAULT_MAX_DEFERRALS);
     this.maxRevokedTombstones = Math.max(
       this.maxStoredBindings,
       options.maxRevokedTombstones ?? DEFAULT_MAX_REVOKED_TOMBSTONES,
@@ -453,7 +458,8 @@ export class WakeupStore {
                 || item.status === 'dropped_revoked'
                 || item.status === 'failed'
               ) ? item.status : 'failed',
-              attempts: Number.isFinite(item.attempts) ? Number(item.attempts) : 0,
+              attempts: Number.isFinite(item.attempts) ? Math.max(0, Math.floor(Number(item.attempts))) : 0,
+              deferrals: Number.isFinite(item.deferrals) ? Math.max(0, Math.floor(Number(item.deferrals))) : 0,
               createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
               updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : new Date().toISOString(),
               ...(typeof item.deliveredAt === 'string' ? { deliveredAt: item.deliveredAt } : {}),
@@ -817,17 +823,6 @@ export class WakeupStore {
         return { result: { outcome: 'not_found' }, persist: false };
       }
 
-      const existing = draft.inbox.find(r => r.bindingId === bindingId && r.eventId === eventId);
-      if (existing) {
-        if (existing.payloadHash === payloadHash) {
-          if (existing.status === 'failed' || existing.status === 'dropped_revoked') {
-            return { result: { outcome: 'terminal_duplicate', record: cloneRecord(existing) }, persist: false };
-          }
-          return { result: { outcome: 'duplicate', record: cloneRecord(existing) }, persist: false };
-        }
-        return { result: { outcome: 'conflict', existingRecord: cloneRecord(existing) }, persist: false };
-      }
-
       if (tombstone || !binding || binding.status !== 'active') {
         return {
           result: {
@@ -837,6 +832,17 @@ export class WakeupStore {
           },
           persist: false,
         };
+      }
+
+      const existing = draft.inbox.find(r => r.bindingId === bindingId && r.eventId === eventId);
+      if (existing) {
+        if (existing.payloadHash === payloadHash) {
+          if (existing.status === 'failed' || existing.status === 'dropped_revoked') {
+            return { result: { outcome: 'terminal_duplicate', record: cloneRecord(existing) }, persist: false };
+          }
+          return { result: { outcome: 'duplicate', record: cloneRecord(existing) }, persist: false };
+        }
+        return { result: { outcome: 'conflict', existingRecord: cloneRecord(existing) }, persist: false };
       }
 
       const pendingCount = draft.inbox.filter(r => isPendingLike(r.status)).length;
@@ -863,6 +869,7 @@ export class WakeupStore {
         ...(metadata ? { metadata } : {}),
         status: 'pending',
         attempts: 0,
+        deferrals: 0,
         createdAt: now,
         updatedAt: now,
       };
@@ -911,16 +918,40 @@ export class WakeupStore {
     return counts;
   }
 
-  listSessionsWithReadyInbox(nowMs = Date.now()): string[] {
-    const sessions = new Set<string>();
+  hasActionableInboxForSession(sessionKey: string): boolean {
+    const key = String(sessionKey || '').trim();
+    if (!key) return false;
     for (const record of this.state.inbox) {
+      if (record.sessionKey !== key) continue;
       if (record.status !== 'pending' && record.status !== 'deferred') continue;
-      if (record.status === 'deferred' && record.nextAttemptAt && record.nextAttemptAt > nowMs) continue;
       const binding = this.state.bindings[record.bindingId];
       if (!binding || binding.status !== 'active' || this.state.revokedIds[record.bindingId]) continue;
-      sessions.add(record.sessionKey);
+      return true;
     }
-    return Array.from(sessions);
+    return false;
+  }
+
+  listSessionsWithReadyInbox(nowMs = Date.now()): string[] {
+    const dispatchingSessions = new Set<string>();
+    for (const record of this.state.inbox) {
+      if (record.status === 'dispatching') {
+        dispatchingSessions.add(record.sessionKey);
+      }
+    }
+    const decidedSessions = new Set<string>();
+    const readySessions = new Set<string>();
+    for (const record of this.state.inbox) {
+      if (record.status !== 'pending' && record.status !== 'deferred') continue;
+      const binding = this.state.bindings[record.bindingId];
+      if (!binding || binding.status !== 'active' || this.state.revokedIds[record.bindingId]) continue;
+      if (dispatchingSessions.has(record.sessionKey) || decidedSessions.has(record.sessionKey)) continue;
+      decidedSessions.add(record.sessionKey);
+      if (record.status === 'deferred' && typeof record.nextAttemptAt === 'number' && record.nextAttemptAt > nowMs) {
+        continue;
+      }
+      readySessions.add(record.sessionKey);
+    }
+    return Array.from(readySessions);
   }
 
   getNextDeferredRetryAt(): number | null {
@@ -939,6 +970,7 @@ export class WakeupStore {
   async claimNextReadyForSession(
     sessionKey: string,
     nowMs = Date.now(),
+    options?: { ignoreBackoff?: boolean },
   ): Promise<WakeupInboxRecord | undefined> {
     const key = String(sessionKey || '').trim();
     if (!key) return undefined;
@@ -960,8 +992,15 @@ export class WakeupStore {
           mutated = true;
           continue;
         }
-        if (record.status === 'deferred' && record.nextAttemptAt && record.nextAttemptAt > nowMs) {
-          continue;
+        // Strict per-session FIFO: do not skip a deferred head-of-line record
+        // whose backoff window has not elapsed yet.
+        if (
+          !options?.ignoreBackoff
+          && record.status === 'deferred'
+          && typeof record.nextAttemptAt === 'number'
+          && record.nextAttemptAt > nowMs
+        ) {
+          break;
         }
         record.status = 'dispatching';
         record.attempts += 1;
@@ -1005,20 +1044,28 @@ export class WakeupStore {
         record.updatedAt = nowIso;
         record.nextAttemptAt = undefined;
         record.lastError = 'binding_revoked';
-      } else if (record.attempts >= this.maxDispatchAttempts) {
-        record.status = 'failed';
-        record.updatedAt = nowIso;
-        record.nextAttemptAt = undefined;
-        record.lastError = reason
-          ? `max_dispatch_attempts_exceeded:${reason}`.slice(0, 512)
-          : 'max_dispatch_attempts_exceeded';
       } else {
-        record.status = 'deferred';
-        const backoffMultiplier = 2 ** Math.min(4, Math.max(0, record.attempts - 1));
-        const cappedDelay = Math.min(60_000, Math.max(50, retryDelayMs) * backoffMultiplier);
-        record.nextAttemptAt = nowMs + cappedDelay;
-        record.updatedAt = nowIso;
-        record.lastError = reason;
+        // Temporary deferrals happen before LLM execution starts, so refund the
+        // pre-incremented dispatch attempt and track deferrals on their own
+        // bounded budget (`maxDeferrals`).
+        record.attempts = Math.max(0, record.attempts - 1);
+        const nextDeferrals = (record.deferrals ?? 0) + 1;
+        record.deferrals = nextDeferrals;
+        if (nextDeferrals >= this.maxDeferrals) {
+          record.status = 'failed';
+          record.updatedAt = nowIso;
+          record.nextAttemptAt = undefined;
+          record.lastError = reason
+            ? `max_deferrals_exceeded:${reason}`.slice(0, 512)
+            : 'max_deferrals_exceeded';
+        } else {
+          record.status = 'deferred';
+          const backoffMultiplier = 2 ** Math.min(4, Math.max(0, nextDeferrals - 1));
+          const cappedDelay = Math.min(60_000, Math.max(50, retryDelayMs) * backoffMultiplier);
+          record.nextAttemptAt = nowMs + cappedDelay;
+          record.updatedAt = nowIso;
+          record.lastError = reason;
+        }
       }
       return { result: cloneRecord(record), persist: true };
     });

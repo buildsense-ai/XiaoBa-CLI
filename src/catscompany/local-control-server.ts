@@ -41,6 +41,23 @@ export interface ResolvedLocalControlEnvConfig {
   token?: string;
   tokenFilePath?: string;
   storeFilePath?: string;
+  deferRetryMs?: number;
+  maxDispatchAttempts?: number;
+  maxDeferrals?: number;
+}
+
+function parseOptionalPositiveIntEnv(
+  env: NodeJS.ProcessEnv,
+  name: string,
+  minValue = 1,
+): number | undefined {
+  const raw = String(env[name] ?? '').trim();
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < minValue || String(parsed) !== raw) {
+    throw new Error(`Invalid ${name}: ${raw}`);
+  }
+  return parsed;
 }
 
 export function resolveLocalControlEnvConfig(
@@ -57,12 +74,18 @@ export function resolveLocalControlEnvConfig(
   const token = String(env.XIAOBA_LOCAL_CONTROL_TOKEN ?? '').trim() || undefined;
   const tokenFilePath = String(env.XIAOBA_LOCAL_CONTROL_TOKEN_FILE ?? '').trim() || undefined;
   const storeFilePath = String(env.XIAOBA_WAKEUP_STORE_PATH ?? '').trim() || undefined;
+  const deferRetryMs = parseOptionalPositiveIntEnv(env, 'XIAOBA_WAKEUP_DEFER_RETRY_MS', 50);
+  const maxDispatchAttempts = parseOptionalPositiveIntEnv(env, 'XIAOBA_WAKEUP_MAX_DISPATCH_ATTEMPTS', 1);
+  const maxDeferrals = parseOptionalPositiveIntEnv(env, 'XIAOBA_WAKEUP_MAX_DEFERRALS', 1);
   return {
     enabled: true,
     port: parsed,
     token,
     tokenFilePath,
     storeFilePath,
+    deferRetryMs,
+    maxDispatchAttempts,
+    maxDeferrals,
   };
 }
 

@@ -78,6 +78,8 @@ export interface CatsCompanyConfig {
     tokenFilePath?: string;
     storeFilePath?: string;
     deferRetryMs?: number;
+    maxDispatchAttempts?: number;
+    maxDeferrals?: number;
   };
 }
 

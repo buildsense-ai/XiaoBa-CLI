@@ -137,6 +137,9 @@ test('resolveLocalControlEnvConfig is opt-in and validates port bounds', () => {
     token: undefined,
     tokenFilePath: undefined,
     storeFilePath: undefined,
+    deferRetryMs: undefined,
+    maxDispatchAttempts: undefined,
+    maxDeferrals: undefined,
   });
   assert.throws(() => resolveLocalControlEnvConfig({ XIAOBA_LOCAL_CONTROL_PORT: '70000' }));
   assert.throws(() => resolveLocalControlEnvConfig({ XIAOBA_LOCAL_CONTROL_PORT: 'abc' }));
@@ -912,50 +915,54 @@ test('PR-2 P1 regressions: route validation, transactional write rollback, tombs
   assert.ok(replies.length >= 1);
 });
 
-test('WakeupDispatcher serializes per-session drains and retries deferred records', async (t) => {
-  const dir = makeTempDir('xiaoba-dispatcher-');
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const store = new WakeupStore({ filePath: path.join(dir, 'state.json') });
-  await store.registerBinding({
-    bindingId: 'b-disp',
-    sessionKey: 'cc_user:disp1',
-    topic: 'p2p_disp',
-    source: 'cluster_watcher',
-  });
-  await store.enqueueWakeup({ bindingId: 'b-disp', eventId: 'd1', summary: 's1', prompt: 'p1' });
-  await store.enqueueWakeup({ bindingId: 'b-disp', eventId: 'd2', summary: 's2', prompt: 'p2' });
+test('WakeupDispatcher serializes per-session drains strictly in FIFO order across deferred retries', async (t) => {
+  // Run multiple iterations to verify there is zero millisecond-race overtaking (N2).
+  for (let round = 0; round < 10; round += 1) {
+    const dir = makeTempDir(`xiaoba-dispatcher-${round}-`);
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const store = new WakeupStore({ filePath: path.join(dir, 'state.json') });
+    await store.registerBinding({
+      bindingId: 'b-disp',
+      sessionKey: 'cc_user:disp1',
+      topic: 'p2p_disp',
+      source: 'cluster_watcher',
+    });
+    await store.enqueueWakeup({ bindingId: 'b-disp', eventId: 'd1', summary: 's1', prompt: 'p1' });
+    await store.enqueueWakeup({ bindingId: 'b-disp', eventId: 'd2', summary: 's2', prompt: 'p2' });
 
-  let attempts = 0;
-  const delivered: string[] = [];
-  const dispatcher = new WakeupDispatcher({
-    store,
-    isOperational: () => true,
-    isSessionBlocked: () => false,
-    defaultDeferRetryMs: 50,
-    dispatchRecord: async (record) => {
-      attempts += 1;
-      if (attempts === 1) {
-        return { status: 'deferred', retryDelayMs: 50, reason: 'busy_once' };
-      }
-      delivered.push(record.eventId);
-      return { status: 'delivered' };
-    },
-  });
-  t.after(() => dispatcher.stop());
+    let attempts = 0;
+    const delivered: string[] = [];
+    const dispatcher = new WakeupDispatcher({
+      store,
+      isOperational: () => true,
+      isSessionBlocked: () => false,
+      defaultDeferRetryMs: 50,
+      dispatchRecord: async (record) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return { status: 'deferred', retryDelayMs: 50, reason: 'busy_once' };
+        }
+        delivered.push(record.eventId);
+        return { status: 'delivered' };
+      },
+    });
+    t.after(() => dispatcher.stop());
 
-  dispatcher.scheduleAllReady();
-  await waitUntil(() => delivered.length === 2);
-  assert.deepEqual(delivered, ['d1', 'd2']);
+    dispatcher.scheduleAllReady();
+    await waitUntil(() => delivered.length === 2);
+    assert.deepEqual(delivered, ['d1', 'd2'], `round ${round} violated FIFO order`);
+    dispatcher.stop();
+  }
 });
 
 test('Monday review regressions: bounded defer retries (P1), terminal eventId 409 (P2), preserve interrupted marker (P3), quota pause /resume recovery (P4), EADDRINUSE degrade (M5), and corrupt state backup (M6)', async (t) => {
   const dir = makeTempDir('xiaoba-wakeup-monday-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  // P1: Deferred records MUST stop after maxDispatchAttempts (no unbounded retry loop)
+  // P1: Deferred records MUST stop after maxDeferrals (no unbounded retry loop)
   const deferStore = new WakeupStore({
     filePath: path.join(dir, 'defer-bounded.json'),
-    maxDispatchAttempts: 3,
+    maxDeferrals: 3,
   });
   await deferStore.registerBinding({
     bindingId: 'b-defer',
@@ -989,8 +996,9 @@ test('Monday review regressions: bounded defer retries (P1), terminal eventId 40
   if (deferEnq.outcome === 'accepted') {
     const rec = deferStore.getRecord(deferEnq.record.id);
     assert.equal(rec?.status, 'failed');
-    assert.equal(rec?.attempts, 3);
-    assert.match(rec?.lastError || '', /max_dispatch_attempts_exceeded/);
+    assert.equal(rec?.attempts, 0);
+    assert.equal(rec?.deferrals, 3);
+    assert.match(rec?.lastError || '', /max_deferrals_exceeded/);
   }
 
   // P2: Re-submitting an eventId whose record ended in `failed` returns 409 EVENT_ID_TERMINAL (not 202)
@@ -1147,4 +1155,171 @@ test('Monday review regressions: bounded defer retries (P1), terminal eventId 40
   const backups = fs.readdirSync(dir).filter(f => f.startsWith('corrupt-state.json.corrupt-'));
   assert.equal(backups.length, 1);
   assert.equal(fs.readFileSync(path.join(dir, backups[0]), 'utf8'), '{not valid json');
+});
+
+test('Monday round-2 regressions: busy deferrals do not burn dispatch attempts & wake immediately on idle (N1), strict head-of-line FIFO (N2), and revoked 410 precedes terminal_duplicate 409 (N3)', async (t) => {
+  const dir = makeTempDir('xiaoba-wakeup-monday-r2-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // N1a: Repeated temporary deferrals (> maxDispatchAttempts) do NOT fail the event and leave attempts === 0
+  const n1Store = new WakeupStore({
+    filePath: path.join(dir, 'n1.json'),
+    maxDispatchAttempts: 2,
+    maxDeferrals: 10,
+  });
+  await n1Store.registerBinding({
+    bindingId: 'b-n1',
+    sessionKey: 'cc_group:grp_n1',
+    topic: 'grp_n1',
+    source: 'cluster_watcher',
+  });
+  const n1Enq = await n1Store.enqueueWakeup({
+    bindingId: 'b-n1',
+    eventId: 'evt-long-busy',
+    summary: 'stage done during long turn',
+    prompt: 'proceed',
+  });
+  assert.equal(n1Enq.outcome, 'accepted');
+  for (let i = 0; i < 6; i += 1) {
+    const claimed = await n1Store.claimNextReadyForSession('cc_group:grp_n1', Date.now(), { ignoreBackoff: true });
+    assert.ok(claimed, `iteration ${i} should claim`);
+    const deferred = await n1Store.markDeferred(claimed.id, 50, 'execution_reserved');
+    assert.equal(deferred?.status, 'deferred');
+    assert.equal(deferred?.attempts, 0);
+    assert.equal(deferred?.deferrals, i + 1);
+  }
+  const finalClaim = await n1Store.claimNextReadyForSession('cc_group:grp_n1', Date.now(), { ignoreBackoff: true });
+  assert.ok(finalClaim);
+  assert.equal(finalClaim.attempts, 1);
+  await n1Store.markDelivered(finalClaim.id);
+  assert.equal(n1Store.getBindingCounts('b-n1').delivered, 1);
+
+  // N1b: Real bot path - long backoff (5000ms) is bypassed immediately once user turn releases session execution
+  const n1BotStorePath = path.join(dir, 'n1-bot.json');
+  const n1BotTokenPath = path.join(dir, 'n1-bot.token');
+  const { bot: n1Bot, replies: n1Replies } = createFakeBotHarness(n1BotStorePath, n1BotTokenPath);
+  n1Bot.localControlConfig = {
+    enabled: true,
+    port: 0,
+    storeFilePath: n1BotStorePath,
+    tokenFilePath: n1BotTokenPath,
+    deferRetryMs: 5000,
+    maxDispatchAttempts: 2,
+    maxDeferrals: 120,
+  };
+  t.after(async () => {
+    await n1Bot.destroy().catch(() => undefined);
+  });
+  await n1Bot.startLocalControlIfConfigured();
+  const n1Addr = n1Bot.getLocalControlAddress();
+  assert.ok(n1Addr);
+  const n1Token = fs.readFileSync(n1BotTokenPath, 'utf8').trim();
+  const n1Headers = { Authorization: `Bearer ${n1Token}`, 'Content-Type': 'application/json' };
+  const n1Topic = `grp_n1_bot_${randomUUID().slice(0, 8)}`;
+  const n1Key = `cc_group:${n1Topic}`;
+  const n1Session = n1Bot.sessionManager.getOrCreate(n1Key);
+  t.after(() => SessionStore.getInstance().deleteSession(n1Key));
+  n1Session.handleExternalWakeup = async () => ({
+    status: 'executed',
+    result: { text: 'woke-immediately', visibleToUser: true, taskOutcome: 'completed' },
+  });
+
+  await fetch(`http://${n1Addr.host}:${n1Addr.port}/v1/bindings`, {
+    method: 'POST',
+    headers: n1Headers,
+    body: JSON.stringify({ bindingId: 'b-n1-bot', sessionKey: n1Key, topic: n1Topic, source: 'cluster_watcher' }),
+  });
+  // Hold session busy so the wakeup enters a 5000ms deferred backoff
+  assert.equal(n1Bot.tryReserveSessionExecution(n1Key, n1Session), true);
+  await fetch(`http://${n1Addr.host}:${n1Addr.port}/v1/wakeup`, {
+    method: 'POST',
+    headers: n1Headers,
+    body: JSON.stringify({ bindingId: 'b-n1-bot', eventId: 'evt-immediate-idle', summary: 's', prompt: 'p' }),
+  });
+  await waitUntil(() => n1Bot.getWakeupStore().getBindingCounts('b-n1-bot').deferred === 1);
+  // Release session after 40ms -> must wake well before the 5000ms backoff expires
+  const releaseStart = Date.now();
+  n1Bot.releaseSessionExecution(n1Key);
+  await waitUntil(() => n1Replies.length === 1, 1500);
+  assert.ok(Date.now() - releaseStart < 1500, 'Expected immediate wakeup on session idle without waiting 5s backoff');
+  assert.equal(n1Replies[0].text, 'woke-immediately');
+
+  // N1c: Env config parsing exposes deferRetryMs, maxDeferrals, maxDispatchAttempts and rejects invalid values
+  const parsedEnv = resolveLocalControlEnvConfig({
+    XIAOBA_LOCAL_CONTROL_PORT: '19001',
+    XIAOBA_WAKEUP_DEFER_RETRY_MS: '2500',
+    XIAOBA_WAKEUP_MAX_DEFERRALS: '240',
+    XIAOBA_WAKEUP_MAX_DISPATCH_ATTEMPTS: '8',
+  });
+  assert.equal(parsedEnv.enabled, true);
+  assert.equal(parsedEnv.deferRetryMs, 2500);
+  assert.equal(parsedEnv.maxDeferrals, 240);
+  assert.equal(parsedEnv.maxDispatchAttempts, 8);
+  assert.throws(() => resolveLocalControlEnvConfig({
+    XIAOBA_LOCAL_CONTROL_PORT: '19001',
+    XIAOBA_WAKEUP_MAX_DEFERRALS: '0',
+  }), /Invalid XIAOBA_WAKEUP_MAX_DEFERRALS/);
+  assert.throws(() => resolveLocalControlEnvConfig({
+    XIAOBA_LOCAL_CONTROL_PORT: '19001',
+    XIAOBA_WAKEUP_DEFER_RETRY_MS: '10',
+  }), /Invalid XIAOBA_WAKEUP_DEFER_RETRY_MS/);
+
+  // N2: Strict per-session FIFO — a pending d2 MUST NOT overtake a deferred head-of-line d1
+  const fifoStore = new WakeupStore({ filePath: path.join(dir, 'fifo.json') });
+  await fifoStore.registerBinding({
+    bindingId: 'b-fifo',
+    sessionKey: 'cc_group:grp_fifo',
+    topic: 'grp_fifo',
+    source: 'cluster_watcher',
+  });
+  await fifoStore.enqueueWakeup({ bindingId: 'b-fifo', eventId: 'stage-1', summary: 's1', prompt: 'p1' });
+  await fifoStore.enqueueWakeup({ bindingId: 'b-fifo', eventId: 'stage-2', summary: 's2', prompt: 'p2' });
+  const c1 = await fifoStore.claimNextReadyForSession('cc_group:grp_fifo');
+  assert.equal(c1?.eventId, 'stage-1');
+  const d1 = await fifoStore.markDeferred(c1!.id, 5000, 'busy');
+  assert.equal(d1?.status, 'deferred');
+  const beforeDue = (d1!.nextAttemptAt!) - 100;
+  assert.deepEqual(fifoStore.listSessionsWithReadyInbox(beforeDue), []);
+  assert.equal(await fifoStore.claimNextReadyForSession('cc_group:grp_fifo', beforeDue), undefined);
+  const afterDue = (d1!.nextAttemptAt!) + 10;
+  assert.deepEqual(fifoStore.listSessionsWithReadyInbox(afterDue), ['cc_group:grp_fifo']);
+  const c1Retry = await fifoStore.claimNextReadyForSession('cc_group:grp_fifo', afterDue);
+  assert.equal(c1Retry?.eventId, 'stage-1');
+  await fifoStore.markDelivered(c1Retry!.id);
+  const c2 = await fifoStore.claimNextReadyForSession('cc_group:grp_fifo', afterDue);
+  assert.equal(c2?.eventId, 'stage-2');
+
+  // N3: Revoked binding MUST return 410 BINDING_REVOKED even when re-submitting a previously dropped_revoked eventId
+  const n3Store = new WakeupStore({ filePath: path.join(dir, 'n3.json') });
+  const n3TokenFile = path.join(dir, 'n3.token');
+  const n3Server = new LocalControlServer({ port: 0, store: n3Store, tokenFilePath: n3TokenFile });
+  const n3Addr = await n3Server.start();
+  t.after(() => n3Server.close());
+  const n3Token = fs.readFileSync(n3TokenFile, 'utf8').trim();
+  const n3Headers = { Authorization: `Bearer ${n3Token}`, 'Content-Type': 'application/json' };
+  const n3Base = `http://${n3Addr.host}:${n3Addr.port}`;
+  await fetch(`${n3Base}/v1/bindings`, {
+    method: 'POST',
+    headers: n3Headers,
+    body: JSON.stringify({ bindingId: 'b-n3', sessionKey: 'cc_group:grp_n3', topic: 'grp_n3', source: 'cluster_watcher' }),
+  });
+  const n3First = await fetch(`${n3Base}/v1/wakeup`, {
+    method: 'POST',
+    headers: n3Headers,
+    body: JSON.stringify({ bindingId: 'b-n3', eventId: 'evt-rev-same', summary: 's', prompt: 'p' }),
+  });
+  assert.equal(n3First.status, 202);
+  // Revoke binding (marks evt-rev-same as dropped_revoked)
+  await n3Store.revokeBinding('b-n3', 'stop_task');
+  assert.equal(n3Store.getBindingCounts('b-n3').droppedRevoked, 1);
+  // Re-submitting the SAME eventId must immediately get 410 BINDING_REVOKED (not 409 EVENT_ID_TERMINAL)
+  const n3RetrySame = await fetch(`${n3Base}/v1/wakeup`, {
+    method: 'POST',
+    headers: n3Headers,
+    body: JSON.stringify({ bindingId: 'b-n3', eventId: 'evt-rev-same', summary: 's', prompt: 'p' }),
+  });
+  assert.equal(n3RetrySame.status, 410);
+  const n3Body = await n3RetrySame.json() as any;
+  assert.equal(n3Body.code, 'BINDING_REVOKED');
+  assert.equal(n3Body.revokeReason, 'stop_task');
 });

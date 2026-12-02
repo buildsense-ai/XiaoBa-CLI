@@ -2564,7 +2564,7 @@ export class CatsCompanyBot {
       }
       if (result.handled) {
         if (command.toLowerCase() === 'resume' && !this.shuttingDown) {
-          this.wakeupDispatcher?.scheduleSession(key);
+          this.wakeupDispatcher?.notifySessionReady(key);
         }
         return;
       }
@@ -3596,12 +3596,20 @@ export class CatsCompanyBot {
     if (timeout) clearTimeout(timeout);
   }
 
-  private releaseSessionExecution(sessionKey: string): void {
+  private releaseSessionExecution(
+    sessionKey: string,
+    options?: { fromExternalWakeup?: boolean },
+  ): void {
     this.sessionExecutionReservations?.delete(sessionKey);
     if (!this.shuttingDown && this.wakeupDispatcher) {
+      const fromExternalWakeup = options?.fromExternalWakeup === true;
       queueMicrotask(() => {
         if (!this.shuttingDown) {
-          this.wakeupDispatcher?.scheduleSession(sessionKey);
+          if (fromExternalWakeup) {
+            this.wakeupDispatcher?.scheduleSession(sessionKey);
+          } else {
+            this.wakeupDispatcher?.notifySessionReady(sessionKey);
+          }
         }
       });
     }
@@ -5514,6 +5522,9 @@ export class CatsCompanyBot {
     let storeFilePath: string | undefined;
     let token: string | undefined;
     let tokenFilePath: string | undefined;
+    let deferRetryMs: number | undefined;
+    let maxDispatchAttempts: number | undefined;
+    let maxDeferrals: number | undefined;
     const explicit = this.localControlConfig;
     try {
       const envCfg = resolveLocalControlEnvConfig();
@@ -5525,13 +5536,20 @@ export class CatsCompanyBot {
       storeFilePath = explicit?.storeFilePath ?? envCfg.storeFilePath;
       token = explicit?.token ?? envCfg.token;
       tokenFilePath = explicit?.tokenFilePath ?? envCfg.tokenFilePath;
+      deferRetryMs = explicit?.deferRetryMs ?? envCfg.deferRetryMs;
+      maxDispatchAttempts = explicit?.maxDispatchAttempts ?? envCfg.maxDispatchAttempts;
+      maxDeferrals = explicit?.maxDeferrals ?? envCfg.maxDeferrals;
     } catch (error: any) {
       Logger.warning(`[CatsCompany] 本地唤醒控制面配置无效，已跳过启动: ${error?.message || error}`);
       return;
     }
 
     try {
-      const store = new WakeupStore({ filePath: storeFilePath });
+      const store = new WakeupStore({
+        filePath: storeFilePath,
+        ...(typeof maxDispatchAttempts === 'number' ? { maxDispatchAttempts } : {}),
+        ...(typeof maxDeferrals === 'number' ? { maxDeferrals } : {}),
+      });
       const dispatcher = new WakeupDispatcher({
         store,
         isOperational: () => !this.shuttingDown && this.connectorReady,
@@ -5540,7 +5558,7 @@ export class CatsCompanyBot {
           || (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0
         ),
         dispatchRecord: (record) => this.dispatchExternalWakeupRecord(record),
-        defaultDeferRetryMs: explicit?.deferRetryMs,
+        defaultDeferRetryMs: deferRetryMs,
         onError: (error: any) => {
           Logger.warning(`[CatsCompany] 外部唤醒调度异常: ${error?.message || error}`);
         },
@@ -5750,7 +5768,7 @@ export class CatsCompanyBot {
             summary: '外部唤醒异常中止',
           }, { preserveInterruptedTurn: true });
         }
-        this.releaseSessionExecution(sessionKey);
+        this.releaseSessionExecution(sessionKey, { fromExternalWakeup: true });
         shouldDrainUserQueue = !this.shuttingDown && (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0;
       }
     });
