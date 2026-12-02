@@ -472,6 +472,16 @@ export class LocalControlServer {
           error: `Wakeup inbox cap (${result.maxPendingInbox}) reached`,
         });
         return;
+      case 'terminal_duplicate':
+        sendJson(res, 409, {
+          ok: false,
+          code: 'EVENT_ID_TERMINAL',
+          error: 'eventId already ended in a terminal failed or revoked state; supply a new eventId to retry',
+          existingRecordId: result.record.id,
+          status: result.record.status,
+          ...(result.record.lastError ? { lastError: result.record.lastError } : {}),
+        });
+        return;
       case 'duplicate':
         sendJson(res, 202, {
           ok: true,

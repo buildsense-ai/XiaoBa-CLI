@@ -5509,50 +5509,69 @@ export class CatsCompanyBot {
 
   private async startLocalControlIfConfigured(): Promise<void> {
     if (this.localControlServer) return;
+    let enabled = false;
+    let port: number | undefined;
+    let storeFilePath: string | undefined;
+    let token: string | undefined;
+    let tokenFilePath: string | undefined;
     const explicit = this.localControlConfig;
-    const envCfg = resolveLocalControlEnvConfig();
-    const enabled = explicit
-      ? (explicit.enabled !== false && typeof explicit.port === 'number')
-      : envCfg.enabled;
-    if (!enabled) return;
+    try {
+      const envCfg = resolveLocalControlEnvConfig();
+      enabled = explicit
+        ? (explicit.enabled !== false && typeof explicit.port === 'number')
+        : envCfg.enabled;
+      if (!enabled) return;
+      port = explicit?.port ?? envCfg.port!;
+      storeFilePath = explicit?.storeFilePath ?? envCfg.storeFilePath;
+      token = explicit?.token ?? envCfg.token;
+      tokenFilePath = explicit?.tokenFilePath ?? envCfg.tokenFilePath;
+    } catch (error: any) {
+      Logger.warning(`[CatsCompany] 本地唤醒控制面配置无效，已跳过启动: ${error?.message || error}`);
+      return;
+    }
 
-    const port = explicit?.port ?? envCfg.port!;
-    const storeFilePath = explicit?.storeFilePath ?? envCfg.storeFilePath;
-    const token = explicit?.token ?? envCfg.token;
-    const tokenFilePath = explicit?.tokenFilePath ?? envCfg.tokenFilePath;
+    try {
+      const store = new WakeupStore({ filePath: storeFilePath });
+      const dispatcher = new WakeupDispatcher({
+        store,
+        isOperational: () => !this.shuttingDown && this.connectorReady,
+        isSessionBlocked: (sessionKey) => (
+          Boolean(this.sessionForkController?.isLocked(sessionKey))
+          || (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0
+        ),
+        dispatchRecord: (record) => this.dispatchExternalWakeupRecord(record),
+        defaultDeferRetryMs: explicit?.deferRetryMs,
+        onError: (error: any) => {
+          Logger.warning(`[CatsCompany] 外部唤醒调度异常: ${error?.message || error}`);
+        },
+      });
 
-    const store = new WakeupStore({ filePath: storeFilePath });
-    this.wakeupStore = store;
-    this.wakeupDispatcher = new WakeupDispatcher({
-      store,
-      isOperational: () => !this.shuttingDown && this.connectorReady,
-      isSessionBlocked: (sessionKey) => (
-        Boolean(this.sessionForkController?.isLocked(sessionKey))
-        || (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0
-      ),
-      dispatchRecord: (record) => this.dispatchExternalWakeupRecord(record),
-      defaultDeferRetryMs: explicit?.deferRetryMs,
-      onError: (error: any) => {
-        Logger.warning(`[CatsCompany] 外部唤醒调度异常: ${error?.message || error}`);
-      },
-    });
-
-    const server = new LocalControlServer({
-      port,
-      store,
-      token,
-      tokenFilePath,
-      validateBindingRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
-      getSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
-      onWakeupAccepted: (binding) => {
-        if (!this.shuttingDown && this.connectorReady) {
-          this.wakeupDispatcher?.scheduleSession(binding.sessionKey);
-        }
-      },
-    });
-    const addr = await server.start();
-    this.localControlServer = server;
-    Logger.info(`[CatsCompany] 本地唤醒控制面已监听 http://${addr.host}:${addr.port}`);
+      const server = new LocalControlServer({
+        port: port!,
+        store,
+        token,
+        tokenFilePath,
+        validateBindingRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
+        getSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
+        onWakeupAccepted: (binding) => {
+          if (!this.shuttingDown && this.connectorReady) {
+            this.wakeupDispatcher?.scheduleSession(binding.sessionKey);
+          }
+        },
+      });
+      const addr = await server.start();
+      this.wakeupStore = store;
+      this.wakeupDispatcher = dispatcher;
+      this.localControlServer = server;
+      Logger.info(`[CatsCompany] 本地唤醒控制面已监听 http://${addr.host}:${addr.port}`);
+    } catch (error: any) {
+      this.wakeupStore = undefined;
+      this.wakeupDispatcher = undefined;
+      this.localControlServer = undefined;
+      Logger.warning(
+        `[CatsCompany] 本地唤醒控制面启动失败 (port=${port})，已降级关闭唤醒通道，不影响正常聊天连接: ${error?.message || error}`,
+      );
+    }
   }
 
   private async recoverAndScheduleExternalWakeups(): Promise<void> {
@@ -5651,7 +5670,7 @@ export class CatsCompanyBot {
           this.finishConversationTask(sessionKey, task, {
             state: 'cancelled',
             summary: '外部唤醒已延后等待会话空闲',
-          }, { preserveInterruptedTurn: false });
+          }, { preserveInterruptedTurn: true });
           taskFinished = true;
           return { status: 'deferred', reason: wakeupResult.reason };
         }
@@ -5666,7 +5685,7 @@ export class CatsCompanyBot {
           this.finishConversationTask(sessionKey, task, {
             state: 'cancelled',
             summary: '外部唤醒因会话已停止或清空而丢弃',
-          }, { preserveInterruptedTurn: false });
+          }, { preserveInterruptedTurn: true });
           taskFinished = true;
           return { status: 'dropped_revoked', reason: 'invalidated_during_turn' };
         }
@@ -5675,7 +5694,7 @@ export class CatsCompanyBot {
           this.finishConversationTask(sessionKey, task, {
             state: 'stale',
             summary: 'Agent 正在重启，外部唤醒将自动重试',
-          }, { preserveInterruptedTurn: false });
+          }, { preserveInterruptedTurn: true });
           taskFinished = true;
           return { status: 'deferred', reason: 'shutting_down' };
         }
@@ -5696,7 +5715,8 @@ export class CatsCompanyBot {
         const status = replySendError
           ? { state: 'failed' as const, summary: '外部唤醒回复发送失败', error: replySendError }
           : this.taskStatusForResult(result, replyDelivered);
-        this.finishConversationTask(sessionKey, task, status, { preserveInterruptedTurn: false });
+        // External wakeup completion must never clear an unrelated user turn's interrupted marker.
+        this.finishConversationTask(sessionKey, task, status, { preserveInterruptedTurn: true });
         taskFinished = true;
 
         if (result.contextPersistenceFailed) {
@@ -5718,7 +5738,7 @@ export class CatsCompanyBot {
             state: 'failed',
             summary: '外部唤醒执行失败',
             error: error?.message || String(error),
-          }, { preserveInterruptedTurn: false });
+          }, { preserveInterruptedTurn: true });
           taskFinished = true;
         }
         return { status: 'failed', error: error?.message || String(error) };
@@ -5728,7 +5748,7 @@ export class CatsCompanyBot {
           this.finishConversationTask(sessionKey, task, {
             state: 'failed',
             summary: '外部唤醒异常中止',
-          }, { preserveInterruptedTurn: false });
+          }, { preserveInterruptedTurn: true });
         }
         this.releaseSessionExecution(sessionKey);
         shouldDrainUserQueue = !this.shuttingDown && (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0;

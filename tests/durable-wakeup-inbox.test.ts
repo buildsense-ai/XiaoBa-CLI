@@ -1,23 +1,46 @@
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { AgentSession } from '../src/core/agent-session';
-import { CreditTaskRuntime, currentCreditTask } from '../src/core/credit-task-runtime';
-import { MessageSessionManager } from '../src/core/message-session-manager';
-import { collectInterruptedTurns, markInterruptedTurn } from '../src/core/interrupted-turn-recovery';
-import { AIService } from '../src/utils/ai-service';
-import { PathResolver } from '../src/utils/path-resolver';
-import { SessionStore } from '../src/utils/session-store';
-import { SkillManager } from '../src/skills/skill-manager';
-import { ToolManager } from '../src/tools/tool-manager';
-import { CatsCompanyBot } from '../src/catscompany';
-import { WakeupStore } from '../src/catscompany/wakeup-store';
-import { WakeupDispatcher } from '../src/catscompany/wakeup-dispatcher';
-import { LocalControlServer, resolveLocalControlEnvConfig } from '../src/catscompany/local-control-server';
+import { createRequire } from 'node:module';
+
+// Self-contained test runtime data root isolation (M8) before loading SessionStore / PathResolver.
+const ISOLATED_TEST_DATA_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-wakeup-test-root-'));
+const PREV_XIAOBA_USER_DATA_DIR = process.env.XIAOBA_USER_DATA_DIR;
+process.env.XIAOBA_USER_DATA_DIR = ISOLATED_TEST_DATA_ROOT;
+
+const require = createRequire(import.meta.url);
+const { AgentSession } = require('../src/core/agent-session') as typeof import('../src/core/agent-session');
+const { CreditTaskRuntime, currentCreditTask } = require('../src/core/credit-task-runtime') as typeof import('../src/core/credit-task-runtime');
+const { MessageSessionManager } = require('../src/core/message-session-manager') as typeof import('../src/core/message-session-manager');
+const {
+  collectInterruptedTurns,
+  markInterruptedTurn,
+  markInterruptedTurnManualReview,
+} = require('../src/core/interrupted-turn-recovery') as typeof import('../src/core/interrupted-turn-recovery');
+const { AIService } = require('../src/utils/ai-service') as typeof import('../src/utils/ai-service');
+const { Logger } = require('../src/utils/logger') as typeof import('../src/utils/logger');
+const { PathResolver } = require('../src/utils/path-resolver') as typeof import('../src/utils/path-resolver');
+const { SessionStore } = require('../src/utils/session-store') as typeof import('../src/utils/session-store');
+const { SkillManager } = require('../src/skills/skill-manager') as typeof import('../src/skills/skill-manager');
+const { ToolManager } = require('../src/tools/tool-manager') as typeof import('../src/tools/tool-manager');
+const { CatsCompanyBot } = require('../src/catscompany') as typeof import('../src/catscompany');
+const { WakeupStore } = require('../src/catscompany/wakeup-store') as typeof import('../src/catscompany/wakeup-store');
+const { WakeupDispatcher } = require('../src/catscompany/wakeup-dispatcher') as typeof import('../src/catscompany/wakeup-dispatcher');
+const { LocalControlServer, resolveLocalControlEnvConfig } = require('../src/catscompany/local-control-server') as typeof import('../src/catscompany/local-control-server');
+
+after(() => {
+  Logger.closeLogFile();
+  if (PREV_XIAOBA_USER_DATA_DIR === undefined) {
+    delete process.env.XIAOBA_USER_DATA_DIR;
+  } else {
+    process.env.XIAOBA_USER_DATA_DIR = PREV_XIAOBA_USER_DATA_DIR;
+  }
+  fs.rmSync(ISOLATED_TEST_DATA_ROOT, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+});
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -923,4 +946,205 @@ test('WakeupDispatcher serializes per-session drains and retries deferred record
   dispatcher.scheduleAllReady();
   await waitUntil(() => delivered.length === 2);
   assert.deepEqual(delivered, ['d1', 'd2']);
+});
+
+test('Monday review regressions: bounded defer retries (P1), terminal eventId 409 (P2), preserve interrupted marker (P3), quota pause /resume recovery (P4), EADDRINUSE degrade (M5), and corrupt state backup (M6)', async (t) => {
+  const dir = makeTempDir('xiaoba-wakeup-monday-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // P1: Deferred records MUST stop after maxDispatchAttempts (no unbounded retry loop)
+  const deferStore = new WakeupStore({
+    filePath: path.join(dir, 'defer-bounded.json'),
+    maxDispatchAttempts: 3,
+  });
+  await deferStore.registerBinding({
+    bindingId: 'b-defer',
+    sessionKey: 'cc_group:grp_defer_cap',
+    topic: 'grp_defer_cap',
+    source: 'cluster_watcher',
+  });
+  const deferEnq = await deferStore.enqueueWakeup({
+    bindingId: 'b-defer',
+    eventId: 'evt-defer-cap',
+    summary: 'paused session',
+    prompt: 'wait',
+  });
+  assert.equal(deferEnq.outcome, 'accepted');
+  let deferCalls = 0;
+  const deferDispatcher = new WakeupDispatcher({
+    store: deferStore,
+    isOperational: () => true,
+    isSessionBlocked: () => false,
+    defaultDeferRetryMs: 50,
+    dispatchRecord: async () => {
+      deferCalls += 1;
+      return { status: 'deferred', retryDelayMs: 50, reason: 'credit_task_paused' };
+    },
+  });
+  t.after(() => deferDispatcher.stop());
+  deferDispatcher.scheduleAllReady();
+  await waitUntil(() => deferStore.getBindingCounts('b-defer').failed === 1, 4000);
+  await new Promise(r => setTimeout(r, 150));
+  assert.equal(deferCalls, 3);
+  if (deferEnq.outcome === 'accepted') {
+    const rec = deferStore.getRecord(deferEnq.record.id);
+    assert.equal(rec?.status, 'failed');
+    assert.equal(rec?.attempts, 3);
+    assert.match(rec?.lastError || '', /max_dispatch_attempts_exceeded/);
+  }
+
+  // P2: Re-submitting an eventId whose record ended in `failed` returns 409 EVENT_ID_TERMINAL (not 202)
+  const p2TokenFile = path.join(dir, 'p2.token');
+  const p2Server = new LocalControlServer({
+    port: 0,
+    store: deferStore,
+    tokenFilePath: p2TokenFile,
+  });
+  const p2Addr = await p2Server.start();
+  t.after(() => p2Server.close());
+  const p2Token = fs.readFileSync(p2TokenFile, 'utf8').trim();
+  const p2Retry = await fetch(`http://${p2Addr.host}:${p2Addr.port}/v1/wakeup`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${p2Token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      bindingId: 'b-defer',
+      eventId: 'evt-defer-cap',
+      summary: 'paused session',
+      prompt: 'wait',
+    }),
+  });
+  assert.equal(p2Retry.status, 409);
+  const p2Body = await p2Retry.json() as any;
+  assert.equal(p2Body.code, 'EVENT_ID_TERMINAL');
+  assert.equal(p2Body.status, 'failed');
+  assert.ok(p2Body.existingRecordId);
+
+  // P3: External wakeup completion MUST preserve unrelated user interruptedTurn & manualReviewRequired markers
+  const p3StorePath = path.join(dir, 'p3.json');
+  const p3TokenPath = path.join(dir, 'p3.token');
+  const { bot: p3Bot } = createFakeBotHarness(p3StorePath, p3TokenPath);
+  t.after(async () => {
+    await p3Bot.destroy().catch(() => undefined);
+  });
+  await p3Bot.startLocalControlIfConfigured();
+  const p3Addr = p3Bot.getLocalControlAddress();
+  assert.ok(p3Addr);
+  const p3Tok = fs.readFileSync(p3TokenPath, 'utf8').trim();
+  const p3Topic = `grp_preserve_${randomUUID().slice(0, 8)}`;
+  const p3Key = `cc_group:${p3Topic}`;
+  const p3Session = p3Bot.sessionManager.getOrCreate(p3Key);
+  t.after(() => SessionStore.getInstance().deleteSession(p3Key));
+
+  markInterruptedTurnManualReview(p3Key, { topic: p3Topic, reason: 'context_persistence_failed' });
+  assert.equal(SessionStore.getInstance().loadRuntimeState(p3Key).interruptedTurn?.manualReviewRequired, true);
+
+  p3Session.handleExternalWakeup = async () => ({
+    status: 'executed',
+    result: { text: 'wakeup-ok', visibleToUser: true, taskOutcome: 'completed' },
+  });
+  const p3Headers = { Authorization: `Bearer ${p3Tok}`, 'Content-Type': 'application/json' };
+  await fetch(`http://${p3Addr.host}:${p3Addr.port}/v1/bindings`, {
+    method: 'POST',
+    headers: p3Headers,
+    body: JSON.stringify({ bindingId: 'b-p3', sessionKey: p3Key, topic: p3Topic, source: 'cluster_watcher' }),
+  });
+  await fetch(`http://${p3Addr.host}:${p3Addr.port}/v1/wakeup`, {
+    method: 'POST',
+    headers: p3Headers,
+    body: JSON.stringify({ bindingId: 'b-p3', eventId: 'evt-p3', summary: 'done', prompt: 'run' }),
+  });
+  await waitUntil(() => p3Bot.getWakeupStore().getBindingCounts('b-p3').delivered === 1);
+  // Pre-existing user interruptedTurn marker MUST still exist intact
+  const preservedState = SessionStore.getInstance().loadRuntimeState(p3Key);
+  assert.equal(preservedState.interruptedTurn?.manualReviewRequired, true);
+  assert.equal(preservedState.interruptedTurn?.reason, 'context_persistence_failed');
+
+  // P4: Quota pause mid-wakeup MUST allow user `/resume` instead of deadlocking on manualResumeGuard='review'
+  let allowRelayStatus = false;
+  const relaySrv = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (body.action === 'status' && !allowRelayStatus) {
+        res.end(JSON.stringify({
+          enabled: true,
+          allowed: false,
+          task_id: body.task_id,
+          state: 'paused',
+          reason: 'quota_exhausted',
+          spendable_units: 0,
+          debt_units: 1,
+        }));
+        return;
+      }
+      res.end(JSON.stringify({
+        enabled: true,
+        allowed: true,
+        task_id: body.task_id,
+        state: body.action === 'finish' ? 'completed' : 'running',
+        spendable_units: 10,
+        debt_units: 0,
+      }));
+    });
+  });
+  await new Promise<void>(resolve => relaySrv.listen(0, '127.0.0.1', resolve));
+  t.after(() => relaySrv.close());
+  const relayPort = (relaySrv.address() as any).port;
+  const p4Key = `cc_group:grp_quota_${randomUUID().slice(0, 8)}`;
+  const p4Ai = new AIService({
+    catsCoRelay: true,
+    apiUrl: `http://127.0.0.1:${relayPort}/v1`,
+    apiKey: 'cc-test-key',
+    model: 'test-model',
+  } as any);
+  (p4Ai as any).chatStream = async () => ({
+    text: 'resumed-ok',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    usage: { promptTokens: 4, completionTokens: 2, totalTokens: 6 },
+  });
+  const p4Session = new AgentSession(p4Key, createStubServices(p4Ai));
+  t.after(() => SessionStore.getInstance().deleteSession(p4Key));
+
+  const pausedWakeup = await p4Session.handleExternalWakeup('cluster done', { source: 'cluster_watcher' });
+  assert.equal(pausedWakeup.status, 'executed');
+  assert.equal((p4Session as any).creditTask?.snapshot?.state, 'paused');
+  assert.equal((p4Session as any).creditTask?.snapshot?.manualResumeGuard, undefined);
+  assert.equal((p4Session as any).creditTask?.snapshot?.pendingInput, undefined);
+
+  // Credits restored -> user runs `/resume` -> MUST succeed (not deadlocked!)
+  allowRelayStatus = true;
+  const resumeRes = await p4Session.handleCommand('resume', []);
+  assert.equal(resumeRes.handled, true);
+  assert.equal((p4Session as any).creditTask?.snapshot?.state, 'completed');
+
+  // M5: Occupied port degrades gracefully without throwing or leaving half-initialized wakeupStore
+  const blocker = createServer((_req, res) => { res.end('busy'); });
+  await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', resolve));
+  t.after(() => blocker.close());
+  const occupiedPort = (blocker.address() as any).port;
+  const { bot: m5Bot } = createFakeBotHarness(path.join(dir, 'm5.json'), path.join(dir, 'm5.token'));
+  m5Bot.localControlConfig = {
+    enabled: true,
+    port: occupiedPort,
+    storeFilePath: path.join(dir, 'm5.json'),
+    tokenFilePath: path.join(dir, 'm5.token'),
+  };
+  t.after(async () => {
+    await m5Bot.destroy().catch(() => undefined);
+  });
+  await m5Bot.startLocalControlIfConfigured();
+  assert.equal(m5Bot.getLocalControlAddress(), null);
+  assert.equal(m5Bot.getWakeupStore(), undefined);
+
+  // M6: Corrupt state.json is moved aside as *.corrupt-* backup instead of silently wiped
+  const corruptPath = path.join(dir, 'corrupt-state.json');
+  fs.writeFileSync(corruptPath, '{not valid json', 'utf8');
+  const recoveredStore = new WakeupStore({ filePath: corruptPath });
+  assert.deepEqual(recoveredStore.listBindings(), []);
+  const backups = fs.readdirSync(dir).filter(f => f.startsWith('corrupt-state.json.corrupt-'));
+  assert.equal(backups.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, backups[0]), 'utf8'), '{not valid json');
 });

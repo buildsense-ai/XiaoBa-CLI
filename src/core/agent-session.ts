@@ -986,10 +986,11 @@ export class AgentSession {
         }
         else {
           if (allowNewRootCreditTask) {
-            // External wakeups own retries in WakeupInbox; never store replayable pendingInput
-            // in CreditTask so manual /resume can only settle billing without re-running tools.
+            // External wakeups own crash retries in WakeupInbox (deduplicated via
+            // `__wakeupRecordId`). Leave `pendingInput` unset so manual `/resume`
+            // after a quota/402 pause continues from saved progress without
+            // re-submitting `credit_resume_first_input`, and never deadlocks `/resume`.
             task.snapshot.pendingInput = undefined;
-            task.snapshot.manualResumeGuard = 'review';
           } else if (!task.snapshot.startSent) {
             task.snapshot.pendingInput = text;
           }

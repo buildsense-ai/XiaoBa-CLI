@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomUUID } from 'node:crypto';
+import { Logger } from '../utils/logger';
 import { PathResolver } from '../utils/path-resolver';
 import { parseSessionKeyV2 } from '../core/session-router';
 
@@ -92,6 +93,7 @@ export interface WakeupAcceptRequest {
 export type EnqueueWakeupResult =
   | { outcome: 'accepted'; record: WakeupInboxRecord }
   | { outcome: 'duplicate'; record: WakeupInboxRecord }
+  | { outcome: 'terminal_duplicate'; record: WakeupInboxRecord }
   | { outcome: 'conflict'; existingRecord: WakeupInboxRecord }
   | { outcome: 'not_found' }
   | { outcome: 'revoked'; binding?: WakeupBinding; revokeReason?: WakeupRevokeReason }
@@ -364,6 +366,7 @@ export class WakeupStore {
       const raw = fs.readFileSync(this.filePath, 'utf8');
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) {
+        this.backupCorruptStoreFile('invalid schema version');
         return createEmptyState();
       }
       const bindings: Record<string, WakeupBinding> = {};
@@ -463,8 +466,25 @@ export class WakeupStore {
         }
       }
       return { version: 1, bindings, revokedIds, inbox };
-    } catch {
+    } catch (error: any) {
+      this.backupCorruptStoreFile(error?.message || String(error));
       return createEmptyState();
+    }
+  }
+
+  private backupCorruptStoreFile(reason: string): void {
+    const backupPath = `${this.filePath}.corrupt-${Date.now()}`;
+    try {
+      if (fs.existsSync(this.filePath)) {
+        fs.renameSync(this.filePath, backupPath);
+      }
+      Logger.error(
+        `[WakeupStore] 持久化状态文件损坏 (${reason})，已备份至 ${backupPath} 并以空状态初始化`,
+      );
+    } catch (renameErr: any) {
+      Logger.error(
+        `[WakeupStore] 持久化状态文件损坏 (${reason}) 且备份失败 (${renameErr?.message || renameErr})`,
+      );
     }
   }
 
@@ -800,6 +820,9 @@ export class WakeupStore {
       const existing = draft.inbox.find(r => r.bindingId === bindingId && r.eventId === eventId);
       if (existing) {
         if (existing.payloadHash === payloadHash) {
+          if (existing.status === 'failed' || existing.status === 'dropped_revoked') {
+            return { result: { outcome: 'terminal_duplicate', record: cloneRecord(existing) }, persist: false };
+          }
           return { result: { outcome: 'duplicate', record: cloneRecord(existing) }, persist: false };
         }
         return { result: { outcome: 'conflict', existingRecord: cloneRecord(existing) }, persist: false };
@@ -982,10 +1005,18 @@ export class WakeupStore {
         record.updatedAt = nowIso;
         record.nextAttemptAt = undefined;
         record.lastError = 'binding_revoked';
+      } else if (record.attempts >= this.maxDispatchAttempts) {
+        record.status = 'failed';
+        record.updatedAt = nowIso;
+        record.nextAttemptAt = undefined;
+        record.lastError = reason
+          ? `max_dispatch_attempts_exceeded:${reason}`.slice(0, 512)
+          : 'max_dispatch_attempts_exceeded';
       } else {
         record.status = 'deferred';
-        record.attempts = Math.max(0, record.attempts - 1);
-        record.nextAttemptAt = nowMs + Math.max(50, retryDelayMs);
+        const backoffMultiplier = 2 ** Math.min(4, Math.max(0, record.attempts - 1));
+        const cappedDelay = Math.min(60_000, Math.max(50, retryDelayMs) * backoffMultiplier);
+        record.nextAttemptAt = nowMs + cappedDelay;
         record.updatedAt = nowIso;
         record.lastError = reason;
       }
