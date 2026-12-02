@@ -49,10 +49,6 @@ export class WeixinBot {
   private contextTokens = new Map<string, string>();
   private messageQueue = new Map<string, QueuedMessage[]>();
   private isRunning = false;
-  private shuttingDown = false;
-  private activeTasks?: Set<Promise<void>>;
-  private pollAbortController: AbortController | null = null;
-  private processedMsgIds?: Set<string>;
   private getUpdatesBuf = '';
   private stateDir: string;
 
@@ -159,23 +155,12 @@ export class WeixinBot {
     this.poll();
   }
 
-  private trackTask(task: () => Promise<void>): Promise<void> {
-    if (this.shuttingDown) return Promise.resolve();
-    const tasks = (this.activeTasks ??= new Set());
-    const p = task().finally(() => {
-      tasks.delete(p);
-    });
-    tasks.add(p);
-    return p;
-  }
-
   private async poll(): Promise<void> {
     let backoff = 1000;
     const maxBackoff = 30000;
 
-    while (this.isRunning && !this.shuttingDown) {
+    while (this.isRunning) {
       try {
-        this.pollAbortController = new AbortController();
         const response = await axios.post(
           `${this.config.baseUrl}/ilink/bot/getupdates`,
           {
@@ -189,11 +174,9 @@ export class WeixinBot {
               'Content-Type': 'application/json',
             },
             timeout: DEFAULT_LONGPOLL_MS + 5000,
-            signal: this.pollAbortController.signal,
           }
         );
 
-        if (!this.isRunning || this.shuttingDown) break;
         const { ret, errcode, errmsg, msgs = [], get_updates_buf } = response.data;
 
         if (errcode === -14) {
@@ -201,37 +184,22 @@ export class WeixinBot {
           return;
         }
 
-        let batchCompleted = true;
         if (msgs.length > 0) {
           Logger.info(`[微信] 收到 ${msgs.length} 条消息`);
           for (const msg of msgs) {
-            if (!this.isRunning || this.shuttingDown) {
-              batchCompleted = false;
-              break;
-            }
-            await this.trackTask(() => this.handleMessage(msg));
-            if (!this.isRunning || this.shuttingDown) {
-              // If shutdown fired mid-batch, stop before advancing the cursor
-              // unless this was already the final message of the batch.
-              if (msg !== msgs[msgs.length - 1]) {
-                batchCompleted = false;
-                break;
-              }
-            }
+            await this.handleMessage(msg);
           }
         }
 
-        // Only advance and persist the cursor when the full batch completed
-        // without shutdown interrupting remaining messages.
-        if (batchCompleted && !this.shuttingDown && get_updates_buf) {
+        // Keep the previous cursor during dispatch (including context-token
+        // saves). Advance only after accepted messages have their receipts.
+        if (get_updates_buf) {
           this.getUpdatesBuf = get_updates_buf;
           await this.saveState();
         }
 
         backoff = 1000;
       } catch (error: any) {
-        if (this.shuttingDown || !this.isRunning) break;
-        if (error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError' || error?.name === 'AbortError') break;
         if (error.code === 'ECONNABORTED' || error.code === 'ETIMEDOUT') continue;
         Logger.error(`[微信] 轮询错误: ${error.message}`);
         await new Promise(resolve => setTimeout(resolve, backoff));
@@ -241,22 +209,8 @@ export class WeixinBot {
   }
 
   private async handleMessage(msg: any): Promise<void> {
-    if (this.shuttingDown) return;
     if (msg.message_type === 2) return;
     if (msg.message_type !== 0 && msg.message_type !== 1) return;
-
-    const msgId = typeof msg.message_id === 'string' && msg.message_id.trim()
-      ? msg.message_id.trim()
-      : undefined;
-    if (msgId) {
-      const seen = (this.processedMsgIds ??= new Set());
-      if (seen.has(msgId)) return;
-      seen.add(msgId);
-      if (seen.size > 1000) {
-        const recent = Array.from(seen).slice(-500);
-        this.processedMsgIds = new Set(recent);
-      }
-    }
 
     const from = msg.from_user_id?.trim();
     if (!from) return;
@@ -291,7 +245,7 @@ export class WeixinBot {
     const channel = this.buildChannel(route.topicId, sessionKey, userId, parsed.chat?.id);
     SubAgentManager.getInstance().registerPlatformCallbacks(sessionKey, {
       injectMessage: async (text: string) => {
-        await this.trackTask(() => this.handleSubAgentFeedback(sessionKey, route.topicId, userId, text, route));
+        await this.handleSubAgentFeedback(sessionKey, route.topicId, userId, text, route);
       },
     });
     const expectedMediaCount = (parsed.item_list || []).filter(item =>
@@ -299,7 +253,6 @@ export class WeixinBot {
       || (item.type === 4 && item.file_item?.media)
     ).length;
     const mediaFiles = await this.handler.downloadMedia(parsed);
-    if (this.shuttingDown) return;
     const hasMedia = mediaFiles.length > 0;
     const runtimeFeedback: RuntimeFeedbackInput[] = [];
     if (expectedMediaCount > mediaFiles.length) {
@@ -365,7 +318,6 @@ export class WeixinBot {
     text: string,
     sessionRoute?: SessionRoute,
   ): Promise<void> {
-    if (this.shuttingDown) return;
     const session = this.sessionManager.getOrCreate(sessionKey);
     const route = sessionRoute ?? this.createRouteFromSessionKey(sessionKey, userId);
 
@@ -413,7 +365,6 @@ export class WeixinBot {
   }
 
   private async drainMessageQueue(sessionKey: string): Promise<void> {
-    if (this.shuttingDown) return;
     const queue = this.messageQueue.get(sessionKey);
     if (!queue || queue.length === 0) return;
 
@@ -468,33 +419,12 @@ export class WeixinBot {
     });
   }
 
-  async destroy(): Promise<void> {
-    this.shuttingDown = true;
+  destroy(): void {
     this.isRunning = false;
-    this.pollAbortController?.abort();
     this.messageQueue.clear();
-    this.sessionManager.interruptAll('weixin shutdown');
-    const tasks = this.activeTasks;
-    if (tasks && tasks.size > 0) {
-      const deadline = Date.now() + 2000;
-      while (tasks.size > 0 && Date.now() < deadline) {
-        const remaining = Math.max(10, deadline - Date.now());
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          Promise.allSettled(Array.from(tasks)),
-          new Promise<void>(resolve => {
-            timer = setTimeout(resolve, remaining);
-            timer.unref?.();
-          }),
-        ]);
-        if (timer) clearTimeout(timer);
-      }
-    }
-    try {
-      await this.sessionManager.destroy();
-    } catch (err) {
+    void this.sessionManager.destroy().catch(err => {
       Logger.warning(`[微信] 清理会话管理器失败: ${err}`);
-    }
+    });
     Logger.info('[微信] 机器人已停止');
   }
 }

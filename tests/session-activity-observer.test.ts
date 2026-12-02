@@ -748,3 +748,56 @@ test('test-environment strips mixed-case XIAOBA_ACTIVITY_* variables in real chi
   assert.equal(probe.status, 0);
   assert.deepEqual(JSON.parse(probe.stdout), { dir: null, keep: 'yes' });
 });
+
+test('AgentTurnController auto-attaches env sink only for cli and catscompany surfaces', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-surface-gate-'));
+  const prevDir = process.env.XIAOBA_ACTIVITY_JSONL_DIR;
+  try {
+    process.env.XIAOBA_ACTIVITY_JSONL_DIR = dir;
+
+    const runWithSurface = async (sessionKey: string, sessionType: string) => {
+      const controller = new AgentTurnController({
+        sessionKey,
+        sessionType,
+        services: {
+          aiService: scriptedAI([{ content: 'ok', toolCalls: [] }]) as any,
+          toolManager: new MockToolExecutor(async () => { throw new Error('unused'); }) as any,
+          skillManager: makeMockSkillManager(),
+        },
+        skillRuntime: new SessionSkillRuntime(makeMockSkillManager(), sessionKey),
+        planRuntime: new PlanRuntime(),
+        turnContextBuilder: new TurnContextBuilder(),
+        turnLogRecorder: makeNoopTurnLogRecorder(),
+        workspaceRoot: os.tmpdir(),
+        getCurrentDirectory: () => os.tmpdir(),
+        updateCurrentDirectory: () => undefined,
+      });
+      await controller.run({ input: 'hi', messages: [], runtimeFeedback: [], shouldContinue: () => true });
+    };
+
+    // Unwired surfaces stay opt-out for env auto-attach
+    await runWithSurface('user:feishu_u1', 'feishu');
+    await runWithSurface('session:v2:weixin:p2p:w1', 'weixin');
+    await closeSharedEnvActivitySinks();
+    assert.equal(
+      fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).length,
+      0,
+      'feishu/weixin should not auto-attach env activity sink',
+    );
+
+    // Wired surfaces (catscompany, cli) auto-attach env sink
+    await runWithSurface('cc_group:grp_wired', 'catscompany');
+    await runWithSurface('cli:local', 'cli');
+    await closeSharedEnvActivitySinks();
+    const jsonlFiles = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'));
+    assert.equal(jsonlFiles.length, 1);
+    const lines = fs.readFileSync(path.join(dir, jsonlFiles[0]), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(lines.filter(e => e.kind === 'turn_start').length, 2);
+    assert.equal(lines.filter(e => e.kind === 'turn_end').length, 2);
+  } finally {
+    if (prevDir === undefined) delete process.env.XIAOBA_ACTIVITY_JSONL_DIR;
+    else process.env.XIAOBA_ACTIVITY_JSONL_DIR = prevDir;
+    await closeSharedEnvActivitySinks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

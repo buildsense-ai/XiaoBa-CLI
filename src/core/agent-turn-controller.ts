@@ -361,7 +361,10 @@ export class AgentTurnController {
       turnStartedAt,
     });
     const episodeId = this.createEpisodeId(turnNumber);
-    const activitySink = this.options.services.activitySink ?? resolveEnvActivitySink();
+    const surface = resolveSessionSurface(this.options.sessionKey, this.options.sessionType);
+    const activitySink =
+      this.options.services.activitySink ??
+      (surface === 'cli' || surface === 'catscompany' ? resolveEnvActivitySink() : undefined);
     let activityTurn: TurnActivityHandle | undefined;
     if (activitySink) {
       try {

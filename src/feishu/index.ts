@@ -111,9 +111,6 @@ export class FeishuBot {
   private pendingAttachments = new Map<string, PendingAttachment[]>();
   /** 主会话忙时的消息队列，key = sessionKey */
   private messageQueue = new Map<string, QueuedMessage[]>();
-  /** 停机准入屏障与在飞任务追踪 */
-  private shuttingDown = false;
-  private activeTasks?: Set<Promise<void>>;
 
   constructor(config: FeishuConfig) {
     const baseConfig = {
@@ -194,7 +191,7 @@ export class FeishuBot {
     if (this.bridgeConfig) {
       this.bridgeServer = new BridgeServer(this.bridgeConfig.port);
       this.bridgeServer.onGroupMessage(async (msg) => {
-        await this.trackTask(() => this.onGroupBroadcast(msg));
+        await this.onGroupBroadcast(msg);
       });
       await this.bridgeServer.start();
     }
@@ -202,7 +199,7 @@ export class FeishuBot {
     this.wsClient.start({
       eventDispatcher: new Lark.EventDispatcher({}).register({
         'im.message.receive_v1': async (data: any) => {
-          await this.trackTask(() => this.onMessage(data));
+          await this.onMessage(data);
         },
       }),
     });
@@ -259,7 +256,6 @@ export class FeishuBot {
    * 处理收到的消息事件
    */
   private async onMessage(data: any): Promise<void> {
-    if (this.shuttingDown) return;
     const msg = this.handler.parse(data);
     if (!msg) return;
 
@@ -304,7 +300,7 @@ export class FeishuBot {
     const subAgentManager = SubAgentManager.getInstance();
     subAgentManager.registerPlatformCallbacks(key, {
       injectMessage: async (text: string) => {
-        await this.trackTask(() => this.handleSubAgentFeedback(key, msg.chatId, msg.senderId, text, route));
+        await this.handleSubAgentFeedback(key, msg.chatId, msg.senderId, text, route);
       },
     });
 
@@ -370,9 +366,6 @@ export class FeishuBot {
         Logger.info(`[${key}] 追加 ${queuedAttachments.length} 个待处理附件到用户指令`);
       }
     }
-
-    // 异步附件/合并转发拉取完成后，进入会话前再次核验停机屏障。
-    if (this.shuttingDown) return;
 
     // 并发保护：忙时消息静默入队，空闲后自动处理
     if (session.isBusy()) {
@@ -447,7 +440,6 @@ export class FeishuBot {
     text: string,
     sessionRoute?: SessionRoute,
   ): Promise<void> {
-    if (this.shuttingDown) return;
     const session = this.sessionManager.getOrCreate(sessionKey);
     const route = sessionRoute ?? this.createRouteFromSessionKey(sessionKey, senderId);
 
@@ -507,7 +499,6 @@ export class FeishuBot {
    * 排空消息队列：将忙时积压的消息合并为一条，一次性处理
    */
   private async drainMessageQueue(sessionKey: string): Promise<void> {
-    if (this.shuttingDown) return;
     const queue = this.messageQueue.get(sessionKey);
     if (!queue || queue.length === 0) return;
 
@@ -585,18 +576,7 @@ export class FeishuBot {
    * 处理来自其他 bot 的群聊广播消息
    * P0 优化：被@直接触发推理；未被@时用轻量 LLM 判断"该不该插嘴"
    */
-  private trackTask(task: () => Promise<void>): Promise<void> {
-    if (this.shuttingDown) return Promise.resolve();
-    const tasks = (this.activeTasks ??= new Set());
-    const p = task().finally(() => {
-      tasks.delete(p);
-    });
-    tasks.add(p);
-    return p;
-  }
-
   private async onGroupBroadcast(msg: GroupMessage): Promise<void> {
-    if (this.shuttingDown) return;
     if (this.bridgeConfig && msg.from === this.bridgeConfig.name) return;
 
     // C3: 校验 chat_id 是否属于已知群聊
@@ -659,7 +639,6 @@ export class FeishuBot {
       messageText = `${contextHint}\n${text}`;
     }
 
-    if (this.shuttingDown) return;
     if (session.isBusy()) {
       const queue = this.messageQueue.get(sessionKey) ?? [];
       queue.push({ userText: messageText, chatId: msg.chat_id, senderId: msg.from || '', sessionRoute: route, source: 'user' });
@@ -687,35 +666,8 @@ export class FeishuBot {
    * 停止机器人
    */
   async destroy(): Promise<void> {
-    this.shuttingDown = true;
-    this.messageQueue.clear();
     if (this.bridgeServer) {
       this.bridgeServer.stop();
-    }
-    try {
-      const closeWs = (this.wsClient as any)?.close;
-      if (typeof closeWs === 'function') {
-        await Promise.resolve(closeWs.call(this.wsClient)).catch(() => undefined);
-      }
-    } catch {
-      // Best-effort WS shutdown.
-    }
-    this.sessionManager.interruptAll('feishu shutdown');
-    const tasks = this.activeTasks;
-    if (tasks && tasks.size > 0) {
-      const deadline = Date.now() + 2000;
-      while (tasks.size > 0 && Date.now() < deadline) {
-        const remaining = Math.max(10, deadline - Date.now());
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        await Promise.race([
-          Promise.allSettled(Array.from(tasks)),
-          new Promise<void>(resolve => {
-            timer = setTimeout(resolve, remaining);
-            timer.unref?.();
-          }),
-        ]);
-        if (timer) clearTimeout(timer);
-      }
     }
     await this.sessionManager.destroy();
     for (const pendingId of Array.from(this.pendingAnswers.keys())) {

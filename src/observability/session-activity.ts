@@ -1244,6 +1244,9 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
  * Opt-in env resolver: returns undefined unless XIAOBA_ACTIVITY_JSONL_DIR is
  * explicitly set.
  *
+ * - Auto-attaches via AgentTurnController only on surfaces wired with graceful
+ *   shutdown draining (`cli` and `catscompany`); explicit `services.activitySink`
+ *   injection remains available to any surface.
  * - Deduplicates ownership by canonical real physical directory path (including
  *   symlink aliases and case-insensitive Windows paths).
  * - Uses a per-process file name (`activity.pid-<pid>-<shortId>.jsonl`) so
