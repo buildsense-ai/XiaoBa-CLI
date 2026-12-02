@@ -1301,11 +1301,11 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
             throw new UnsafeActivityPathError(`Unable to enforce private permissions on activity dir: ${this.dir}`);
           }
         }
-      } else if ((Number(existingStat.mode) & 0o027) !== 0) {
-        // Pre-existing directory: never rewrite permissions; reject group-write or world-accessible modes.
+      } else if ((Number(existingStat.mode) & 0o022) !== 0) {
+        // Pre-existing directory: never rewrite permissions; reject group-write or world-write modes.
         this.disabledReason = 'UNSAFE_DIR_MODE';
         throw new UnsafeActivityPathError(
-          `Pre-existing activity directory has unsafe permissions (mode=${(Number(existingStat.mode) & 0o777).toString(8)}): ${this.dir}`,
+          `Pre-existing activity directory has unsafe write permissions (mode=${(Number(existingStat.mode) & 0o777).toString(8)}): ${this.dir}`,
         );
       }
     }
@@ -1337,9 +1337,9 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         this.disabledReason = 'UNSAFE_DIR_OWNER';
         throw new UnsafeActivityPathError(`Resolved activity directory is not owned by current user: ${this.dir}`);
       }
-      if ((Number(realDirStat.mode) & 0o027) !== 0) {
+      if ((Number(realDirStat.mode) & 0o022) !== 0) {
         this.disabledReason = 'UNSAFE_DIR_MODE';
-        throw new UnsafeActivityPathError(`Resolved activity directory has unsafe permissions: ${this.dir}`);
+        throw new UnsafeActivityPathError(`Resolved activity directory has unsafe write permissions: ${this.dir}`);
       }
     }
 

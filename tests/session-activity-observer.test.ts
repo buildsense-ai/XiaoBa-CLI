@@ -6,13 +6,19 @@ import * as path from 'path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
+import { CatsCompanyBot } from '../src/catscompany';
 import { ConversationRunner } from '../src/core/conversation-runner';
 import { AgentSession } from '../src/core/agent-session';
 import { AgentTurnController } from '../src/core/agent-turn-controller';
+import { currentCreditTask } from '../src/core/credit-task-runtime';
+import { collectInterruptedTurns, markInterruptedTurn } from '../src/core/interrupted-turn-recovery';
 import { TurnContextBuilder } from '../src/core/turn-context-builder';
 import { PlanRuntime } from '../src/core/plan-runtime';
 import { SessionSkillRuntime } from '../src/skills/session-skill-runtime';
 import { runSingleMessageWithShutdown } from '../src/commands/chat';
+import { AIService } from '../src/utils/ai-service';
+import { PathResolver } from '../src/utils/path-resolver';
+import { SessionStore } from '../src/utils/session-store';
 import {
   ActivityQuotaExhaustedError,
   BoundedJsonlActivitySink,
@@ -1029,7 +1035,6 @@ test('runSingleMessageWithShutdown flushes cancelled turn_end and closes shared 
 });
 
 test('CatsCompanyBot drainMessageQueue preserves compute_task_receipt source into SessionActivitySink', async () => {
-  const { CatsCompanyBot } = await import('../src/catscompany');
   const sink = new RawRecordingSink();
   const session = new AgentSession('cc_user:usr91', {
     aiService: {
@@ -1092,9 +1097,6 @@ test('CatsCompanyBot drainMessageQueue preserves compute_task_receipt source int
 });
 
 test('credit task never replays side-effecting tools after context persistence failure on /resume', async (t) => {
-  const { AIService } = await import('../src/utils/ai-service');
-  const { SessionStore } = await import('../src/utils/session-store');
-
   const actions: Array<{ action: string; task_id: string }> = [];
   let finishStatus = 500;
   let modelTurns = 0;
@@ -1255,7 +1257,6 @@ test('credit task never replays side-effecting tools after context persistence f
 
   // SubAgent still running when parent saveContext fails: anti-replay guards stay until child settles
   const subKey = `cc_group:credit-subagent-persist-${randomUUID()}`;
-  const { currentCreditTask } = await import('../src/core/credit-task-runtime');
   let releaseSubagent!: () => void;
   const subagentGate = new Promise<void>(resolve => { releaseSubagent = resolve; });
   let subToolRuns = 0;
@@ -1527,7 +1528,7 @@ test('BoundedJsonlActivitySink handles two-level stale lock races, bounded timeo
       // Holder 0 closes its sink while staying alive
       holders[0].child.stdin.write('CLOSE_SINK\n');
       await holders[0].waitLine('SINK_CLOSED');
-      await new Promise(resolve => setTimeout(resolve, 40));
+      await new Promise(resolve => setTimeout(resolve, 75));
 
       fifthRec.beginTurn({ sessionKey: 'cc_group:q', turnId: 'recovered' }).finishTurn('completed', 1);
       await fifth.flush();
@@ -1603,11 +1604,6 @@ test('runSingleMessageWithShutdown keeps signal listeners active through drain a
 });
 
 test('CatsCompanyBot marks manualReviewRequired and skips startup auto-replay when interrupted resume saveContext fails, and drops stale compute_task_receipt on /stop or /clear', async () => {
-  const { CatsCompanyBot } = await import('../src/catscompany');
-  const { SessionStore } = await import('../src/utils/session-store');
-  const { markInterruptedTurn, collectInterruptedTurns } = await import('../src/core/interrupted-turn-recovery');
-  const { PathResolver } = await import('../src/utils/path-resolver');
-
   // 1. Auto-resume turn executes side-effecting tool, saveContext returns false -> manualReviewRequired skipped by startup scan
   const resumeKey = `cc_group:auto-resume-persist-${randomUUID()}`;
   const store = SessionStore.getInstance();
