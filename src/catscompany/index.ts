@@ -28,6 +28,7 @@ import {
   classifyShutdownReason,
   collectInterruptedTurns,
   markInterruptedTurn as markInterruptedTurnMarker,
+  markInterruptedTurnManualReview,
   noteResumeAttempt,
   parseOomKillCount,
   sanitizeDeviceContext,
@@ -3291,6 +3292,7 @@ export class CatsCompanyBot {
         text?: string;
         visibleToUser?: boolean;
         taskOutcome?: 'completed' | 'failed' | 'cancelled';
+        contextPersistenceFailed?: boolean;
       };
       try {
         result = await session.handleRuntimeObservation(notice, {
@@ -3371,9 +3373,21 @@ export class CatsCompanyBot {
       // pause, undelivered reply) is still an unfinished interruption from the
       // user's point of view, so its marker survives for one more bounded
       // attempt. completed/cancelled end the work and retire it.
-      this.finishConversationTask(sessionKey, task, status, {
-        preserveInterruptedTurn: status.state === 'failed',
-      });
+      // However, if the turn itself executed and only final context persistence
+      // failed, lock the marker into manualReviewRequired so startup scan skips
+      // auto-replaying already-executed side-effecting operations.
+      if (result.contextPersistenceFailed) {
+        this.finishConversationTask(sessionKey, task, status, { preserveInterruptedTurn: true });
+        markInterruptedTurnManualReview(sessionKey, {
+          topic,
+          reason: 'context_persistence_failed',
+          deviceContext,
+        });
+      } else {
+        this.finishConversationTask(sessionKey, task, status, {
+          preserveInterruptedTurn: status.state === 'failed',
+        });
+      }
     } finally {
       stopTypingHeartbeat();
       // Last-resort fence: an unexpected throw between begin and finish must not
@@ -3485,12 +3499,15 @@ export class CatsCompanyBot {
   }
 
   private taskStatusForResult(
-    result: { text?: string; taskOutcome?: 'completed' | 'failed' | 'cancelled' },
+    result: { text?: string; taskOutcome?: 'completed' | 'failed' | 'cancelled'; contextPersistenceFailed?: boolean },
     replyDelivered: boolean,
   ): Omit<ConversationTaskStatusInput, 'run_id'> {
     const text = String(result.text || '');
     if (result.taskOutcome === 'cancelled' || text.startsWith('已停止当前请求')) {
       return { state: 'cancelled', summary: '任务已停止' };
+    }
+    if (result.contextPersistenceFailed) {
+      return { state: 'failed', summary: '会话历史保存失败，需人工核验产物', error: '会话历史保存失败，需人工核验产物' };
     }
     if (result.taskOutcome === 'failed' || text.startsWith('处理消息时出错:')) {
       return { state: 'failed', summary: '任务执行失败', error: '任务执行失败' };

@@ -780,12 +780,7 @@ export class AgentSession {
       this.creditResumeOptions = undefined;
     }
     if (!creditProvider) {
-      const res = await this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
-      if (res.contextPersistenceFailed) {
-        const { contextPersistenceFailed: _omitFlag, ...publicResult } = res;
-        return publicResult;
-      }
-      return res;
+      return this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
     }
     if (runtimeObservationSource && !resumeTask
       && (inherited?.snapshot.state === 'completed' || this.creditTask?.snapshot.state === 'completed')) {
@@ -826,6 +821,8 @@ export class AgentSession {
         if (result.contextPersistenceFailed) {
           // Model/tools already executed: purge replayable pendingInput and lock manual
           // resume against re-submitting `credit_resume_first_input` before settling.
+          // Do NOT clear these guards until `finish()` itself confirms Relay settlement
+          // (so in-flight SubAgents keep the anti-replay lock intact across restarts).
           task.snapshot.pendingInput = undefined;
           task.snapshot.manualResumeGuard = 'review';
           task.snapshot.contextPersistencePending = true;
@@ -833,18 +830,16 @@ export class AgentSession {
           if (!inherited || resumeTask) {
             try {
               await task.complete();
-              task.snapshot.contextPersistencePending = undefined;
-              task.snapshot.manualResumeGuard = undefined;
-              task.persist();
             } catch {
               Logger.warning('会话历史持久化失败后，任务结束确认待同步，已锁定防重放保护。');
-              task.markContextPersistenceFailed();
+              if (!task.snapshot.finishPending) {
+                task.markContextPersistenceFailed();
+              }
             }
           } else {
             task.markContextPersistenceFailed();
           }
-          const { contextPersistenceFailed: _omitFlag, ...publicResult } = result;
-          return publicResult;
+          return result;
         }
         if (task.snapshot.state !== 'paused') {
           if (result.taskOutcome === 'completed' || result.taskOutcome === 'cancelled' || task.snapshot.enabled === false) {

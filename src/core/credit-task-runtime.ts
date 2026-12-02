@@ -272,7 +272,10 @@ export class CreditTaskRuntime {
 
   finish(abandon = false): Promise<void> {
     if (abandon && this.children > 0) return Promise.reject(new Error('子步骤尚未结束'));
-    if ((!abandon && this.snapshot.state === 'paused') || (this.snapshot.state === 'completed' && !this.snapshot.finishPending)) {
+    if (
+      (!abandon && this.snapshot.state === 'paused' && !this.snapshot.finishPending)
+      || (this.snapshot.state === 'completed' && !this.snapshot.finishPending)
+    ) {
       return Promise.resolve();
     }
     if (this.finishPromise) return this.finishPromise;
@@ -286,6 +289,7 @@ export class CreditTaskRuntime {
       this.snapshot.finishPending = false;
       this.snapshot.pendingInput = undefined;
       this.snapshot.manualResumeGuard = undefined;
+      this.snapshot.contextPersistencePending = undefined;
       this.snapshot.subagentProgress = undefined;
       this.snapshot.pendingCommand = undefined;
       this.persist();

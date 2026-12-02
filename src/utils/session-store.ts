@@ -199,6 +199,8 @@ export interface InterruptedTurnState {
   startedAt: string;
   /** How many times this interruption has already been auto-resumed. */
   attempts: number;
+  /** True when the turn itself already executed but context persistence failed; startup scan skips auto-replay. */
+  manualReviewRequired?: boolean;
   /**
    * The metadata a resumed turn needs to reach the user's own computer.
    *

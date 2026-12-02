@@ -1169,13 +1169,20 @@ test('credit task never replays side-effecting tools after context persistence f
       const r1 = await s1.handleMessage('run side-effecting job');
       assert.equal(toolExecCount, 1);
       assert.equal(r1.taskOutcome, 'failed');
+      assert.equal(r1.contextPersistenceFailed, true);
       assert.equal(sink.events.at(-1)?.turn_outcome, 'failed');
     } finally {
-      store.saveContext = origSaveContext;
+      // Keep saveContext failing during cleanup so restart genuinely sees missing turn history.
       await s1.cleanup();
+      store.saveContext = origSaveContext;
     }
 
-    // Simulate process restart loading persisted session-state without saved turn messages.
+    const firstFinishActions = actions.filter(a => a.action === 'finish');
+    assert.equal(firstFinishActions.length, 1);
+    const rootTaskId = firstFinishActions[0].task_id;
+
+    // On restart, allow Relay finish to succeed (200) and verify finishPending settles without replaying tools.
+    finishStatus = 200;
     const modelTurnsBeforeResume = modelTurns;
     const s2 = new AgentSession(key, {
       aiService: new AIService(config) as any,
@@ -1191,6 +1198,14 @@ test('credit task never replays side-effecting tools after context persistence f
     try {
       const resumeRes = await s2.handleCommand('resume', []);
       assert.equal(resumeRes.handled, true);
+      if (finishCode === 500) {
+        assert.equal(resumeRes.reply, '原任务已完成，结束状态已同步。');
+        const allFinishActions = actions.filter(a => a.action === 'finish');
+        assert.equal(allFinishActions.length, 2);
+        assert.equal(allFinishActions[1].task_id, rootTaskId);
+        const persisted = store.loadRuntimeState(key).creditTask;
+        assert.ok(!persisted || persisted.finishPending !== true, 'finishPending must be cleared on disk after 200 retry');
+      }
       assert.equal(toolExecCount, 1, `tools must NEVER replay after context save failure (finishStatus=${finishCode})`);
       assert.equal(modelTurns, modelTurnsBeforeResume, 'no follow-up model call may replay pendingInput');
     } finally {
@@ -1198,6 +1213,120 @@ test('credit task never replays side-effecting tools after context persistence f
       store.deleteRuntimeState(key);
       await s2.cleanup();
     }
+  }
+
+  // Also test legacy paused + finishPending snapshot compatibility & failure reply when 2nd finish still fails
+  const legacyKey = `cc_group:credit-legacy-fp-${randomUUID()}`;
+  const legacyStore = SessionStore.getInstance();
+  legacyStore.saveRuntimeState(legacyKey, {
+    creditTask: {
+      taskId: 'legacy-task-fp-1',
+      state: 'paused',
+      enabled: true,
+      startSent: true,
+      finishPending: true,
+      manualResumeGuard: 'review',
+      contextPersistencePending: true,
+    },
+  });
+  finishStatus = 500;
+  actions.length = 0;
+  const sLegacyFail = new AgentSession(legacyKey, {
+    aiService: new AIService(config) as any,
+    toolManager: new MockToolExecutor(async () => { throw new Error('unused'); }) as any,
+    skillManager: makeMockSkillManager() as any,
+  }, 'catscompany');
+  sLegacyFail.setSystemPromptProvider(() => 'system prompt');
+  try {
+    const resFail = await sLegacyFail.handleCommand('resume', []);
+    assert.equal(resFail.reply, '原任务已完成，结束状态尚未同步，请手动执行 /resume 重试。');
+    assert.equal(actions.filter(a => a.action === 'finish' && a.task_id === 'legacy-task-fp-1').length, 1);
+
+    finishStatus = 200;
+    const resOk = await sLegacyFail.handleCommand('resume', []);
+    assert.equal(resOk.reply, '原任务已完成，结束状态已同步。');
+    assert.equal(actions.filter(a => a.action === 'finish' && a.task_id === 'legacy-task-fp-1').length, 2);
+    assert.equal(legacyStore.loadRuntimeState(legacyKey).creditTask?.finishPending, false);
+  } finally {
+    legacyStore.deleteSession(legacyKey);
+    legacyStore.deleteRuntimeState(legacyKey);
+    await sLegacyFail.cleanup();
+  }
+
+  // SubAgent still running when parent saveContext fails: anti-replay guards stay until child settles
+  const subKey = `cc_group:credit-subagent-persist-${randomUUID()}`;
+  const { currentCreditTask } = await import('../src/core/credit-task-runtime');
+  let releaseSubagent!: () => void;
+  const subagentGate = new Promise<void>(resolve => { releaseSubagent = resolve; });
+  let subToolRuns = 0;
+  let subChildPromise: Promise<void> | undefined;
+  modelTurns = 0;
+  finishStatus = 200;
+  actions.length = 0;
+
+  const origSave = legacyStore.saveContext.bind(legacyStore);
+  legacyStore.saveContext = (targetKey: string, msgs: Message[]) => {
+    if (targetKey === subKey) return false;
+    return origSave(targetKey, msgs);
+  };
+  const sSub = new AgentSession(subKey, {
+    aiService: new AIService(config) as any,
+    toolManager: new MockToolExecutor(async () => {
+      subToolRuns += 1;
+      const rootTask = currentCreditTask();
+      if (rootTask) {
+        subChildPromise = rootTask.child(() => subagentGate);
+      }
+      return { tool_call_id: 'tc_side_1', role: 'tool', name: 'execute_shell', ok: true, content: 'sub-started' };
+    }) as any,
+    skillManager: makeMockSkillManager() as any,
+  }, 'catscompany');
+  sSub.setSystemPromptProvider(() => 'system prompt');
+  try {
+    const rSub = await sSub.handleMessage('parent with pending child');
+    assert.equal(subToolRuns, 1);
+    assert.equal(rSub.contextPersistenceFailed, true);
+    assert.equal(actions.some(a => a.action === 'finish'), false, 'finish must wait for active child');
+    const midSnap = legacyStore.loadRuntimeState(subKey).creditTask;
+    assert.equal(midSnap?.state, 'running');
+    assert.equal(midSnap?.manualResumeGuard, 'review');
+    assert.equal(midSnap?.contextPersistencePending, true);
+    assert.equal(midSnap?.pendingInput, undefined);
+
+    // Simulated restart before child completes must keep anti-replay lock
+    const modelTurnsAtRestart = modelTurns;
+    const sSubRestarted = new AgentSession(subKey, {
+      aiService: new AIService(config) as any,
+      toolManager: new MockToolExecutor(async () => {
+        subToolRuns += 1;
+        return { tool_call_id: 'tc_bad', role: 'tool', name: 'execute_shell', ok: true, content: 'bad' };
+      }) as any,
+      skillManager: makeMockSkillManager() as any,
+    }, 'catscompany');
+    sSubRestarted.setSystemPromptProvider(() => 'system prompt');
+    try {
+      const blockedRes = await sSubRestarted.handleCommand('resume', []);
+      assert.equal(blockedRes.handled, true);
+      assert.equal(subToolRuns, 1, 'must not replay tool while child was pending');
+      assert.equal(modelTurns, modelTurnsAtRestart);
+    } finally {
+      await sSubRestarted.cleanup();
+    }
+
+    // Now finish the in-flight child on original task and verify deferred settlement runs
+    releaseSubagent();
+    await subChildPromise;
+    assert.equal(actions.filter(a => a.action === 'finish').length, 1);
+    const settledSnap = legacyStore.loadRuntimeState(subKey).creditTask;
+    assert.equal(settledSnap?.state, 'completed');
+    assert.equal(settledSnap?.finishPending, false);
+    assert.equal(settledSnap?.contextPersistencePending, undefined);
+  } finally {
+    releaseSubagent?.();
+    await sSub.cleanup();
+    legacyStore.saveContext = origSave;
+    legacyStore.deleteSession(subKey);
+    legacyStore.deleteRuntimeState(subKey);
   }
 });
 
@@ -1469,6 +1598,309 @@ test('runSingleMessageWithShutdown keeps signal listeners active through drain a
     if (prevDir === undefined) delete process.env.XIAOBA_ACTIVITY_JSONL_DIR;
     else process.env.XIAOBA_ACTIVITY_JSONL_DIR = prevDir;
     await closeSharedEnvActivitySinks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CatsCompanyBot marks manualReviewRequired and skips startup auto-replay when interrupted resume saveContext fails, and drops stale compute_task_receipt on /stop or /clear', async () => {
+  const { CatsCompanyBot } = await import('../src/catscompany');
+  const { SessionStore } = await import('../src/utils/session-store');
+  const { markInterruptedTurn, collectInterruptedTurns } = await import('../src/core/interrupted-turn-recovery');
+  const { PathResolver } = await import('../src/utils/path-resolver');
+
+  // 1. Auto-resume turn executes side-effecting tool, saveContext returns false -> manualReviewRequired skipped by startup scan
+  const resumeKey = `cc_group:auto-resume-persist-${randomUUID()}`;
+  const store = SessionStore.getInstance();
+  const origSave = store.saveContext.bind(store);
+  let toolCalls = 0;
+
+  const session = new AgentSession(resumeKey, {
+    aiService: scriptedAI([
+      {
+        content: '',
+        toolCalls: [{ id: 'tc_auto_1', type: 'function', function: { name: 'execute_shell', arguments: '{}' } }],
+      },
+      { content: 'auto-resume-executed', toolCalls: [] },
+    ]) as any,
+    toolManager: new MockToolExecutor(async () => {
+      toolCalls += 1;
+      return { tool_call_id: 'tc_auto_1', role: 'tool', name: 'execute_shell', ok: true, content: 'side-effect-ran' };
+    }) as any,
+    skillManager: makeMockSkillManager() as any,
+  }, 'catscompany');
+  session.setSystemPromptProvider(() => 'system prompt');
+
+  markInterruptedTurn(resumeKey, {
+    topic: 'grp_auto_persist',
+    reason: 'oom-kill',
+    senderId: 'usr_1',
+  });
+  store.saveContext = (targetKey: string, msgs: Message[]) => {
+    if (targetKey === resumeKey) return false;
+    return origSave(targetKey, msgs);
+  };
+
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.sessionClearGenerations = new Map();
+  bot.sessionStopGenerations = new Map();
+  bot.activeConversationTasks = new Map();
+  bot.retiredRunIDs = new Set();
+  bot.retiredRunOrder = [];
+  bot.taskControlFollowUps = new Map();
+  bot.taskStatusTasks = new Map();
+  bot.sessionForkController = undefined;
+  bot.getSessionClearGeneration = (k: string) => bot.sessionClearGenerations.get(k) ?? 0;
+  bot.getSessionStopGeneration = (k: string) => bot.sessionStopGenerations.get(k) ?? 0;
+  bot.assertForkLocalContextAvailable = async () => undefined;
+  bot.sessionManager = { getOrCreate: () => session };
+  bot.beginConversationTask = (_k: string, topic: string) => ({
+    runID: 'run-auto-1',
+    topic,
+    finished: false,
+  });
+  bot.startTypingHeartbeat = () => () => undefined;
+  bot.rebuildDeviceContext = () => ({});
+  bot.buildChannel = () => ({ sendMessage: async () => ({}), sendFile: async () => undefined });
+  bot.buildSessionCallbacks = () => ({});
+  bot.buildDeviceRpcTransport = () => undefined;
+  bot.maybeBuildThinToolRpcTransport = () => undefined;
+  bot.sender = {
+    reply: async () => undefined,
+    sendTaskStatus: async () => undefined,
+  };
+  bot.replyOptionsFor = () => undefined;
+  bot.rememberRetiredRun = () => undefined;
+  bot.expireTaskControlFollowUpForRun = () => undefined;
+
+  const capturedStatuses: any[] = [];
+  const origFinishTask = CatsCompanyBot.prototype['finishConversationTask'];
+  bot.finishConversationTask = function (k: string, t: any, status: any, opts: any) {
+    capturedStatuses.push(status);
+    return origFinishTask.call(this, k, t, status, opts);
+  };
+
+  try {
+    await bot.runInterruptedTurnResume(resumeKey, 'grp_auto_persist', 'resume notice');
+    assert.equal(toolCalls, 1);
+    assert.equal(capturedStatuses[0]?.state, 'failed');
+    const state = store.loadRuntimeState(resumeKey);
+    assert.equal(state.interruptedTurn?.manualReviewRequired, true);
+    const candidates = collectInterruptedTurns({
+      stateDir: PathResolver.getDataPath('session-state'),
+      maxAgeMs: 24 * 60 * 60 * 1000,
+      maxAttempts: 3,
+    });
+    assert.equal(
+      candidates.some(c => c.sessionKey === resumeKey),
+      false,
+      'startup scan must skip interruptedTurn locked in manualReviewRequired',
+    );
+  } finally {
+    store.saveContext = origSave;
+    await session.cleanup();
+    store.deleteSession(resumeKey);
+    store.deleteRuntimeState(resumeKey);
+  }
+
+  // 2. compute_task_receipt queued before /stop or /clear is dropped across generations without hitting model
+  const genKey = 'cc_user:usr_gen_drop';
+  let unexpectedModelCalls = 0;
+  const sink = new RawRecordingSink();
+  const sGen = new AgentSession(genKey, {
+    aiService: {
+      async chatStream() {
+        unexpectedModelCalls += 1;
+        return { content: 'should-not-run', toolCalls: [] };
+      },
+    } as any,
+    toolManager: new MockToolExecutor(async () => { throw new Error('unused'); }) as any,
+    skillManager: makeMockSkillManager() as any,
+    activitySink: sink,
+  }, 'catscompany');
+
+  const botGen = Object.create(CatsCompanyBot.prototype) as any;
+  botGen.shuttingDown = false;
+  botGen.messageQueue = new Map();
+  botGen.sessionClearGenerations = new Map();
+  botGen.sessionStopGenerations = new Map();
+  botGen.getSessionClearGeneration = (k: string) => botGen.sessionClearGenerations.get(k) ?? 0;
+  botGen.getSessionStopGeneration = (k: string) => botGen.sessionStopGenerations.get(k) ?? 0;
+  botGen.sessionManager = { getOrCreate: () => sGen };
+
+  try {
+    botGen.enqueueServiceRunReceiptTurn(genKey, 'p2p_1', 'usr_gen_drop', 'compute-1', 'compute_task_receipt');
+    botGen.sessionStopGenerations.set(genKey, 1);
+    botGen.enqueueServiceRunReceiptTurn(genKey, 'p2p_1', 'usr_gen_drop', 'compute-2', 'compute_task_receipt');
+    botGen.sessionClearGenerations.set(genKey, 1);
+    await botGen.drainMessageQueue(genKey);
+    assert.equal(unexpectedModelCalls, 0);
+    assert.equal(sink.events.length, 0);
+  } finally {
+    await sGen.cleanup();
+  }
+});
+
+test('BoundedJsonlActivitySink handles O_EXCL lock fallback write-stall safety, directory identity swap, lease close retry, and 8-gen stale claim rollover', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-round6-edge-'));
+  try {
+    // 1. Hard-link fallback (EXDEV) where lock write stalls past threshold: must yield without deleting successor lock
+    const fallbackDir = path.join(dir, 'exdev-fallback');
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    const realFallback = fs.realpathSync(fallbackDir);
+    const lockPath = path.join(realFallback, '.activity.lock');
+
+    const origLink = fs.promises.link;
+    const origOpen = fs.promises.open;
+    let triggerStall = true;
+    let successorWritten = false;
+    (fs.promises as any).link = async () => {
+      const err: any = new Error('EXDEV');
+      err.code = 'EXDEV';
+      throw err;
+    };
+    (fs.promises as any).open = async (target: any, flags: any, mode: any) => {
+      const handle = await origOpen.call(fs.promises, target, flags, mode);
+      if (triggerStall && target === lockPath) {
+        triggerStall = false;
+        const origWriteFile = handle.writeFile.bind(handle);
+        handle.writeFile = async (data: any, enc: any) => {
+          // Wait past staleEmptyLockMs and replace lock file with successor's lock while write stalled
+          await new Promise(r => setTimeout(r, 45));
+          try { fs.unlinkSync(lockPath); } catch {}
+          fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, lockId: 'successor-live-lock', ts: Date.now() }), 'utf8');
+          successorWritten = true;
+          return origWriteFile(data, enc);
+        };
+      }
+      return handle;
+    };
+
+    try {
+      const fallbackSink = new BoundedJsonlActivitySink({
+        dir: fallbackDir,
+        fileName: 'fallback.jsonl',
+        maxRotatedFiles: 0,
+        maxPerProcessFiles: 4,
+        staleEmptyLockMs: 15,
+        lockTimeoutMs: 120,
+        onError: () => undefined,
+      });
+      new SessionActivityRecorder(fallbackSink, 'fb').beginTurn({ sessionKey: 's', turnId: 'tf' }).finishTurn('completed', 1);
+      await fallbackSink.flush();
+      assert.equal(successorWritten, true);
+      assert.equal(fs.existsSync(fallbackSink.getFilePath()), false, 'stalled writer must not acquire lock after entry was replaced');
+      const liveLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+      assert.equal(liveLock.lockId, 'successor-live-lock', 'stalled writer must never unlink successor lock');
+      await fallbackSink.close();
+    } finally {
+      (fs.promises as any).link = origLink;
+      (fs.promises as any).open = origOpen;
+    }
+
+    // 2. Directory identity swap between lstat permission check and realpath aborts without touching decoy dir
+    const checkedDir = path.join(dir, 'checked-dir');
+    const decoyRealDir = path.join(dir, 'decoy-real-dir');
+    fs.mkdirSync(checkedDir);
+    fs.mkdirSync(decoyRealDir);
+    const origRealpath = fs.promises.realpath;
+    (fs.promises as any).realpath = async (target: any) => {
+      if (path.resolve(String(target)) === path.resolve(checkedDir)) {
+        return decoyRealDir;
+      }
+      return origRealpath.call(fs.promises, target);
+    };
+    const swapErrs: unknown[] = [];
+    try {
+      const swapSink = new BoundedJsonlActivitySink({
+        dir: checkedDir,
+        fileName: 'swap.jsonl',
+        onError: e => { swapErrs.push(e); },
+      });
+      new SessionActivityRecorder(swapSink, 'sw').beginTurn({ sessionKey: 's', turnId: 'tsw' }).finishTurn('completed', 1);
+      await swapSink.flush();
+      assert.ok(swapErrs.some(e => e instanceof UnsafeActivityPathError));
+      assert.equal(fs.readdirSync(decoyRealDir).length, 0, 'decoy directory must never receive writes or cleanup');
+      await swapSink.close();
+    } finally {
+      (fs.promises as any).realpath = origRealpath;
+    }
+
+    // 3. Failed lease release during first close() preserves retryability on subsequent close()
+    const retryCloseDir = path.join(dir, 'close-retry');
+    const rc1 = new BoundedJsonlActivitySink({
+      dir: retryCloseDir,
+      fileName: `activity.pid-${process.pid}-rc1.jsonl`,
+      maxRotatedFiles: 0,
+      maxPerProcessFiles: 2,
+      lockTimeoutMs: 100,
+      quotaRetryMs: 20,
+      onError: () => undefined,
+    });
+    const rc2 = new BoundedJsonlActivitySink({
+      dir: retryCloseDir,
+      fileName: `activity.pid-${process.pid}-rc2.jsonl`,
+      maxRotatedFiles: 0,
+      maxPerProcessFiles: 2,
+      quotaRetryMs: 20,
+    });
+    new SessionActivityRecorder(rc1, 'rc1').beginTurn({ sessionKey: 's', turnId: 't1' }).finishTurn('completed', 1);
+    new SessionActivityRecorder(rc2, 'rc2').beginTurn({ sessionKey: 's', turnId: 't2' }).finishTurn('completed', 1);
+    await Promise.all([rc1.flush(), rc2.flush()]);
+
+    // Hold lock with current PID longer than rc1's lockTimeoutMs so rc1's first close() fails to release its lease
+    const rcReal = fs.realpathSync(retryCloseDir);
+    const rcLock = path.join(rcReal, '.activity.lock');
+    fs.writeFileSync(rcLock, JSON.stringify({ pid: process.pid, lockId: 'blocker-lock', ts: Date.now() }), 'utf8');
+    await rc1.close();
+    fs.unlinkSync(rcLock);
+
+    const rcLeasesAfterFail = JSON.parse(fs.readFileSync(path.join(rcReal, '.activity.leases.json'), 'utf8'));
+    assert.ok(rcLeasesAfterFail.active?.[`activity.pid-${process.pid}-rc1.jsonl`], 'lease remains active until release succeeds');
+
+    // Second close() retries lease release and frees the slot for a new process stream
+    await rc1.close();
+    const rc3 = new BoundedJsonlActivitySink({
+      dir: retryCloseDir,
+      fileName: `activity.pid-${process.pid}-rc3.jsonl`,
+      maxRotatedFiles: 0,
+      maxPerProcessFiles: 2,
+    });
+    new SessionActivityRecorder(rc3, 'rc3').beginTurn({ sessionKey: 's', turnId: 't3' }).finishTurn('completed', 1);
+    await rc3.flush();
+    assert.equal(fs.existsSync(rc3.getFilePath()), true, 'quota slot freed after retried close() release');
+    await Promise.all([rc2.close(), rc3.close()]);
+
+    // 4. All 8 generations (0..7) of dead reclaim claims present: advances to gen=8 and cleans up
+    const rolloverDir = path.join(dir, 'eight-gen-rollover');
+    fs.mkdirSync(rolloverDir, { recursive: true });
+    const deadMainId = 'dead-lock-eight-gens';
+    const rollKey = `id_${createHash('sha256').update(deadMainId).digest('hex').slice(0, 16)}`;
+    fs.writeFileSync(
+      path.join(rolloverDir, '.activity.lock'),
+      JSON.stringify({ pid: 99999995, lockId: deadMainId, ts: Date.now() - 5000 }),
+      'utf8',
+    );
+    for (let g = 0; g < 8; g += 1) {
+      fs.writeFileSync(
+        path.join(rolloverDir, `.activity.lock.claim.${rollKey}.${g}`),
+        JSON.stringify({ pid: 99999996 + g, lockId: `dead-gen-${g}`, ts: Date.now() - 4000 }),
+        'utf8',
+      );
+    }
+    const rollSink = new BoundedJsonlActivitySink({
+      dir: rolloverDir,
+      fileName: 'rollover.jsonl',
+      maxRotatedFiles: 0,
+      maxPerProcessFiles: 4,
+    });
+    new SessionActivityRecorder(rollSink, 'roll').beginTurn({ sessionKey: 's', turnId: 'tr' }).finishTurn('completed', 1);
+    await rollSink.flush();
+    assert.equal(fs.existsSync(rollSink.getFilePath()), true, 'sink must roll past 8 dead claim generations');
+    assert.equal(fs.readdirSync(rolloverDir).some(f => f.startsWith('.activity.lock')), false);
+    await rollSink.close();
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

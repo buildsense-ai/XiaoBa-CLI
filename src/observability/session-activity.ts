@@ -758,22 +758,32 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
-    this.closePromise = (async () => {
+    let current!: Promise<void>;
+    current = (async () => {
       try {
         await this.flush();
         if (this.leaseRegistered && this.realDir) {
-          await this.releaseDirectoryLease(this.realDir).catch(() => undefined);
+          try {
+            await this.releaseDirectoryLease(this.realDir);
+          } catch (err) {
+            this.writeErrorCount += 1;
+            this.reportError(err);
+          }
         }
       } finally {
-        if (!this.claimReleased) {
+        if (!this.claimReleased && !this.leaseRegistered) {
           this.claimReleased = true;
           for (const key of this.fileClaimKeys) {
             activeFileClaims.delete(key);
           }
         }
+        if (this.closePromise === current) {
+          this.closePromise = null;
+        }
       }
     })();
-    return this.closePromise;
+    this.closePromise = current;
+    return current;
   }
 
   private ensureDrain(): void {
@@ -833,18 +843,40 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
       ) {
         throw error;
       }
-      // Fallback for filesystems that do not support hard links.
+      // Fallback for filesystems that do not support hard links:
+      // Verify opened handle identity matches the directory entry both during and
+      // after writing the holder payload so a slow writer can never claim (or unlink)
+      // a directory lock that was reclaimed and replaced while its write stalled.
       let fh: fs.promises.FileHandle | null = null;
-      let shouldCleanupPartial = false;
+      let openedSt: fs.BigIntStats | null = null;
+      let cleanupIfSameInode = false;
       try {
         fh = await fs.promises.open(
           lockPath,
           fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
           0o600,
         );
-        shouldCleanupPartial = true;
+        cleanupIfSameInode = true;
+        openedSt = await fh.stat({ bigint: true });
         await fh.writeFile(payload, 'utf8');
-        shouldCleanupPartial = false;
+        await fh.close();
+        fh = null;
+
+        let pathSt: fs.BigIntStats;
+        try {
+          pathSt = await fs.promises.lstat(lockPath, { bigint: true });
+        } catch (lstatErr: any) {
+          if (lstatErr?.code === 'ENOENT') {
+            cleanupIfSameInode = false;
+            return 'exists';
+          }
+          throw lstatErr;
+        }
+        if (pathSt.isSymbolicLink() || pathSt.dev !== openedSt.dev || pathSt.ino !== openedSt.ino) {
+          cleanupIfSameInode = false;
+          return 'exists';
+        }
+        cleanupIfSameInode = false;
         return 'acquired';
       } catch (openErr: any) {
         if (openErr?.code === 'EEXIST') {
@@ -855,8 +887,15 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         if (fh) {
           await fh.close().catch(() => undefined);
         }
-        if (shouldCleanupPartial) {
-          await this.unlinkIfExists(lockPath).catch(() => undefined);
+        if (cleanupIfSameInode && openedSt) {
+          try {
+            const curSt = await fs.promises.lstat(lockPath, { bigint: true });
+            if (!curSt.isSymbolicLink() && curSt.dev === openedSt.dev && curSt.ino === openedSt.ino) {
+              await this.unlinkIfExists(lockPath).catch(() => undefined);
+            }
+          } catch {
+            // Vanished already.
+          }
         }
       }
     } finally {
@@ -971,8 +1010,36 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     let acquiredPath: string | null = null;
     const staleGenPaths: string[] = [];
 
-    for (let gen = 0; gen < MAX_LOCK_RECLAIM_GENERATIONS; gen += 1) {
+    // Advance past any pre-existing dead claim generations so stale 0..7 files
+    // left by crashed predecessors cannot wedge recovery permanently.
+    let startGen = 0;
+    try {
+      const prefix = `.activity.lock.claim.${obsKey}.`;
+      const existingClaims = (await fs.promises.readdir(realDir))
+        .filter(name => name.startsWith(prefix))
+        .map(name => ({ name, gen: Number.parseInt(name.slice(prefix.length), 10) }))
+        .filter(item => Number.isSafeInteger(item.gen) && item.gen >= 0 && `${prefix}${item.gen}` === item.name)
+        .sort((a, b) => a.gen - b.gen);
+
+      if (existingClaims.length > 0) {
+        const highest = existingClaims[existingClaims.length - 1];
+        const highestPath = path.join(realDir, highest.name);
+        const highestInfo = await this.inspectLockFile(highestPath);
+        if (highestInfo.state === 'alive' || highestInfo.state === 'pending_write') {
+          return false;
+        }
+        for (const item of existingClaims) {
+          staleGenPaths.push(path.join(realDir, item.name));
+        }
+        startGen = highest.gen + 1;
+      }
+    } catch {
+      // Fall back to gen 0 scan.
+    }
+
+    for (let offset = 0; offset < MAX_LOCK_RECLAIM_GENERATIONS; offset += 1) {
       if (Date.now() >= deadline) return false;
+      const gen = startGen + offset;
       const claimPath = path.join(realDir, `.activity.lock.claim.${obsKey}.${gen}`);
       const status = await this.publishLockFileAtomically(claimPath, payload);
       if (status === 'acquired') {
@@ -981,16 +1048,12 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
       }
       const claimInfo = await this.inspectLockFile(claimPath);
       if (claimInfo.state === 'missing') {
-        // Check again on outer loop with deadline enforcement rather than bypassing backoff.
         return false;
       }
       if (claimInfo.state === 'stale') {
-        // Never unlink the stale claim before winning the next generation;
-        // instead advance monotonically so two peers cannot clobber the same slot.
         staleGenPaths.push(claimPath);
         continue;
       }
-      // Another live reclaimer holds this generation (or is mid-write); back off.
       return false;
     }
 
@@ -1008,7 +1071,11 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         }
       }
       for (const deadGenPath of staleGenPaths) {
-        await this.unlinkIfExists(deadGenPath).catch(() => undefined);
+        // Re-verify still stale before cleanup so an active peer's claim is never unlinked.
+        const deadInfo = await this.inspectLockFile(deadGenPath).catch(() => ({ state: 'missing' as const }));
+        if (deadInfo.state === 'stale') {
+          await this.unlinkIfExists(deadGenPath).catch(() => undefined);
+        }
       }
       return reclaimed;
     } finally {
@@ -1244,6 +1311,38 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     }
 
     const realDir = await fs.promises.realpath(this.dir);
+    // Bind realDir strictly to the exact validated directory identity before any cleanup/write.
+    const postDirStat = await fs.promises.lstat(this.dir, { bigint: true });
+    if (
+      postDirStat.isSymbolicLink()
+      || !postDirStat.isDirectory()
+      || postDirStat.dev !== existingStat.dev
+      || postDirStat.ino !== existingStat.ino
+    ) {
+      this.disabledReason = 'DIR_IDENTITY_DRIFT';
+      throw new UnsafeActivityPathError(`Activity directory identity changed before admission: ${this.dir}`);
+    }
+    const realDirStat = await fs.promises.lstat(realDir, { bigint: true });
+    if (
+      realDirStat.isSymbolicLink()
+      || !realDirStat.isDirectory()
+      || realDirStat.dev !== existingStat.dev
+      || realDirStat.ino !== existingStat.ino
+    ) {
+      this.disabledReason = 'DIR_REALPATH_DRIFT';
+      throw new UnsafeActivityPathError(`Resolved activity directory does not match checked directory identity: ${this.dir}`);
+    }
+    if (process.platform !== 'win32') {
+      if (typeof process.getuid === 'function' && Number(realDirStat.uid) !== process.getuid()) {
+        this.disabledReason = 'UNSAFE_DIR_OWNER';
+        throw new UnsafeActivityPathError(`Resolved activity directory is not owned by current user: ${this.dir}`);
+      }
+      if ((Number(realDirStat.mode) & 0o027) !== 0) {
+        this.disabledReason = 'UNSAFE_DIR_MODE';
+        throw new UnsafeActivityPathError(`Resolved activity directory has unsafe permissions: ${this.dir}`);
+      }
+    }
+
     await this.admitAndPruneDirectory(realDir);
     this.quotaExhaustedUntil = 0;
     this.realDir = realDir;
