@@ -3,6 +3,7 @@ import { ConfigManager } from '../utils/config';
 import { FeishuBot } from '../feishu';
 import { FeishuConfig } from '../feishu/types';
 import { startRuntimeCommandSupport, stopRuntimeCommandSupport } from '../utils/runtime-command-support';
+import { closeSharedEnvActivitySinksWithTimeout } from '../observability/session-activity';
 
 /**
  * CLI 命令：catsco feishu / xiaoba feishu
@@ -57,10 +58,19 @@ export async function feishuCommand(): Promise<void> {
   const bot = new FeishuBot(feishuConfig);
 
   // 优雅退出
-  const shutdown = async () => {
-    await stopRuntimeCommandSupport();
-    await bot.destroy();
-    process.exit(0);
+  let shutdownPromise: Promise<void> | null = null;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      try {
+        await stopRuntimeCommandSupport();
+        await bot.destroy();
+      } finally {
+        await closeSharedEnvActivitySinksWithTimeout().catch(() => undefined);
+        process.exit(0);
+      }
+    })();
+    return shutdownPromise;
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

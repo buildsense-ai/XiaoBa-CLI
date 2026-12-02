@@ -5141,7 +5141,9 @@ export class CatsCompanyBot {
               channelSource: msg.executionScope?.channelSource,
               clearGeneration,
             }),
-            source: msg.source === 'service_run_receipt' ? 'service_run_receipt' : 'subagent_result',
+            source: msg.source === 'service_run_receipt' || msg.source === 'compute_task_receipt'
+              ? msg.source
+              : 'subagent_result',
             suppressFinalResponse: suppressSubAgentFinalResponse,
             executionScope: msg.executionScope,
             localDeviceGrant: this.localDeviceGrant,

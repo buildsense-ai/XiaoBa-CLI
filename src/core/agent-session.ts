@@ -93,7 +93,10 @@ import {
   resolveCheckpointSummaryThresholds,
 } from './checkpoint-candidate';
 import type { SessionRuntimeLogEvent, TurnErrorPayload } from '../utils/session-log-schema';
-import type { SessionActivitySink } from '../observability/session-activity';
+import {
+  isActivityCancellationError,
+  type SessionActivitySink,
+} from '../observability/session-activity';
 
 export type { RuntimeFeedbackInput, RuntimeFeedbackOptions } from './runtime-feedback-inbox';
 
@@ -2345,9 +2348,7 @@ export class AgentSession {
   }
 
   private isAbortError(error: any): boolean {
-    return error?.name === 'AbortError'
-      || error?.code === 'ERR_CANCELED'
-      || /请求已取消|aborted|aborterror|canceled|cancelled/i.test(String(error?.message || ''));
+    return isActivityCancellationError(error);
   }
 
   private getPartialMessagesFromError(error: AgentTurnRunError): Message[] | null {

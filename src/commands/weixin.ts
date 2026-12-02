@@ -2,6 +2,7 @@ import { Logger } from '../utils/logger';
 import { WeixinBot } from '../weixin';
 import { WeixinConfig } from '../weixin/types';
 import { startRuntimeCommandSupport, stopRuntimeCommandSupport } from '../utils/runtime-command-support';
+import { closeSharedEnvActivitySinksWithTimeout } from '../observability/session-activity';
 
 const WEIXIN_SESSION_EXPIRED_EXIT_CODE = 78;
 
@@ -18,18 +19,21 @@ export async function weixinCommand(): Promise<void> {
   process.env.CURRENT_PLATFORM = '微信';
 
   let bot: WeixinBot | undefined;
-  let exiting = false;
+  let shutdownPromise: Promise<void> | null = null;
 
-  const shutdown = (exitCode = 0) => {
-    if (exiting) return;
-    exiting = true;
-    Promise.resolve(stopRuntimeCommandSupport())
-      .catch(() => undefined)
-      .finally(() => {
-        bot?.destroy();
+  const shutdown = (exitCode = 0): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    shutdownPromise = (async () => {
+      try {
+        await stopRuntimeCommandSupport().catch(() => undefined);
+        await Promise.resolve(bot?.destroy()).catch(() => undefined);
+      } finally {
+        await closeSharedEnvActivitySinksWithTimeout().catch(() => undefined);
         Logger.closeLogFile();
         process.exit(exitCode);
-      });
+      }
+    })();
+    return shutdownPromise;
   };
 
   const config: WeixinConfig = {

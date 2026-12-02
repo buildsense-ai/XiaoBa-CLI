@@ -62,6 +62,7 @@ import type { MemoryBranchKind } from './branch-agent-config';
 import type { MemoryBranchActivationContext } from './sidecar-memory-branch';
 import {
   getOrCreateActivityRecorder,
+  isActivityCancellationError,
   resolveEnvActivitySink,
   type SessionActivitySink,
   type TurnActivityHandle,
@@ -553,7 +554,9 @@ export class AgentTurnController {
         messages: nextMessages,
       };
     } catch (error) {
-      outcome = params.abortSignal?.aborted || (error instanceof Error && error.name === 'AbortError') ? 'cancelled' : 'failed';
+      outcome = params.abortSignal?.aborted || !params.shouldContinue() || isActivityCancellationError(error)
+        ? 'cancelled'
+        : 'failed';
       errorName = error instanceof Error ? error.name : 'Error';
       throw error;
     } finally {

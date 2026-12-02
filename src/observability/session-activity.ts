@@ -1,9 +1,13 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { Logger } from '../utils/logger';
+import type { ToolErrorCode } from '../types/tool';
 
 export const SESSION_ACTIVITY_SCHEMA = 'xiaoba.session_activity.v1';
+
+export const UNKNOWN_ACTIVITY_TOOL_NAME = '__unknown_tool__';
+export const UNKNOWN_ACTIVITY_ERROR_CODE = 'UNKNOWN_TOOL_ERROR';
 
 export type SessionActivityKind = 'turn_start' | 'tool_start' | 'tool_end' | 'turn_end';
 
@@ -23,40 +27,52 @@ export type SessionActivitySource =
   | 'user'
   | 'runtime_observation'
   | 'subagent_result'
+  | 'subagent_result_batch'
   | 'service_run_receipt'
   | 'compute_task_receipt'
+  | 'credit_resume'
   | 'credit_resume_first_input'
   | 'branch_wakeup'
   | 'other';
+
+export type SessionActivityErrorCode =
+  | ToolErrorCode
+  | 'RATE_LIMIT_429'
+  | 'MCP_TOOL_ERROR'
+  | 'DEVICE_RPC_ERROR'
+  | 'UNKNOWN_TOOL_ERROR';
 
 /**
  * Strictly metadata-only activity record for main-turn observability.
  *
  * Intentionally excludes user prompts, assistant text, tool arguments, tool
- * stdout/stderr, and free-form error messages so sensitive payloads cannot
- * cross the observability boundary.
+ * stdout/stderr, raw provider tool call IDs, unregistered model tool names,
+ * and arbitrary error strings so sensitive payloads cannot cross the boundary.
  */
 export interface SessionActivityEventV1 {
   schema: typeof SESSION_ACTIVITY_SCHEMA;
   stream_instance_id: string;
   event_seq: number;
-  session_key: string;
+  /** Collision-free irreversible digest (`sha256:<hex>`) of the session key. */
+  session_key_id: string;
   turn_id: string;
+  /** Optional collision-free irreversible digest (`sha256:<hex>`) of the turn scope. */
   scope_id?: string;
   kind: SessionActivityKind;
   source?: SessionActivitySource;
+  /** Runtime-generated monotonic tool call ID within the turn (never raw provider ID). */
   tool_use_id?: string;
   tool_name?: string;
   tool_category?: SessionActivityToolCategory;
   tool_outcome?: SessionActivityToolOutcome;
-  error_code?: string;
+  error_code?: SessionActivityErrorCode;
   turn_outcome?: SessionActivityTurnOutcome;
   duration_ms?: number;
   ts: string;
 }
 
 export interface SessionActivitySink {
-  emit(event: SessionActivityEventV1): void;
+  emit(event: SessionActivityEventV1): void | Promise<void>;
   flush?(): Promise<void>;
   close?(): Promise<void>;
 }
@@ -66,14 +82,15 @@ export interface SessionActivitySink {
  * Autonomous branches and sub-agents do not receive this observer.
  */
 export interface TurnActivityObserver {
-  onToolStart(toolUseId: string, toolName: string): void;
+  /** Registers a tool execution and returns a runtime-owned call token. */
+  onToolStart(toolName: string): string | void | Promise<void>;
   onToolEnd(
-    toolUseId: string,
+    activityCallId: string,
     toolName: string,
     outcome: SessionActivityToolOutcome,
     durationMs: number,
     errorCode?: string,
-  ): void;
+  ): void | Promise<void>;
 }
 
 export interface TurnActivityHandle {
@@ -94,7 +111,9 @@ export interface BoundedJsonlActivitySinkOptions {
   maxQueueSize?: number;
   maxFileBytes?: number;
   maxRotatedFiles?: number;
-  onError?: (error: unknown) => void;
+  /** Optional cap on total per-process `activity.pid-*.jsonl` files in `dir`. */
+  maxPerProcessFiles?: number;
+  onError?: (error: unknown) => void | Promise<void>;
 }
 
 export interface BoundedJsonlActivitySinkStats {
@@ -106,12 +125,23 @@ export interface BoundedJsonlActivitySinkStats {
   closed: boolean;
 }
 
+export class UnsafeActivityPathError extends Error {
+  readonly code = 'ERR_UNSAFE_ACTIVITY_PATH';
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnsafeActivityPathError';
+  }
+}
+
 const DEFAULT_FILE_NAME = 'activity.jsonl';
 const DEFAULT_MAX_QUEUE_SIZE = 256;
+const MAX_ALLOWED_QUEUE_SIZE = 10_000;
+const MIN_FILE_BYTES = 512;
 const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_ALLOWED_FILE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES = 4;
-const MAX_IDENTIFIER_LEN = 128;
-const MAX_ERROR_CODE_LEN = 64;
+const MAX_ALLOWED_ROTATED_FILES = 20;
+const TAIL_REPAIR_WINDOW_BYTES = 64 * 1024;
 const ERROR_LOG_THROTTLE_MS = 60_000;
 
 const ALLOWED_KINDS = new Set<SessionActivityKind>([
@@ -146,11 +176,29 @@ const KNOWN_SOURCES = new Set<SessionActivitySource>([
   'user',
   'runtime_observation',
   'subagent_result',
+  'subagent_result_batch',
   'service_run_receipt',
   'compute_task_receipt',
+  'credit_resume',
   'credit_resume_first_input',
   'branch_wakeup',
   'other',
+]);
+
+const ALLOWED_ERROR_CODES = new Set<SessionActivityErrorCode>([
+  'TOOL_NOT_FOUND',
+  'INVALID_TOOL_ARGUMENTS',
+  'TOOL_EXECUTION_ERROR',
+  'RATE_LIMIT',
+  'RATE_LIMIT_429',
+  'NEEDS_CONFIRMATION',
+  'PERMISSION_DENIED',
+  'FILE_NOT_FOUND',
+  'SEARCH_TIMEOUT',
+  'EXECUTION_TIMEOUT',
+  'MCP_TOOL_ERROR',
+  'DEVICE_RPC_ERROR',
+  'UNKNOWN_TOOL_ERROR',
 ]);
 
 const SHELL_TOOL_NAMES = new Set([
@@ -184,8 +232,69 @@ const NETWORK_TOOL_NAMES = new Set([
   'http_request',
 ]);
 
-const sharedEnvSinks = new Map<string, BoundedJsonlActivitySink>();
+const WINDOWS_RESERVED_BASENAMES = new Set([
+  'CON', 'PRN', 'AUX', 'NUL',
+  'COM1', 'COM2', 'COM3', 'COM4', 'COM5', 'COM6', 'COM7', 'COM8', 'COM9',
+  'LPT1', 'LPT2', 'LPT3', 'LPT4', 'LPT5', 'LPT6', 'LPT7', 'LPT8', 'LPT9',
+]);
+
+interface SharedEnvSinkEntry {
+  sink: BoundedJsonlActivitySink;
+  closingPromise?: Promise<void>;
+}
+
+const sharedEnvSinks = new Map<string, SharedEnvSinkEntry>();
 const sinkRecorders = new WeakMap<SessionActivitySink, SessionActivityRecorder>();
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === 'object' || typeof value === 'function')
+    && value !== null
+    && typeof (value as PromiseLike<unknown>).then === 'function';
+}
+
+function swallowAsyncError(result: unknown, onError?: (err: unknown) => void): void {
+  if (!isPromiseLike(result)) return;
+  Promise.resolve(result).catch(err => {
+    if (!onError) return;
+    try {
+      const inner = onError(err);
+      if (isPromiseLike(inner)) {
+        Promise.resolve(inner).catch(() => undefined);
+      }
+    } catch {
+      // Never propagate observer error.
+    }
+  });
+}
+
+/**
+ * Shared cancellation classifier aligned with AgentSession.isAbortError so
+ * tool outcomes, turn_end outcomes, and session taskOutcome never disagree.
+ */
+export function isActivityCancellationError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: unknown; code?: unknown; message?: unknown };
+  const name = typeof err.name === 'string' ? err.name : '';
+  const code = typeof err.code === 'string' ? err.code : '';
+  const message = typeof err.message === 'string' ? err.message : '';
+  return name === 'AbortError'
+    || name === 'CanceledError'
+    || code === 'ERR_CANCELED'
+    || /请求已取消|aborted|aborterror|canceled|cancelled/i.test(message);
+}
+
+/**
+ * Collision-free, irreversible digest for session keys and attribution scopes.
+ * Callers who already hold the original sessionKey/scopeId can match events
+ * deterministically via hashActivityKey(value) without exposing raw strings.
+ */
+export function hashActivityKey(rawValue: string): string {
+  const input = String(rawValue);
+  if (input.startsWith('sha256:') && /^sha256:[0-9a-f]{64}$/.test(input)) {
+    return input;
+  }
+  return `sha256:${createHash('sha256').update(input, 'utf8').digest('hex')}`;
+}
 
 export function normalizeActivitySource(runtimeObservationSource?: string): SessionActivitySource {
   if (!runtimeObservationSource) return 'user';
@@ -199,7 +308,7 @@ export function normalizeActivitySource(runtimeObservationSource?: string): Sess
 
 export function classifyActivityToolCategory(toolName: string): SessionActivityToolCategory {
   const normalized = String(toolName || '').trim().toLowerCase();
-  if (!normalized) return 'other';
+  if (!normalized || normalized === UNKNOWN_ACTIVITY_TOOL_NAME) return 'other';
   if (SHELL_TOOL_NAMES.has(normalized) || normalized.includes('shell') || normalized.includes('exec_command')) {
     return 'shell';
   }
@@ -218,19 +327,45 @@ export function classifyActivityToolCategory(toolName: string): SessionActivityT
   return 'other';
 }
 
-function sanitizeIdentifier(value: unknown, maxLen = MAX_IDENTIFIER_LEN): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const cleaned = value.trim().replace(/[^A-Za-z0-9_.:/@-]/g, '_');
-  if (!cleaned) return undefined;
-  return cleaned.length <= maxLen ? cleaned : cleaned.slice(0, maxLen);
+function sanitizeDigestField(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0) return undefined;
+  return hashActivityKey(value);
 }
 
-export function sanitizeActivityErrorCode(value: unknown): string | undefined {
+function sanitizeBoundedToken(value: unknown, maxLen: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (/^[A-Za-z0-9:._-]{1,64}$/.test(trimmed) && trimmed.length <= maxLen) {
+    return trimmed;
+  }
+  return hashActivityKey(trimmed);
+}
+
+export function sanitizeActivityToolName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (trimmed === UNKNOWN_ACTIVITY_TOOL_NAME) return UNKNOWN_ACTIVITY_TOOL_NAME;
+  if (/^[A-Za-z0-9_.:/-]{1,128}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return UNKNOWN_ACTIVITY_TOOL_NAME;
+}
+
+/**
+ * Value-level allowlist for error codes: arbitrary MCP error text or custom
+ * strings never pass through; unknown non-empty values collapse to
+ * UNKNOWN_TOOL_ERROR.
+ */
+export function sanitizeActivityErrorCode(value: unknown): SessionActivityErrorCode | undefined {
   if (typeof value !== 'string') return undefined;
   const cleaned = value.trim().toUpperCase();
-  if (!cleaned || cleaned.length > MAX_ERROR_CODE_LEN) return undefined;
-  if (!/^[A-Z0-9_]+$/.test(cleaned)) return undefined;
-  return cleaned;
+  if (!cleaned) return undefined;
+  if (ALLOWED_ERROR_CODES.has(cleaned as SessionActivityErrorCode)) {
+    return cleaned as SessionActivityErrorCode;
+  }
+  return UNKNOWN_ACTIVITY_ERROR_CODE;
 }
 
 function sanitizeDurationMs(value: unknown): number | undefined {
@@ -250,7 +385,7 @@ function sanitizeTimestamp(value: unknown): string {
 
 /**
  * Explicitly constructs a whitelist-only JSON object so accidental extra fields
- * on caller objects can never leak into serialized output.
+ * or raw untrusted strings can never leak into serialized output.
  */
 export function sanitizeSessionActivityEvent(
   event: SessionActivityEventV1,
@@ -258,28 +393,28 @@ export function sanitizeSessionActivityEvent(
   const kind: SessionActivityKind = ALLOWED_KINDS.has(event.kind) ? event.kind : 'turn_end';
   const out: SessionActivityEventV1 = {
     schema: SESSION_ACTIVITY_SCHEMA,
-    stream_instance_id: sanitizeIdentifier(event.stream_instance_id) ?? 'unknown',
+    stream_instance_id: sanitizeBoundedToken(event.stream_instance_id, 64) ?? 'unknown',
     event_seq:
-      typeof event.event_seq === 'number' && Number.isInteger(event.event_seq) && event.event_seq > 0
+      typeof event.event_seq === 'number' && Number.isSafeInteger(event.event_seq) && event.event_seq > 0
         ? event.event_seq
         : 1,
-    session_key: sanitizeIdentifier(event.session_key) ?? 'unknown',
-    turn_id: sanitizeIdentifier(event.turn_id) ?? 'unknown',
+    session_key_id: sanitizeDigestField(event.session_key_id) ?? hashActivityKey('unknown'),
+    turn_id: sanitizeBoundedToken(event.turn_id, 64) ?? 'unknown',
     kind,
     ts: sanitizeTimestamp(event.ts),
   };
 
-  const scopeId = sanitizeIdentifier(event.scope_id);
+  const scopeId = sanitizeDigestField(event.scope_id);
   if (scopeId) out.scope_id = scopeId;
 
   if (event.source && KNOWN_SOURCES.has(event.source)) {
     out.source = event.source;
   }
 
-  const toolUseId = sanitizeIdentifier(event.tool_use_id);
+  const toolUseId = sanitizeBoundedToken(event.tool_use_id, 64);
   if (toolUseId) out.tool_use_id = toolUseId;
 
-  const toolName = sanitizeIdentifier(event.tool_name);
+  const toolName = sanitizeActivityToolName(event.tool_name);
   if (toolName) out.tool_name = toolName;
 
   if (event.tool_category && ALLOWED_TOOL_CATEGORIES.has(event.tool_category)) {
@@ -290,8 +425,10 @@ export function sanitizeSessionActivityEvent(
     out.tool_outcome = event.tool_outcome;
   }
 
-  const errorCode = sanitizeActivityErrorCode(event.error_code);
-  if (errorCode) out.error_code = errorCode;
+  if (event.error_code !== undefined) {
+    const errorCode = sanitizeActivityErrorCode(event.error_code);
+    if (errorCode) out.error_code = errorCode;
+  }
 
   if (event.turn_outcome && ALLOWED_TURN_OUTCOMES.has(event.turn_outcome)) {
     out.turn_outcome = event.turn_outcome;
@@ -309,10 +446,36 @@ export function serializeSessionActivityEvent(event: SessionActivityEventV1): st
 
 function validateSafeFileName(fileName: string): string {
   const trimmed = String(fileName || '').trim();
-  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) {
-    throw new Error(`Invalid activity sink fileName: ${fileName}`);
+  if (
+    !trimmed
+    || trimmed.length > 128
+    || trimmed.includes('/')
+    || trimmed.includes('\\')
+    || trimmed.includes('..')
+    || trimmed.endsWith('.')
+    || trimmed.endsWith(' ')
+    || !/^[A-Za-z0-9._-]+$/.test(trimmed)
+  ) {
+    throw new UnsafeActivityPathError(`Invalid activity sink fileName: ${fileName}`);
+  }
+  const baseWithoutExt = trimmed.split('.')[0].toUpperCase();
+  if (WINDOWS_RESERVED_BASENAMES.has(baseWithoutExt)) {
+    throw new UnsafeActivityPathError(`Reserved device fileName rejected: ${fileName}`);
   }
   return trimmed;
+}
+
+function normalizeBoundedInt(
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const floored = Math.floor(value);
+  if (floored < min) return min;
+  if (floored > max) return max;
+  return floored;
 }
 
 function rotatedPathFor(baseFilePath: string, index: number): string {
@@ -321,24 +484,72 @@ function rotatedPathFor(baseFilePath: string, index: number): string {
   return `${stem}.${index}${ext}`;
 }
 
+function rotatedIndexFromName(baseFileName: string, candidateName: string): number | null {
+  const ext = path.extname(baseFileName);
+  const stem = ext ? baseFileName.slice(0, -ext.length) : baseFileName;
+  if (!candidateName.startsWith(`${stem}.`)) return null;
+  if (ext && !candidateName.endsWith(ext)) return null;
+  const middle = ext
+    ? candidateName.slice(stem.length + 1, candidateName.length - ext.length)
+    : candidateName.slice(stem.length + 1);
+  if (!/^[1-9][0-9]*$/.test(middle)) return null;
+  const parsed = Number.parseInt(middle, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+function canonicalizeDirectoryKey(dir: string): string {
+  const resolved = path.resolve(dir);
+  const pendingSegments: string[] = [];
+  let probe = resolved;
+  while (true) {
+    try {
+      const real = fs.realpathSync(probe);
+      const joined = pendingSegments.length > 0
+        ? path.join(real, ...pendingSegments.reverse())
+        : real;
+      return process.platform === 'win32' ? joined.toLowerCase() : joined;
+    } catch {
+      const parent = path.dirname(probe);
+      if (parent === probe) {
+        return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+      }
+      pendingSegments.push(path.basename(probe));
+      probe = parent;
+    }
+  }
+}
+
+function isPathInsideDir(realDir: string, realTarget: string): boolean {
+  const normDir = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+  const normTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+  const rel = path.relative(normDir, normTarget);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 /**
  * Bounded, rotating, single-writer local JSONL sink.
  *
  * - Never throws synchronously from emit().
- * - Never leaks unhandled rejections.
- * - Bounds both in-memory queue length and on-disk total rotated bytes.
+ * - Never leaks unhandled rejections (including async onError callbacks).
+ * - Rejects symlinks / NTFS junctions / reserved device names and tightens
+ *   pre-existing file permissions on POSIX.
+ * - Strictly bounds queue size, per-record bytes, per-file bytes, and archive count.
+ * - Repairs torn trailing lines before appending after an unclean exit.
  */
 export class BoundedJsonlActivitySink implements SessionActivitySink {
   private readonly dir: string;
+  private readonly fileName: string;
   private readonly filePath: string;
   private readonly maxQueueSize: number;
   private readonly maxFileBytes: number;
   private readonly maxRotatedFiles: number;
-  private readonly onError?: (error: unknown) => void;
+  private readonly maxPerProcessFiles?: number;
+  private readonly onError?: (error: unknown) => void | Promise<void>;
 
   private readonly queue: string[] = [];
   private drainPromise: Promise<void> | null = null;
   private dirReady = false;
+  private realDir: string | null = null;
   private sizeInitialized = false;
   private currentBytes = 0;
   private closed = false;
@@ -349,16 +560,40 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private lastErrorLogAt = 0;
 
   constructor(options: BoundedJsonlActivitySinkOptions) {
-    const resolvedDir = path.resolve(String(options.dir || '').trim());
     if (!options.dir || !String(options.dir).trim()) {
-      throw new Error('BoundedJsonlActivitySink requires a non-empty dir');
+      throw new UnsafeActivityPathError('BoundedJsonlActivitySink requires a non-empty dir');
     }
+    const resolvedDir = path.resolve(String(options.dir).trim());
     const safeFileName = validateSafeFileName(options.fileName ?? DEFAULT_FILE_NAME);
     this.dir = resolvedDir;
+    this.fileName = safeFileName;
     this.filePath = path.join(this.dir, safeFileName);
-    this.maxQueueSize = Math.max(1, Math.floor(options.maxQueueSize ?? DEFAULT_MAX_QUEUE_SIZE));
-    this.maxFileBytes = Math.max(512, Math.floor(options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES));
-    this.maxRotatedFiles = Math.min(20, Math.max(0, Math.floor(options.maxRotatedFiles ?? DEFAULT_MAX_ROTATED_FILES)));
+    this.maxQueueSize = normalizeBoundedInt(
+      options.maxQueueSize,
+      DEFAULT_MAX_QUEUE_SIZE,
+      1,
+      MAX_ALLOWED_QUEUE_SIZE,
+    );
+    this.maxFileBytes = normalizeBoundedInt(
+      options.maxFileBytes,
+      DEFAULT_MAX_FILE_BYTES,
+      MIN_FILE_BYTES,
+      MAX_ALLOWED_FILE_BYTES,
+    );
+    this.maxRotatedFiles = normalizeBoundedInt(
+      options.maxRotatedFiles,
+      DEFAULT_MAX_ROTATED_FILES,
+      0,
+      MAX_ALLOWED_ROTATED_FILES,
+    );
+    if (options.maxPerProcessFiles !== undefined) {
+      this.maxPerProcessFiles = normalizeBoundedInt(
+        options.maxPerProcessFiles,
+        this.maxRotatedFiles + 4,
+        1,
+        100,
+      );
+    }
     this.onError = options.onError;
   }
 
@@ -384,6 +619,10 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         return;
       }
       const line = `${serializeSessionActivityEvent(event)}\n`;
+      if (Buffer.byteLength(line, 'utf8') > this.maxFileBytes) {
+        this.droppedCount += 1;
+        return;
+      }
       if (this.queue.length >= this.maxQueueSize) {
         this.queue.shift();
         this.droppedCount += 1;
@@ -437,52 +676,261 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         await this.writeLine(line);
         this.writtenCount += 1;
       } catch (error) {
+        // Force fresh size/tail verification after any write failure so partial
+        // writes cannot corrupt byte accounting or subsequent lines.
+        this.sizeInitialized = false;
         this.writeErrorCount += 1;
         this.reportError(error);
       }
     }
   }
 
-  private async writeLine(line: string): Promise<void> {
-    if (!this.dirReady) {
-      await fs.promises.mkdir(this.dir, { recursive: true, mode: 0o700 });
-      this.dirReady = true;
-    }
-    if (!this.sizeInitialized) {
-      try {
-        const stat = await fs.promises.stat(this.filePath);
-        this.currentBytes = stat.size;
-      } catch (error: any) {
-        if (error?.code !== 'ENOENT') throw error;
-        this.currentBytes = 0;
+  private async ensureSafeDirectory(): Promise<string> {
+    if (this.dirReady && this.realDir) {
+      // Re-verify target dir has not been swapped with a symlink/junction.
+      const st = await fs.promises.lstat(this.dir);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        this.dirReady = false;
+        this.realDir = null;
+        throw new UnsafeActivityPathError(`Activity directory is not a safe directory: ${this.dir}`);
       }
-      this.sizeInitialized = true;
+      return this.realDir;
     }
 
-    const lineBytes = Buffer.byteLength(line, 'utf8');
-    if (this.currentBytes > 0 && this.currentBytes + lineBytes > this.maxFileBytes) {
-      await this.rotate();
+    let existingStat: fs.Stats | null = null;
+    try {
+      existingStat = await fs.promises.lstat(this.dir);
+    } catch (error: any) {
+      if (error?.code !== 'ENOENT') throw error;
     }
 
-    await fs.promises.appendFile(this.filePath, line, { encoding: 'utf8', mode: 0o600 });
-    this.currentBytes += lineBytes;
+    if (existingStat) {
+      if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+        throw new UnsafeActivityPathError(`Activity directory is symlink or non-directory: ${this.dir}`);
+      }
+    } else {
+      await fs.promises.mkdir(this.dir, { recursive: true, mode: 0o700 });
+      existingStat = await fs.promises.lstat(this.dir);
+      if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+        throw new UnsafeActivityPathError(`Created activity directory is unsafe: ${this.dir}`);
+      }
+    }
+
+    if (process.platform !== 'win32' && (existingStat.mode & 0o077) !== 0) {
+      try {
+        await fs.promises.chmod(this.dir, 0o700);
+      } catch {
+        throw new UnsafeActivityPathError(`Unable to enforce private permissions on activity dir: ${this.dir}`);
+      }
+    }
+
+    const realDir = await fs.promises.realpath(this.dir);
+    this.realDir = realDir;
+    this.dirReady = true;
+    await this.pruneExcessArchives(realDir);
+    return realDir;
   }
 
-  private async rotate(): Promise<void> {
+  private async assertSafeRegularFileIfExists(targetPath: string, realDir: string): Promise<fs.Stats | null> {
+    let lst: fs.Stats;
+    try {
+      lst = await fs.promises.lstat(targetPath);
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new UnsafeActivityPathError(`Unsafe non-regular or symlink activity file: ${path.basename(targetPath)}`);
+    }
+    const realTarget = await fs.promises.realpath(targetPath);
+    if (!isPathInsideDir(realDir, realTarget)) {
+      throw new UnsafeActivityPathError(`Activity file escaped configured directory: ${path.basename(targetPath)}`);
+    }
+    return lst;
+  }
+
+  private async pruneExcessArchives(realDir: string): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(this.dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      const index = rotatedIndexFromName(this.fileName, name);
+      if (index === null || index <= this.maxRotatedFiles) continue;
+      const candidate = path.join(this.dir, name);
+      try {
+        const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
+        if (lst) {
+          await this.unlinkIfExists(candidate);
+        }
+      } catch {
+        // Leave unsafe foreign entry untouched rather than unlinking arbitrary targets.
+      }
+    }
+
+    if (this.maxPerProcessFiles !== undefined) {
+      const siblingFiles: Array<{ path: string; mtimeMs: number }> = [];
+      for (const name of entries) {
+        if (!/^activity\.pid-\d+-[A-Za-z0-9_-]+(?:\.\d+)?\.jsonl$/.test(name)) continue;
+        if (name === this.fileName || rotatedIndexFromName(this.fileName, name) !== null) continue;
+        const candidate = path.join(this.dir, name);
+        try {
+          const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
+          if (lst) siblingFiles.push({ path: candidate, mtimeMs: lst.mtimeMs });
+        } catch {
+          // Skip unsafe entries.
+        }
+      }
+      const allowedOldFiles = Math.max(0, this.maxPerProcessFiles - (this.maxRotatedFiles + 1));
+      if (siblingFiles.length > allowedOldFiles) {
+        siblingFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const toDelete = siblingFiles.slice(0, siblingFiles.length - allowedOldFiles);
+        for (const item of toDelete) {
+          await this.unlinkIfExists(item.path).catch(() => undefined);
+        }
+      }
+    }
+  }
+
+  private async initializeAndRepairActiveFile(realDir: string): Promise<void> {
+    const existing = await this.assertSafeRegularFileIfExists(this.filePath, realDir);
+    if (!existing) {
+      this.currentBytes = 0;
+      this.sizeInitialized = true;
+      return;
+    }
+
+    const noFollow = process.platform !== 'win32' && typeof fs.constants.O_NOFOLLOW === 'number'
+      ? fs.constants.O_NOFOLLOW
+      : 0;
+    const fh = await fs.promises.open(this.filePath, fs.constants.O_RDWR | noFollow, 0o600);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        throw new UnsafeActivityPathError('Activity target is not a regular file');
+      }
+      if (process.platform !== 'win32' && (st.mode & 0o077) !== 0) {
+        await fh.chmod(0o600);
+      }
+
+      if (st.size === 0) {
+        this.currentBytes = 0;
+        this.sizeInitialized = true;
+        return;
+      }
+
+      // Check last byte; if incomplete trailing line exists, truncate back to the last '\n'.
+      const lastByte = Buffer.alloc(1);
+      await fh.read(lastByte, 0, 1, st.size - 1);
+      if (lastByte[0] !== 0x0a) {
+        const windowSize = Math.min(st.size, TAIL_REPAIR_WINDOW_BYTES);
+        const startOffset = st.size - windowSize;
+        const buf = Buffer.alloc(windowSize);
+        const { bytesRead } = await fh.read(buf, 0, windowSize, startOffset);
+        const lastNewline = buf.subarray(0, bytesRead).lastIndexOf(0x0a);
+        if (lastNewline >= 0) {
+          const repairedSize = startOffset + lastNewline + 1;
+          await fh.truncate(repairedSize);
+          this.currentBytes = repairedSize;
+        } else if (startOffset === 0) {
+          await fh.truncate(0);
+          this.currentBytes = 0;
+        } else {
+          // Corrupted tail exceeds scan window; force rotation before writing.
+          this.currentBytes = this.maxFileBytes;
+        }
+      } else {
+        this.currentBytes = st.size;
+      }
+      this.sizeInitialized = true;
+    } finally {
+      await fh.close();
+    }
+  }
+
+  private async writeLine(line: string): Promise<void> {
+    const realDir = await this.ensureSafeDirectory();
+    if (!this.sizeInitialized) {
+      await this.initializeAndRepairActiveFile(realDir);
+    }
+
+    const lineBuf = Buffer.from(line, 'utf8');
+    if (lineBuf.length > this.maxFileBytes) {
+      this.droppedCount += 1;
+      return;
+    }
+
+    if (this.currentBytes > 0 && this.currentBytes + lineBuf.length > this.maxFileBytes) {
+      await this.rotate(realDir);
+    }
+
+    // Re-check path safety before opening for append.
+    await this.assertSafeRegularFileIfExists(this.filePath, realDir);
+
+    const noFollow = process.platform !== 'win32' && typeof fs.constants.O_NOFOLLOW === 'number'
+      ? fs.constants.O_NOFOLLOW
+      : 0;
+    const flags = fs.constants.O_WRONLY | fs.constants.O_APPEND | fs.constants.O_CREAT | noFollow;
+    const fh = await fs.promises.open(this.filePath, flags, 0o600);
+    try {
+      const st = await fh.stat();
+      if (!st.isFile()) {
+        throw new UnsafeActivityPathError('Opened activity handle is not a regular file');
+      }
+      if (process.platform === 'win32') {
+        const realTarget = await fs.promises.realpath(this.filePath);
+        if (!isPathInsideDir(realDir, realTarget)) {
+          throw new UnsafeActivityPathError('Opened activity file escaped configured directory');
+        }
+      } else if ((st.mode & 0o077) !== 0) {
+        await fh.chmod(0o600);
+      }
+
+      let offset = 0;
+      while (offset < lineBuf.length) {
+        const { bytesWritten } = await fh.write(lineBuf, offset, lineBuf.length - offset);
+        if (bytesWritten <= 0) {
+          throw new Error('Zero bytes written to activity file');
+        }
+        offset += bytesWritten;
+      }
+      this.currentBytes = st.size + lineBuf.length;
+    } finally {
+      await fh.close();
+    }
+  }
+
+  private async rotate(realDir: string): Promise<void> {
     if (this.maxRotatedFiles === 0) {
-      await this.unlinkIfExists(this.filePath);
+      const active = await this.assertSafeRegularFileIfExists(this.filePath, realDir);
+      if (active) {
+        await this.unlinkIfExists(this.filePath);
+      }
       this.currentBytes = 0;
       return;
     }
 
-    await this.unlinkIfExists(rotatedPathFor(this.filePath, this.maxRotatedFiles));
-    for (let i = this.maxRotatedFiles - 1; i >= 1; i -= 1) {
-      await this.renameIfExists(
-        rotatedPathFor(this.filePath, i),
-        rotatedPathFor(this.filePath, i + 1),
-      );
+    const oldestPath = rotatedPathFor(this.filePath, this.maxRotatedFiles);
+    if (await this.assertSafeRegularFileIfExists(oldestPath, realDir)) {
+      await this.unlinkIfExists(oldestPath);
     }
-    await this.renameIfExists(this.filePath, rotatedPathFor(this.filePath, 1));
+
+    for (let i = this.maxRotatedFiles - 1; i >= 1; i -= 1) {
+      const src = rotatedPathFor(this.filePath, i);
+      const dst = rotatedPathFor(this.filePath, i + 1);
+      await this.assertSafeRegularFileIfExists(dst, realDir);
+      if (await this.assertSafeRegularFileIfExists(src, realDir)) {
+        await this.renameIfExists(src, dst);
+      }
+    }
+
+    const firstArchive = rotatedPathFor(this.filePath, 1);
+    await this.assertSafeRegularFileIfExists(firstArchive, realDir);
+    if (await this.assertSafeRegularFileIfExists(this.filePath, realDir)) {
+      await this.renameIfExists(this.filePath, firstArchive);
+    }
     this.currentBytes = 0;
   }
 
@@ -505,14 +953,17 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private reportError(error: unknown): void {
     try {
       if (this.onError) {
-        this.onError(error);
+        const res = this.onError(error);
+        swallowAsyncError(res);
         return;
       }
       const now = Date.now();
       if (now - this.lastErrorLogAt >= ERROR_LOG_THROTTLE_MS) {
         this.lastErrorLogAt = now;
-        const msg = error instanceof Error ? error.message : String(error);
-        Logger.warning(`[SessionActivitySink] write failed (errors=${this.writeErrorCount}): ${msg}`);
+        const category = error instanceof UnsafeActivityPathError
+          ? error.code
+          : (error as any)?.code || (error instanceof Error ? error.name : 'IO_ERROR');
+        Logger.warning(`[SessionActivitySink] write failed (errors=${this.writeErrorCount}, code=${category})`);
       }
     } catch {
       // Best-effort observer: never throw into caller.
@@ -522,8 +973,15 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
 
 /**
  * Opt-in env resolver: returns undefined unless XIAOBA_ACTIVITY_JSONL_DIR is
- * explicitly set. Multiple sessions in one process share one writer per path
- * so rotation stays strictly serialized.
+ * explicitly set.
+ *
+ * - Deduplicates ownership by canonical real physical directory path (including
+ *   symlink aliases and case-insensitive Windows paths).
+ * - Uses a per-process file name (`activity.pid-<pid>-<shortId>.jsonl`) so
+ *   concurrent CLI processes targeting the same directory never corrupt each
+ *   other's byte counters or rotations.
+ * - Fails closed (returns undefined) while a previous shared sink for the same
+ *   directory is still draining during closeSharedEnvActivitySinks().
  */
 export function resolveEnvActivitySink(
   env: NodeJS.ProcessEnv = process.env,
@@ -532,46 +990,92 @@ export function resolveEnvActivitySink(
   if (!rawDir) return undefined;
 
   const resolvedDir = path.resolve(rawDir);
-  const existing = sharedEnvSinks.get(resolvedDir);
-  if (existing && !existing.getStats().closed) {
-    return existing;
+  const canonicalKey = canonicalizeDirectoryKey(resolvedDir);
+  const existing = sharedEnvSinks.get(canonicalKey);
+  if (existing) {
+    if (existing.closingPromise || existing.sink.getStats().closed) {
+      return undefined;
+    }
+    return existing.sink;
   }
 
   const maxQueueSize = parseOptionalPositiveInt(env.XIAOBA_ACTIVITY_MAX_QUEUE_SIZE);
   const maxFileBytes = parseOptionalPositiveInt(env.XIAOBA_ACTIVITY_MAX_FILE_BYTES);
   const maxRotatedFiles = parseOptionalNonNegativeInt(env.XIAOBA_ACTIVITY_MAX_ROTATED_FILES);
 
+  const shortToken = randomUUID().slice(0, 8);
+  const perProcessFileName = `activity.pid-${process.pid}-${shortToken}.jsonl`;
+
   const sink = new BoundedJsonlActivitySink({
     dir: resolvedDir,
+    fileName: perProcessFileName,
     maxQueueSize,
     maxFileBytes,
     maxRotatedFiles,
+    maxPerProcessFiles: (maxRotatedFiles ?? DEFAULT_MAX_ROTATED_FILES) + 4,
   });
-  sharedEnvSinks.set(resolvedDir, sink);
+  sharedEnvSinks.set(canonicalKey, { sink });
   return sink;
 }
 
 export async function flushSharedEnvActivitySinks(): Promise<void> {
-  const sinks = [...sharedEnvSinks.values()];
-  await Promise.allSettled(sinks.map(sink => sink.flush()));
+  const entries = [...sharedEnvSinks.values()];
+  await Promise.allSettled(entries.map(entry => entry.sink.flush()));
 }
 
+/**
+ * Drains and closes all shared env sinks while keeping each canonical key
+ * occupied until its drain finishes, preventing concurrent re-open races.
+ */
 export async function closeSharedEnvActivitySinks(): Promise<void> {
-  const sinks = [...sharedEnvSinks.values()];
-  sharedEnvSinks.clear();
-  await Promise.allSettled(sinks.map(sink => sink.close()));
+  const entries = [...sharedEnvSinks.entries()];
+  const promises: Promise<void>[] = [];
+  for (const [key, entry] of entries) {
+    if (!entry.closingPromise) {
+      entry.closingPromise = entry.sink
+        .close()
+        .catch(() => undefined)
+        .finally(() => {
+          if (sharedEnvSinks.get(key) === entry) {
+            sharedEnvSinks.delete(key);
+          }
+        });
+    }
+    promises.push(entry.closingPromise);
+  }
+  await Promise.allSettled(promises);
+}
+
+/**
+ * Bounded shutdown helper for CLI exit paths so slow/broken filesystems never
+ * block process exit indefinitely.
+ */
+export async function closeSharedEnvActivitySinksWithTimeout(timeoutMs = 2000): Promise<void> {
+  if (sharedEnvSinks.size === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      closeSharedEnvActivitySinks(),
+      new Promise<void>(resolve => {
+        timer = setTimeout(resolve, Math.max(50, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function parseOptionalPositiveInt(raw?: string): number | undefined {
   if (!raw) return undefined;
   const parsed = Number.parseInt(raw.trim(), 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function parseOptionalNonNegativeInt(raw?: string): number | undefined {
   if (!raw) return undefined;
   const parsed = Number.parseInt(raw.trim(), 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
 export function getOrCreateActivityRecorder(
@@ -586,8 +1090,8 @@ export function getOrCreateActivityRecorder(
 }
 
 /**
- * Coordinates strictly monotonic sequencing and frozen per-turn metadata for a
- * single SessionActivitySink.
+ * Coordinates strictly monotonic sequencing, runtime-owned tool call IDs, and
+ * frozen collision-free attribution metadata for a single SessionActivitySink.
  */
 export class SessionActivityRecorder {
   private readonly streamInstanceId: string;
@@ -597,7 +1101,7 @@ export class SessionActivityRecorder {
     private readonly sink: SessionActivitySink,
     streamInstanceId: string = randomUUID(),
   ) {
-    this.streamInstanceId = streamInstanceId;
+    this.streamInstanceId = sanitizeBoundedToken(streamInstanceId, 64) ?? randomUUID();
   }
 
   getStreamInstanceId(): string {
@@ -605,29 +1109,34 @@ export class SessionActivityRecorder {
   }
 
   beginTurn(params: BeginTurnActivityParams): TurnActivityHandle {
-    // Freeze attribution metadata at turn admission so mid-turn rebinds or
-    // mutations cannot split events across owners.
-    const frozenSessionKey = sanitizeIdentifier(params.sessionKey) ?? 'unknown';
-    const frozenTurnId = sanitizeIdentifier(params.turnId) ?? 'unknown';
+    const frozenSessionKeyId = hashActivityKey(params.sessionKey || 'unknown');
+    const frozenTurnId = sanitizeBoundedToken(params.turnId, 64) ?? 'unknown';
     const frozenSource = normalizeActivitySource(params.runtimeObservationSource);
-    const frozenScopeId = sanitizeIdentifier(params.scopeId);
+    const frozenScopeId = params.scopeId ? hashActivityKey(params.scopeId) : undefined;
 
     const openTools = new Map<string, { toolName: string; startedAt: number }>();
+    let turnCallSeq = 0;
     let finished = false;
 
-    const emitSafe = (fields: Omit<SessionActivityEventV1, 'schema' | 'stream_instance_id' | 'event_seq' | 'session_key' | 'turn_id' | 'scope_id' | 'ts'>): void => {
+    const emitSafe = (
+      fields: Omit<
+        SessionActivityEventV1,
+        'schema' | 'stream_instance_id' | 'event_seq' | 'session_key_id' | 'turn_id' | 'scope_id' | 'ts'
+      >,
+    ): void => {
       try {
-        const event: SessionActivityEventV1 = {
+        const event = sanitizeSessionActivityEvent({
           schema: SESSION_ACTIVITY_SCHEMA,
           stream_instance_id: this.streamInstanceId,
           event_seq: ++this.eventSeq,
-          session_key: frozenSessionKey,
+          session_key_id: frozenSessionKeyId,
           turn_id: frozenTurnId,
           ...(frozenScopeId ? { scope_id: frozenScopeId } : {}),
           ...fields,
           ts: new Date().toISOString(),
-        };
-        this.sink.emit(event);
+        });
+        const maybePromise = this.sink.emit(event);
+        swallowAsyncError(maybePromise);
       } catch {
         // Best-effort observer: never affect turn control flow.
       }
@@ -639,39 +1148,37 @@ export class SessionActivityRecorder {
     });
 
     const observer: TurnActivityObserver = {
-      onToolStart: (toolUseId: string, toolName: string) => {
-        if (finished) return;
-        const safeUseId = sanitizeIdentifier(toolUseId) ?? `call_${this.eventSeq + 1}`;
-        const safeName = sanitizeIdentifier(toolName) ?? 'unknown';
-        openTools.set(safeUseId, { toolName: safeName, startedAt: Date.now() });
+      onToolStart: (toolName: string): string => {
+        if (finished) return '';
+        const callId = `call_${++turnCallSeq}`;
+        const safeName = sanitizeActivityToolName(toolName) ?? UNKNOWN_ACTIVITY_TOOL_NAME;
+        openTools.set(callId, { toolName: safeName, startedAt: Date.now() });
         emitSafe({
           kind: 'tool_start',
           source: frozenSource,
-          tool_use_id: safeUseId,
+          tool_use_id: callId,
           tool_name: safeName,
           tool_category: classifyActivityToolCategory(safeName),
         });
+        return callId;
       },
       onToolEnd: (
-        toolUseId: string,
+        activityCallId: string,
         toolName: string,
         outcome: SessionActivityToolOutcome,
         durationMs: number,
         errorCode?: string,
       ) => {
-        const safeUseId = sanitizeIdentifier(toolUseId) ?? '';
-        const tracked = safeUseId ? openTools.get(safeUseId) : undefined;
-        if (finished && !tracked) return;
-        if (safeUseId) {
-          if (!tracked) return;
-          openTools.delete(safeUseId);
-        }
-        const safeName = sanitizeIdentifier(toolName) ?? tracked?.toolName ?? 'unknown';
+        if (!activityCallId) return;
+        const tracked = openTools.get(activityCallId);
+        if (!tracked) return;
+        openTools.delete(activityCallId);
+        const safeName = sanitizeActivityToolName(toolName) ?? tracked.toolName;
         const safeErrorCode = outcome === 'ok' ? undefined : sanitizeActivityErrorCode(errorCode);
         emitSafe({
           kind: 'tool_end',
           source: frozenSource,
-          ...(safeUseId ? { tool_use_id: safeUseId } : {}),
+          tool_use_id: activityCallId,
           tool_name: safeName,
           tool_category: classifyActivityToolCategory(safeName),
           tool_outcome: outcome,

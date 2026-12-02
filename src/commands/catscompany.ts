@@ -3,6 +3,7 @@ import { ConfigManager } from '../utils/config';
 import { CatsCompanyBot } from '../catscompany';
 import { CatsCompanyConfig } from '../catscompany/types';
 import { startRuntimeCommandSupport, stopRuntimeCommandSupport } from '../utils/runtime-command-support';
+import { closeSharedEnvActivitySinksWithTimeout } from '../observability/session-activity';
 import { ChatConfig } from '../types';
 import { resolveCatsCoRuntimeConfig } from '../catscompany/runtime-config';
 import { CatsCoConnectorLock, acquireCatsCoConnectorLock, isProcessAlive } from '../catscompany/connector-lock';
@@ -192,36 +193,41 @@ export async function catscompanyCommand(): Promise<void> {
   let skillActivationAckWorker: BotSkillActivationAckWorker | null = null;
   const skillTrashGc: SkillTrashGarbageCollectorHandle = startSkillTrashGarbageCollector({ runtimeRoot });
   let shuttingDown = false;
+  let shutdownPromise: Promise<void> | null = null;
 
   // 优雅退出
-  const shutdown = async () => {
-    if (shuttingDown) return;
+  const shutdown = (): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
     shuttingDown = true;
-    if (ownerWatchTimer) {
-      clearInterval(ownerWatchTimer);
-      ownerWatchTimer = null;
-    }
-    if (cloudModelWatchTimer) {
-      clearInterval(cloudModelWatchTimer);
-      cloudModelWatchTimer = null;
-    }
-    if (cloudModelHealthTimer) {
-      clearInterval(cloudModelHealthTimer);
-      cloudModelHealthTimer = null;
-    }
-    skillTrashGc.stop();
-    try {
-      await cloudModelReloadPromise;
-      await skillActivationAckWorker?.stop();
-      await stopRuntimeCommandSupport();
-      // 先停内嵌 worker：避免正在跑的 run 在上报时撞上已关闭的连接。
-      resetCatsCoServiceWorkerForTests();
-      await bot.destroy();
-    } finally {
-      lock?.release();
-      lock = null;
-      process.exit(0);
-    }
+    shutdownPromise = (async () => {
+      if (ownerWatchTimer) {
+        clearInterval(ownerWatchTimer);
+        ownerWatchTimer = null;
+      }
+      if (cloudModelWatchTimer) {
+        clearInterval(cloudModelWatchTimer);
+        cloudModelWatchTimer = null;
+      }
+      if (cloudModelHealthTimer) {
+        clearInterval(cloudModelHealthTimer);
+        cloudModelHealthTimer = null;
+      }
+      skillTrashGc.stop();
+      try {
+        await cloudModelReloadPromise;
+        await skillActivationAckWorker?.stop();
+        await stopRuntimeCommandSupport();
+        // 先停内嵌 worker：避免正在跑的 run 在上报时撞上已关闭的连接。
+        resetCatsCoServiceWorkerForTests();
+        await bot.destroy();
+      } finally {
+        await closeSharedEnvActivitySinksWithTimeout().catch(() => undefined);
+        lock?.release();
+        lock = null;
+        process.exit(0);
+      }
+    })();
+    return shutdownPromise;
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
