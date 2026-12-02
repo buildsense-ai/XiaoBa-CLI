@@ -113,7 +113,7 @@ export class FeishuBot {
   private messageQueue = new Map<string, QueuedMessage[]>();
   /** 停机准入屏障与在飞任务追踪 */
   private shuttingDown = false;
-  private readonly activeTasks = new Set<Promise<void>>();
+  private activeTasks?: Set<Promise<void>>;
 
   constructor(config: FeishuConfig) {
     const baseConfig = {
@@ -304,7 +304,7 @@ export class FeishuBot {
     const subAgentManager = SubAgentManager.getInstance();
     subAgentManager.registerPlatformCallbacks(key, {
       injectMessage: async (text: string) => {
-        await this.handleSubAgentFeedback(key, msg.chatId, msg.senderId, text, route);
+        await this.trackTask(() => this.handleSubAgentFeedback(key, msg.chatId, msg.senderId, text, route));
       },
     });
 
@@ -370,6 +370,9 @@ export class FeishuBot {
         Logger.info(`[${key}] 追加 ${queuedAttachments.length} 个待处理附件到用户指令`);
       }
     }
+
+    // 异步附件/合并转发拉取完成后，进入会话前再次核验停机屏障。
+    if (this.shuttingDown) return;
 
     // 并发保护：忙时消息静默入队，空闲后自动处理
     if (session.isBusy()) {
@@ -444,6 +447,7 @@ export class FeishuBot {
     text: string,
     sessionRoute?: SessionRoute,
   ): Promise<void> {
+    if (this.shuttingDown) return;
     const session = this.sessionManager.getOrCreate(sessionKey);
     const route = sessionRoute ?? this.createRouteFromSessionKey(sessionKey, senderId);
 
@@ -583,10 +587,11 @@ export class FeishuBot {
    */
   private trackTask(task: () => Promise<void>): Promise<void> {
     if (this.shuttingDown) return Promise.resolve();
+    const tasks = (this.activeTasks ??= new Set());
     const p = task().finally(() => {
-      this.activeTasks.delete(p);
+      tasks.delete(p);
     });
-    this.activeTasks.add(p);
+    tasks.add(p);
     return p;
   }
 
@@ -654,6 +659,7 @@ export class FeishuBot {
       messageText = `${contextHint}\n${text}`;
     }
 
+    if (this.shuttingDown) return;
     if (session.isBusy()) {
       const queue = this.messageQueue.get(sessionKey) ?? [];
       queue.push({ userText: messageText, chatId: msg.chat_id, senderId: msg.from || '', sessionRoute: route, source: 'user' });
@@ -686,17 +692,30 @@ export class FeishuBot {
     if (this.bridgeServer) {
       this.bridgeServer.stop();
     }
+    try {
+      const closeWs = (this.wsClient as any)?.close;
+      if (typeof closeWs === 'function') {
+        await Promise.resolve(closeWs.call(this.wsClient)).catch(() => undefined);
+      }
+    } catch {
+      // Best-effort WS shutdown.
+    }
     this.sessionManager.interruptAll('feishu shutdown');
-    if (this.activeTasks.size > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        Promise.allSettled(Array.from(this.activeTasks)),
-        new Promise<void>(resolve => {
-          timer = setTimeout(resolve, 2000);
-          timer.unref?.();
-        }),
-      ]);
-      if (timer) clearTimeout(timer);
+    const tasks = this.activeTasks;
+    if (tasks && tasks.size > 0) {
+      const deadline = Date.now() + 2000;
+      while (tasks.size > 0 && Date.now() < deadline) {
+        const remaining = Math.max(10, deadline - Date.now());
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          Promise.allSettled(Array.from(tasks)),
+          new Promise<void>(resolve => {
+            timer = setTimeout(resolve, remaining);
+            timer.unref?.();
+          }),
+        ]);
+        if (timer) clearTimeout(timer);
+      }
     }
     await this.sessionManager.destroy();
     for (const pendingId of Array.from(this.pendingAnswers.keys())) {

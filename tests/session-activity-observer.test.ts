@@ -571,10 +571,14 @@ test('BoundedJsonlActivitySink enforces hard links, single ownership, live-proce
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-activity-hardened-'));
   try {
-    // 1. Duplicate active sink ownership on same file is rejected until close()
-    const owner1 = new BoundedJsonlActivitySink({ dir, fileName: 'single.jsonl', maxQueueSize: 3 });
+    // 1. Duplicate active sink ownership on same file OR overlapping rotation slot is rejected until close()
+    const owner1 = new BoundedJsonlActivitySink({ dir, fileName: 'single.jsonl', maxQueueSize: 3, maxRotatedFiles: 2 });
     assert.throws(
       () => new BoundedJsonlActivitySink({ dir, fileName: 'single.jsonl' }),
+      UnsafeActivityPathError,
+    );
+    assert.throws(
+      () => new BoundedJsonlActivitySink({ dir, fileName: 'single.1.jsonl' }),
       UnsafeActivityPathError,
     );
     // Queue overflow drops excess synchronously

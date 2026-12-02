@@ -184,15 +184,19 @@ async function interactiveChat(session: AgentSession): Promise<void> {
           session.requestInterrupt();
         }
         if (activeTurns.size > 0) {
-          let waitTimer: ReturnType<typeof setTimeout> | undefined;
-          await Promise.race([
-            Promise.allSettled(Array.from(activeTurns)),
-            new Promise<void>(resolve => {
-              waitTimer = setTimeout(resolve, 2000);
-              waitTimer.unref?.();
-            }),
-          ]);
-          if (waitTimer) clearTimeout(waitTimer);
+          const deadline = Date.now() + 2000;
+          while (activeTurns.size > 0 && Date.now() < deadline) {
+            const remaining = Math.max(10, deadline - Date.now());
+            let waitTimer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              Promise.allSettled(Array.from(activeTurns)),
+              new Promise<void>(resolve => {
+                waitTimer = setTimeout(resolve, remaining);
+                waitTimer.unref?.();
+              }),
+            ]);
+            if (waitTimer) clearTimeout(waitTimer);
+          }
         }
 
         if (mode === 'slash_exit') {
@@ -271,9 +275,9 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         return;
       }
 
-      // 简单内置命令：不需要 spinner
+      // 简单内置命令：不需要 spinner，但也纳入退出等待（如 /clear --abandon）
       if (['clear', 'skills', 'history'].includes(cmdName)) {
-        const result = await session.handleCommand(command, args);
+        const result = await trackActiveTurn(session.handleCommand(command, args));
         if (result.handled && result.reply) {
           console.log('\n' + result.reply);
         }
@@ -297,6 +301,9 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         if (!exitPromise) rl?.prompt();
         return;
       }
+
+      // 未知斜杠命令回落到普通消息前复查退出状态，避免在退出流程启动后再开新回合。
+      if (exitPromise) return;
     }
 
     // 处理退出命令（向后兼容）
@@ -304,6 +311,8 @@ async function interactiveChat(session: AgentSession): Promise<void> {
       await runUnifiedExit(0, { mode: 'summarize' });
       return;
     }
+
+    if (exitPromise) return;
 
     // 普通消息
     const spinner = ora({ text: styles.text('思考中...'), color: 'yellow' }).start();

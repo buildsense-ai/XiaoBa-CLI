@@ -563,13 +563,15 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private readonly maxPerProcessFiles?: number;
   private readonly onError?: (error: unknown) => void | Promise<void>;
 
-  private readonly fileClaimKey: string;
+  private readonly fileClaimKeys: string[];
   private readonly queue: string[] = [];
   private drainPromise: Promise<void> | null = null;
   private dirReady = false;
   private realDir: string | null = null;
-  private dirDev: number | null = null;
-  private dirIno: number | null = null;
+  private dirDev: bigint | null = null;
+  private dirIno: bigint | null = null;
+  private leaseRegistered = false;
+  private disabledReason: string | null = null;
   private sizeInitialized = false;
   private currentBytes = 0;
   private closed = false;
@@ -586,15 +588,6 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     }
     const resolvedDir = path.resolve(String(options.dir).trim());
     const safeFileName = validateSafeFileName(options.fileName ?? DEFAULT_FILE_NAME);
-    const claimKey = path.join(canonicalizeDirectoryKey(resolvedDir), process.platform === 'win32' ? safeFileName.toLowerCase() : safeFileName);
-    if (activeFileClaims.has(claimKey)) {
-      throw new UnsafeActivityPathError(`Activity file is already owned by an active sink: ${safeFileName}`);
-    }
-    activeFileClaims.add(claimKey);
-    this.fileClaimKey = claimKey;
-    this.dir = resolvedDir;
-    this.fileName = safeFileName;
-    this.filePath = path.join(this.dir, safeFileName);
     this.maxQueueSize = normalizeBoundedInt(
       options.maxQueueSize,
       DEFAULT_MAX_QUEUE_SIZE,
@@ -621,6 +614,26 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         100,
       );
     }
+
+    const canonDir = canonicalizeDirectoryKey(resolvedDir);
+    const makeClaimKey = (name: string) =>
+      path.join(canonDir, process.platform === 'win32' ? name.toLowerCase() : name);
+    const claimKeys = [makeClaimKey(safeFileName)];
+    for (let i = 1; i <= this.maxRotatedFiles; i += 1) {
+      claimKeys.push(makeClaimKey(path.basename(rotatedPathFor(safeFileName, i))));
+    }
+    for (const key of claimKeys) {
+      if (activeFileClaims.has(key)) {
+        throw new UnsafeActivityPathError(`Activity file or rotation slot is already owned by an active sink: ${safeFileName}`);
+      }
+    }
+    for (const key of claimKeys) {
+      activeFileClaims.add(key);
+    }
+    this.fileClaimKeys = claimKeys;
+    this.dir = resolvedDir;
+    this.fileName = safeFileName;
+    this.filePath = path.join(this.dir, safeFileName);
     this.onError = options.onError;
   }
 
@@ -641,7 +654,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
 
   emit(event: SessionActivityEventV1): void {
     try {
-      if (this.closed) {
+      if (this.closed || this.disabledReason) {
         this.droppedCount += 1;
         return;
       }
@@ -680,10 +693,15 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     this.closed = true;
     try {
       await this.flush();
+      if (this.leaseRegistered && this.realDir) {
+        await this.releaseDirectoryLease(this.realDir).catch(() => undefined);
+      }
     } finally {
       if (!this.claimReleased) {
         this.claimReleased = true;
-        activeFileClaims.delete(this.fileClaimKey);
+        for (const key of this.fileClaimKeys) {
+          activeFileClaims.delete(key);
+        }
       }
     }
   }
@@ -719,23 +737,133 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     }
   }
 
+  private async withDirectoryLock<T>(realDir: string, fn: () => Promise<T>): Promise<T> {
+    const lockPath = path.join(realDir, '.activity.lock');
+    const deadline = Date.now() + 1500;
+    let lockHandle: fs.promises.FileHandle | null = null;
+
+    while (!lockHandle) {
+      try {
+        lockHandle = await fs.promises.open(
+          lockPath,
+          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+          0o600,
+        );
+        await lockHandle.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
+        await lockHandle.close();
+        break;
+      } catch (error: any) {
+        if (error?.code !== 'EEXIST') throw error;
+        // Reclaim stale lock only if its owner process is confirmed dead.
+        try {
+          const raw = await fs.promises.readFile(lockPath, 'utf8');
+          const parsed = JSON.parse(raw);
+          const ownerPid = typeof parsed?.pid === 'number' ? parsed.pid : -1;
+          const lockTs = typeof parsed?.ts === 'number' ? parsed.ts : 0;
+          if ((ownerPid > 0 && !isProcessAliveSafe(ownerPid)) || (Date.now() - lockTs > 15_000 && !isProcessAliveSafe(ownerPid))) {
+            await this.unlinkIfExists(lockPath);
+            continue;
+          }
+        } catch {
+          // Lock file mid-write or vanished; retry briefly.
+        }
+        if (Date.now() >= deadline) {
+          throw new UnsafeActivityPathError('Timed out acquiring activity directory coordination lock');
+        }
+        await new Promise(resolve => setTimeout(resolve, 15 + Math.floor(Math.random() * 20)));
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      await this.unlinkIfExists(lockPath).catch(() => undefined);
+    }
+  }
+
+  private async readLeases(realDir: string): Promise<Record<string, { pid: number; reservedSlots: number; updatedAt: number }>> {
+    const leasePath = path.join(realDir, '.activity.leases.json');
+    try {
+      const lst = await this.assertSafeRegularFileIfExists(leasePath, realDir);
+      if (!lst) return {};
+      const raw = await fs.promises.readFile(leasePath, 'utf8');
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private async writeLeases(
+    realDir: string,
+    leases: Record<string, { pid: number; reservedSlots: number; updatedAt: number }>,
+  ): Promise<void> {
+    const leasePath = path.join(realDir, '.activity.leases.json');
+    const tmpPath = path.join(realDir, `.activity.leases.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
+    await fs.promises.writeFile(tmpPath, JSON.stringify(leases), { encoding: 'utf8', mode: 0o600 });
+    await fs.promises.rename(tmpPath, leasePath);
+  }
+
+  private async releaseDirectoryLease(realDir: string): Promise<void> {
+    await this.withDirectoryLock(realDir, async () => {
+      const leases = await this.readLeases(realDir);
+      if (Object.prototype.hasOwnProperty.call(leases, this.fileName)) {
+        delete leases[this.fileName];
+        await this.writeLeases(realDir, leases);
+      }
+      this.leaseRegistered = false;
+    });
+  }
+
+  private async repairFileTailIfNeeded(targetPath: string, realDir: string): Promise<number> {
+    const pre = await this.assertSafeRegularFileIfExists(targetPath, realDir);
+    if (!pre) return 0;
+    const { fh, st } = await this.openSafeFileHandle(targetPath, realDir, fs.constants.O_RDWR);
+    try {
+      if (st.size === 0) return 0;
+      const lastByte = Buffer.alloc(1);
+      await fh.read(lastByte, 0, 1, st.size - 1);
+      if (lastByte[0] === 0x0a) return st.size;
+
+      let scanEnd = st.size;
+      let foundNewlineOffset = -1;
+      while (scanEnd > 0) {
+        const chunkSize = Math.min(scanEnd, TAIL_REPAIR_WINDOW_BYTES);
+        const chunkStart = scanEnd - chunkSize;
+        const buf = Buffer.alloc(chunkSize);
+        const { bytesRead } = await fh.read(buf, 0, chunkSize, chunkStart);
+        const idx = buf.subarray(0, bytesRead).lastIndexOf(0x0a);
+        if (idx >= 0) {
+          foundNewlineOffset = chunkStart + idx + 1;
+          break;
+        }
+        scanEnd = chunkStart;
+      }
+      const repairedSize = foundNewlineOffset >= 0 ? foundNewlineOffset : 0;
+      await fh.truncate(repairedSize);
+      return repairedSize;
+    } finally {
+      await fh.close();
+    }
+  }
+
   private async ensureSafeDirectory(): Promise<string> {
+    if (this.disabledReason) {
+      throw new UnsafeActivityPathError(`Activity sink permanently disabled: ${this.disabledReason}`);
+    }
     if (this.dirReady && this.realDir) {
-      // Re-verify target dir identity and type so swapped directories / junctions fail closed.
-      const st = await fs.promises.lstat(this.dir);
+      // Re-verify target dir identity and type; any drift permanently disables this sink.
+      const st = await fs.promises.lstat(this.dir, { bigint: true });
       if (st.isSymbolicLink() || !st.isDirectory()) {
-        this.dirReady = false;
-        this.realDir = null;
+        this.disabledReason = 'DIR_TYPE_DRIFT';
         throw new UnsafeActivityPathError(`Activity directory is not a safe directory: ${this.dir}`);
       }
       if (
-        process.platform !== 'win32'
-        && this.dirDev !== null
+        this.dirDev !== null
         && this.dirIno !== null
         && (st.dev !== this.dirDev || st.ino !== this.dirIno)
       ) {
-        this.dirReady = false;
-        this.realDir = null;
+        this.disabledReason = 'DIR_IDENTITY_DRIFT';
         throw new UnsafeActivityPathError(`Activity directory identity changed: ${this.dir}`);
       }
       const currentReal = await fs.promises.realpath(this.dir);
@@ -743,58 +871,61 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         ? currentReal.toLowerCase() === this.realDir.toLowerCase()
         : currentReal === this.realDir;
       if (!sameReal) {
-        this.dirReady = false;
-        this.realDir = null;
+        this.disabledReason = 'DIR_REALPATH_DRIFT';
         throw new UnsafeActivityPathError(`Activity directory realpath changed: ${this.dir}`);
       }
       return this.realDir;
     }
 
-    let existingStat: fs.Stats | null = null;
+    let existingStat: fs.BigIntStats | null = null;
     try {
-      existingStat = await fs.promises.lstat(this.dir);
+      existingStat = await fs.promises.lstat(this.dir, { bigint: true });
     } catch (error: any) {
       if (error?.code !== 'ENOENT') throw error;
     }
 
     if (existingStat) {
       if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+        this.disabledReason = 'UNSAFE_DIR';
         throw new UnsafeActivityPathError(`Activity directory is symlink or non-directory: ${this.dir}`);
       }
     } else {
       await fs.promises.mkdir(this.dir, { recursive: true, mode: 0o700 });
-      existingStat = await fs.promises.lstat(this.dir);
+      existingStat = await fs.promises.lstat(this.dir, { bigint: true });
       if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
+        this.disabledReason = 'UNSAFE_DIR';
         throw new UnsafeActivityPathError(`Created activity directory is unsafe: ${this.dir}`);
       }
     }
 
     if (process.platform !== 'win32') {
-      if (typeof process.getuid === 'function' && existingStat.uid !== process.getuid()) {
+      if (typeof process.getuid === 'function' && Number(existingStat.uid) !== process.getuid()) {
+        this.disabledReason = 'UNSAFE_DIR_OWNER';
         throw new UnsafeActivityPathError(`Activity directory is not owned by current user: ${this.dir}`);
       }
-      if ((existingStat.mode & 0o077) !== 0) {
+      if ((Number(existingStat.mode) & 0o077) !== 0) {
         try {
           await fs.promises.chmod(this.dir, 0o700);
         } catch {
+          this.disabledReason = 'UNSAFE_DIR_MODE';
           throw new UnsafeActivityPathError(`Unable to enforce private permissions on activity dir: ${this.dir}`);
         }
       }
     }
 
     const realDir = await fs.promises.realpath(this.dir);
+    await this.admitAndPruneDirectory(realDir);
     this.realDir = realDir;
     this.dirDev = existingStat.dev;
     this.dirIno = existingStat.ino;
     this.dirReady = true;
-    await this.pruneExcessArchives(realDir);
     return realDir;
   }
 
-  private async assertSafeRegularFileIfExists(targetPath: string, realDir: string): Promise<fs.Stats | null> {
-    let lst: fs.Stats;
+  private async assertSafeRegularFileIfExists(targetPath: string, realDir: string): Promise<fs.BigIntStats | null> {
+    let lst: fs.BigIntStats;
     try {
-      lst = await fs.promises.lstat(targetPath);
+      lst = await fs.promises.lstat(targetPath, { bigint: true });
     } catch (error: any) {
       if (error?.code === 'ENOENT') return null;
       throw error;
@@ -802,7 +933,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     if (lst.isSymbolicLink() || !lst.isFile()) {
       throw new UnsafeActivityPathError(`Unsafe non-regular or symlink activity file: ${path.basename(targetPath)}`);
     }
-    if (lst.nlink > 1) {
+    if (lst.nlink > 1n) {
       throw new UnsafeActivityPathError(`Hard-linked activity file rejected: ${path.basename(targetPath)}`);
     }
     const realTarget = await fs.promises.realpath(targetPath);
@@ -813,41 +944,49 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   }
 
   /**
-   * Opens the active log file handle with platform link protection and validates
-   * regular-file type, single hard-link (`nlink === 1`), directory containment,
-   * and POSIX owner/private permissions on the opened descriptor before any
-   * truncate, chmod, or append occurs.
+   * Opens a file handle with platform link protection and verifies handle
+   * identity (`dev`/`ino` match against pre-open lstat), regular-file type,
+   * single hard-link (`nlink === 1`), directory containment, and POSIX owner /
+   * `0600` permissions before any truncate, chmod, or append occurs.
    */
-  private async openSafeActiveHandle(
+  private async openSafeFileHandle(
+    targetPath: string,
     realDir: string,
     flags: number,
   ): Promise<{ fh: fs.promises.FileHandle; st: fs.Stats }> {
-    await this.assertSafeRegularFileIfExists(this.filePath, realDir);
+    const preStat = await this.assertSafeRegularFileIfExists(targetPath, realDir);
     const noFollow = process.platform !== 'win32' && typeof fs.constants.O_NOFOLLOW === 'number'
       ? fs.constants.O_NOFOLLOW
       : 0;
-    const fh = await fs.promises.open(this.filePath, flags | noFollow, 0o600);
+    const fh = await fs.promises.open(targetPath, flags | noFollow, 0o600);
     try {
-      const st = await fh.stat();
-      if (!st.isFile()) {
+      const bigSt = await fh.stat({ bigint: true });
+      if (!bigSt.isFile()) {
         throw new UnsafeActivityPathError('Opened activity handle is not a regular file');
       }
-      if (st.nlink > 1) {
+      if (bigSt.nlink > 1n) {
         throw new UnsafeActivityPathError('Opened activity handle is hard-linked (nlink > 1)');
       }
-      if (process.platform === 'win32') {
-        const realTarget = await fs.promises.realpath(this.filePath);
-        if (!isPathInsideDir(realDir, realTarget)) {
-          throw new UnsafeActivityPathError('Opened activity file escaped configured directory');
-        }
-      } else {
-        if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      if (preStat && (bigSt.dev !== preStat.dev || bigSt.ino !== preStat.ino)) {
+        throw new UnsafeActivityPathError('Activity file identity changed during open');
+      }
+      const postLstat = await fs.promises.lstat(targetPath, { bigint: true });
+      if (postLstat.isSymbolicLink() || postLstat.dev !== bigSt.dev || postLstat.ino !== bigSt.ino) {
+        throw new UnsafeActivityPathError('Opened activity handle does not match directory entry');
+      }
+      const realTarget = await fs.promises.realpath(targetPath);
+      if (!isPathInsideDir(realDir, realTarget)) {
+        throw new UnsafeActivityPathError('Opened activity file escaped configured directory');
+      }
+      if (process.platform !== 'win32') {
+        if (typeof process.getuid === 'function' && Number(bigSt.uid) !== process.getuid()) {
           throw new UnsafeActivityPathError('Opened activity file is not owned by current user');
         }
-        if ((st.mode & 0o077) !== 0) {
+        if ((Number(bigSt.mode) & 0o077) !== 0) {
           await fh.chmod(0o600);
         }
       }
+      const st = await fh.stat();
       return { fh, st };
     } catch (error) {
       await fh.close().catch(() => undefined);
@@ -855,68 +994,118 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     }
   }
 
-  private async pruneExcessArchives(realDir: string): Promise<void> {
-    let entries: string[];
-    try {
-      entries = await fs.promises.readdir(this.dir);
-    } catch {
-      return;
-    }
+  private async openSafeActiveHandle(
+    realDir: string,
+    flags: number,
+  ): Promise<{ fh: fs.promises.FileHandle; st: fs.Stats }> {
+    return this.openSafeFileHandle(this.filePath, realDir, flags);
+  }
 
-    // 1. Prune archives for our own fileName that exceed maxRotatedFiles or maxFileBytes.
-    for (const name of entries) {
-      const index = rotatedIndexFromName(this.fileName, name);
-      if (index === null) continue;
-      const candidate = path.join(this.dir, name);
+  private async admitAndPruneDirectory(realDir: string): Promise<void> {
+    const runCleanup = async (): Promise<void> => {
+      let entries: string[];
       try {
-        const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
-        if (lst && (index > this.maxRotatedFiles || lst.size > this.maxFileBytes)) {
-          await this.unlinkIfExists(candidate);
-        }
+        entries = await fs.promises.readdir(realDir);
       } catch {
-        // Leave unsafe foreign entry untouched rather than unlinking arbitrary targets.
+        return;
       }
-    }
 
-    // 2. Cross-process directory quota enforcement: NEVER delete files belonging
-    // to live processes; only reclaim stale dead-process files, and fail closed
-    // when active processes already fill the configured directory quota.
-    if (this.maxPerProcessFiles !== undefined) {
-      const deadFiles: Array<{ path: string; mtimeMs: number }> = [];
-      let liveOtherCount = 0;
+      // 1. Prune archives for our own fileName exceeding maxRotatedFiles or maxFileBytes.
       for (const name of entries) {
-        const match = /^activity\.pid-(\d+)-[A-Za-z0-9_-]+(?:\.\d+)?\.jsonl$/.exec(name);
-        if (!match) continue;
-        if (name === this.fileName || rotatedIndexFromName(this.fileName, name) !== null) continue;
-        const ownerPid = Number.parseInt(match[1], 10);
-        const candidate = path.join(this.dir, name);
+        const index = rotatedIndexFromName(this.fileName, name);
+        if (index === null) continue;
+        const candidate = path.join(realDir, name);
         try {
           const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
-          if (!lst) continue;
-          if (isProcessAliveSafe(ownerPid)) {
-            liveOtherCount += 1;
-          } else {
-            deadFiles.push({ path: candidate, mtimeMs: lst.mtimeMs });
+          if (lst && (index > this.maxRotatedFiles || Number(lst.size) > this.maxFileBytes)) {
+            await this.unlinkIfExists(candidate);
           }
         } catch {
-          // Skip unsafe entries.
+          // Leave unsafe foreign entry untouched rather than unlinking arbitrary targets.
         }
       }
-      const myBudget = this.maxRotatedFiles + 1;
-      const allowedOtherTotal = Math.max(0, this.maxPerProcessFiles - myBudget);
-      const allowedDead = Math.max(0, allowedOtherTotal - liveOtherCount);
-      if (deadFiles.length > allowedDead) {
-        deadFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
-        const toDelete = deadFiles.slice(0, deadFiles.length - allowedDead);
-        for (const item of toDelete) {
-          await this.unlinkIfExists(item.path).catch(() => undefined);
+
+      // 2. Cross-process directory quota reservation & dead-stream maintenance.
+      if (this.maxPerProcessFiles !== undefined) {
+        const leases = await this.readLeases(realDir);
+        const liveLeases: Record<string, { pid: number; reservedSlots: number; updatedAt: number }> = {};
+        let otherReservedSlots = 0;
+        const leasedLiveStreams = new Set<string>();
+        for (const [streamName, info] of Object.entries(leases)) {
+          if (streamName === this.fileName) continue;
+          if (info && typeof info.pid === 'number' && isProcessAliveSafe(info.pid)) {
+            const slots = Math.max(1, Math.floor(Number(info.reservedSlots) || 1));
+            liveLeases[streamName] = { pid: info.pid, reservedSlots: slots, updatedAt: info.updatedAt || Date.now() };
+            otherReservedSlots += slots;
+            leasedLiveStreams.add(streamName);
+          }
         }
+
+        const deadFiles: Array<{ path: string; mtimeMs: number; size: number }> = [];
+        let unleasedLiveFiles = 0;
+        for (const name of entries) {
+          const match = /^activity\.pid-(\d+)-[A-Za-z0-9_-]+(?:\.\d+)?\.jsonl$/.exec(name);
+          if (!match) continue;
+          if (name === this.fileName || rotatedIndexFromName(this.fileName, name) !== null) continue;
+          const ownerPid = Number.parseInt(match[1], 10);
+          const candidate = path.join(realDir, name);
+          try {
+            const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
+            if (!lst) continue;
+            if (isProcessAliveSafe(ownerPid)) {
+              const baseMatch = /^(activity\.pid-\d+-[A-Za-z0-9_-]+)(?:\.\d+)?\.jsonl$/.exec(name);
+              const baseStream = baseMatch ? `${baseMatch[1]}.jsonl` : name;
+              if (!leasedLiveStreams.has(baseStream)) {
+                unleasedLiveFiles += 1;
+              }
+            } else if (Number(lst.size) > this.maxFileBytes) {
+              // Enforce lowered maxFileBytes on retained dead-process files too.
+              await this.unlinkIfExists(candidate).catch(() => undefined);
+            } else {
+              deadFiles.push({ path: candidate, mtimeMs: Number(lst.mtimeMs), size: Number(lst.size) });
+            }
+          } catch {
+            // Skip unsafe entries.
+          }
+        }
+
+        const myBudget = this.maxRotatedFiles + 1;
+        const otherLiveTotal = otherReservedSlots + unleasedLiveFiles;
+        const allowedDead = Math.max(0, this.maxPerProcessFiles - myBudget - otherLiveTotal);
+        if (deadFiles.length > allowedDead) {
+          deadFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+          const toDelete = deadFiles.slice(0, deadFiles.length - allowedDead);
+          for (const item of toDelete) {
+            await this.unlinkIfExists(item.path).catch(() => undefined);
+          }
+          deadFiles.splice(0, toDelete.length);
+        }
+
+        // Repair any torn trailing line on dead-process files we choose to retain.
+        for (const kept of deadFiles) {
+          await this.repairFileTailIfNeeded(kept.path, realDir).catch(() => undefined);
+        }
+
+        if (otherLiveTotal + myBudget > this.maxPerProcessFiles) {
+          await this.writeLeases(realDir, liveLeases).catch(() => undefined);
+          this.disabledReason = 'QUOTA_EXHAUSTED';
+          throw new UnsafeActivityPathError('Activity directory quota exhausted by active processes');
+        }
+
+        liveLeases[this.fileName] = {
+          pid: process.pid,
+          reservedSlots: myBudget,
+          updatedAt: Date.now(),
+        };
+        await this.writeLeases(realDir, liveLeases);
+        this.leaseRegistered = true;
       }
-      if (liveOtherCount > allowedOtherTotal) {
-        this.dirReady = false;
-        this.realDir = null;
-        throw new UnsafeActivityPathError('Activity directory quota exhausted by active processes');
-      }
+    };
+
+    if (this.maxPerProcessFiles !== undefined) {
+      await this.withDirectoryLock(realDir, runCleanup);
+    } else {
+      await runCleanup();
     }
   }
 
@@ -928,52 +1117,18 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
       return;
     }
 
-    const { fh, st } = await this.openSafeActiveHandle(realDir, fs.constants.O_RDWR);
-    try {
-      if (st.size === 0) {
-        this.currentBytes = 0;
-        this.sizeInitialized = true;
-        return;
-      }
-
-      // Check last byte; if a torn trailing line exists (of ANY length), scan
-      // backwards in chunks to the last '\n' and truncate cleanly.
-      const lastByte = Buffer.alloc(1);
-      await fh.read(lastByte, 0, 1, st.size - 1);
-      let effectiveSize = st.size;
-      if (lastByte[0] !== 0x0a) {
-        let scanEnd = st.size;
-        let foundNewlineOffset = -1;
-        while (scanEnd > 0) {
-          const chunkSize = Math.min(scanEnd, TAIL_REPAIR_WINDOW_BYTES);
-          const chunkStart = scanEnd - chunkSize;
-          const buf = Buffer.alloc(chunkSize);
-          const { bytesRead } = await fh.read(buf, 0, chunkSize, chunkStart);
-          const idx = buf.subarray(0, bytesRead).lastIndexOf(0x0a);
-          if (idx >= 0) {
-            foundNewlineOffset = chunkStart + idx + 1;
-            break;
-          }
-          scanEnd = chunkStart;
-        }
-        const repairedSize = foundNewlineOffset >= 0 ? foundNewlineOffset : 0;
-        await fh.truncate(repairedSize);
-        effectiveSize = repairedSize;
-      }
-
-      // If maxFileBytes was lowered across restarts and the existing active file
-      // already exceeds the new byte ceiling, reset it rather than rotating an
-      // oversized file into regular archives.
-      if (effectiveSize > this.maxFileBytes) {
+    let effectiveSize = await this.repairFileTailIfNeeded(this.filePath, realDir);
+    if (effectiveSize > this.maxFileBytes) {
+      const { fh } = await this.openSafeActiveHandle(realDir, fs.constants.O_RDWR);
+      try {
         await fh.truncate(0);
         effectiveSize = 0;
+      } finally {
+        await fh.close();
       }
-
-      this.currentBytes = effectiveSize;
-      this.sizeInitialized = true;
-    } finally {
-      await fh.close();
     }
+    this.currentBytes = effectiveSize;
+    this.sizeInitialized = true;
   }
 
   private async writeLine(line: string): Promise<void> {

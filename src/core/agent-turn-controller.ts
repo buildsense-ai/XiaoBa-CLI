@@ -65,6 +65,7 @@ import {
   isActivityCancellationError,
   resolveEnvActivitySink,
   type SessionActivitySink,
+  type SessionActivityTurnOutcome,
   type TurnActivityHandle,
   type TurnActivityObserver,
 } from '../observability/session-activity';
@@ -245,6 +246,12 @@ export interface RunAgentTurnParams {
   shouldContinue: () => boolean;
   /** Optional frozen attribution scope ID for structured activity telemetry. */
   activityScopeId?: string;
+  /**
+   * When true, successful returns defer emitting `turn_end` to the caller via
+   * `RunAgentTurnResult.finishActivityTurn` so AgentSession can align the final
+   * activity outcome with its own post-turn cancellation/persistence check.
+   */
+  deferActivityTurnEnd?: boolean;
 }
 
 export interface RunAgentTurnResult {
@@ -252,6 +259,8 @@ export interface RunAgentTurnResult {
   visibleToUser: boolean;
   newMessages: Message[];
   messages: Message[];
+  /** Present only when `deferActivityTurnEnd` was requested and an activity turn is active. */
+  finishActivityTurn?: (finalOutcome: SessionActivityTurnOutcome) => void;
 }
 
 export interface AgentTurnRunError extends Error {
@@ -376,6 +385,8 @@ export class AgentTurnController {
     else params.abortSignal?.addEventListener('abort', abortMemory, { once: true });
     let outcome: 'completed' | 'failed' | 'cancelled' = 'failed';
     let errorName: string | undefined;
+    let deferredActivityCloser: ((finalOutcome: SessionActivityTurnOutcome) => void) | undefined;
+    let returnedNormally = false;
     try {
       this.options.turnLogRecorder.startRun(episodeId, params.input, params.transcriptInputIds, params.runtimeObservationSource);
       for (const feedback of params.runtimeFeedback) {
@@ -547,11 +558,23 @@ export class AgentTurnController {
       }
 
       outcome = params.abortSignal?.aborted || !params.shouldContinue() ? 'cancelled' : 'completed';
+      if (params.deferActivityTurnEnd && activityTurn) {
+        const handle = activityTurn;
+        deferredActivityCloser = (finalOutcome: SessionActivityTurnOutcome) => {
+          try {
+            handle.finishTurn(finalOutcome, Date.now() - turnStartedAt);
+          } catch {
+            // Best-effort observer: never disrupt session return.
+          }
+        };
+      }
+      returnedNormally = true;
       return {
         text: finalResponseVisible ? (result.response || EMPTY_FINAL_RESPONSE_MESSAGE) : '',
         visibleToUser: finalResponseVisible,
         newMessages: result.newMessages,
         messages: nextMessages,
+        ...(deferredActivityCloser ? { finishActivityTurn: deferredActivityCloser } : {}),
       };
     } catch (error) {
       // Never invoke params.shouldContinue() here: a stateful or throwing
@@ -588,7 +611,7 @@ export class AgentTurnController {
           Logger.warning(`[${this.options.sessionKey}] Turn Skill 快照租约释放失败: ${error.message}`);
         }
       }
-      if (activityTurn) {
+      if (activityTurn && !(returnedNormally && deferredActivityCloser)) {
         try {
           // Re-check abortSignal right before returning to AgentSession so a
           // /stop or /clear arriving during snapshotLease.release() produces a

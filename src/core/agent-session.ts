@@ -1026,47 +1026,68 @@ export class AgentSession {
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         failurePhase = 'agent_turn';
-        const result = await this.turnController.run({
-          input: text,
-          messages: this.messages,
-          runtimeFeedback,
-          runtimeObservationSource,
-          suppressFinalResponse,
-          transcriptInputIds,
-          callbacks,
-          channel,
-          sessionRoute,
-          executionScope,
-          currentUserApprovalInputs,
-          artifactContextRef,
-          artifactTaskRef,
-          skillConnectorGrants,
-          localDeviceGrant,
-          deviceGrants,
-          deviceSelection,
-          deviceRpc,
-          thinToolRpc,
-          targetRoutes,
-          groupRoster,
-          dispatchedAsTool,
-          localFileGrants,
-          pendingUserInputProvider,
-          taskFollowupProvider,
-          abortSignal: this.activeAbortController.signal,
-          shouldContinue: () => !this.interruptRequested,
-          activityScopeId,
-        });
-        if (this.interruptRequested || this.activeAbortController.signal.aborted) {
-          Logger.info(`[会话 ${this.key}] 当前请求已取消，忽略模型在中断后的返回`);
-          if (lifecycleGeneration === this.lifecycleGeneration) this.messages = result.messages;
-          this.messages = this.turnContextBuilder.removeTransientMessages(this.messages);
-          this.saveInterruptedContextIfCurrent(lifecycleGeneration);
-          return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
+        let finishDeferredActivityTurn: ((outcome: 'completed' | 'cancelled' | 'failed') => void) | undefined;
+        try {
+          const result = await this.turnController.run({
+            input: text,
+            messages: this.messages,
+            runtimeFeedback,
+            runtimeObservationSource,
+            suppressFinalResponse,
+            transcriptInputIds,
+            callbacks,
+            channel,
+            sessionRoute,
+            executionScope,
+            currentUserApprovalInputs,
+            artifactContextRef,
+            artifactTaskRef,
+            skillConnectorGrants,
+            localDeviceGrant,
+            deviceGrants,
+            deviceSelection,
+            deviceRpc,
+            thinToolRpc,
+            targetRoutes,
+            groupRoster,
+            dispatchedAsTool,
+            localFileGrants,
+            pendingUserInputProvider,
+            taskFollowupProvider,
+            abortSignal: this.activeAbortController.signal,
+            shouldContinue: () => !this.interruptRequested,
+            activityScopeId,
+            deferActivityTurnEnd: true,
+          });
+          finishDeferredActivityTurn = result.finishActivityTurn;
+          if (this.interruptRequested || this.activeAbortController.signal.aborted) {
+            Logger.info(`[会话 ${this.key}] 当前请求已取消，忽略模型在中断后的返回`);
+            if (lifecycleGeneration === this.lifecycleGeneration) this.messages = result.messages;
+            this.messages = this.turnContextBuilder.removeTransientMessages(this.messages);
+            this.saveInterruptedContextIfCurrent(lifecycleGeneration);
+            finishDeferredActivityTurn?.('cancelled');
+            finishDeferredActivityTurn = undefined;
+            return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
+          }
+          this.messages = result.messages;
+          failurePhase = 'result_persistence';
+          this.lifecycleManager.saveContext(this.messages);
+          const { finishActivityTurn: _ignoreFinish, ...publicResult } = result;
+          finishDeferredActivityTurn?.('completed');
+          finishDeferredActivityTurn = undefined;
+          return { ...publicResult, taskOutcome: 'completed' };
+        } catch (turnOrPersistErr) {
+          if (finishDeferredActivityTurn) {
+            const finalOutcome = this.isAbortError(turnOrPersistErr)
+              || this.interruptRequested
+              || this.activeAbortController.signal.aborted
+              ? 'cancelled'
+              : 'failed';
+            finishDeferredActivityTurn(finalOutcome);
+            finishDeferredActivityTurn = undefined;
+          }
+          throw turnOrPersistErr;
         }
-        this.messages = result.messages;
-        failurePhase = 'result_persistence';
-        this.lifecycleManager.saveContext(this.messages);
-        return { ...result, taskOutcome: 'completed' };
       } catch (err: any) {
         this.cancelCheckpointCandidate();
         if (this.isAbortError(err) || this.interruptRequested || this.activeAbortController.signal.aborted) {
