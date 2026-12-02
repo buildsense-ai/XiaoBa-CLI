@@ -227,6 +227,8 @@ export interface HandleMessageOptions {
   activityScopeId?: string;
   /** Optional opt-out for memory/wiki side-branches (used by external wakeups). */
   skipMemoryBranch?: boolean;
+  /** Durable external wakeup inbox record ID for crash-idempotent recovery. */
+  wakeupRecordId?: string;
 }
 
 export interface HandleExternalWakeupOptions extends HandleMessageOptions {
@@ -771,6 +773,20 @@ export class AgentSession {
   }
 
   /**
+   * Checks whether a durable external wakeup record ID has already been persisted
+   * in this session's durable message history (preventing duplicate model/tool
+   * execution if the process crashed after `saveContext` but before inbox ack).
+   */
+  hasPersistedWakeupRecord(recordId: string): boolean {
+    const id = String(recordId || '').trim();
+    if (!id) return false;
+    const inMemory = this.messages.some(m => m.__wakeupRecordId === id);
+    if (inMemory) return true;
+    const persisted = this.lifecycleManager.loadContextForResume();
+    return persisted.some(m => m.__wakeupRecordId === id);
+  }
+
+  /**
    * Read-only inspection of whether this session can currently accept an external wakeup turn.
    * Never mutates `lastActiveAt` or credit task state.
    */
@@ -969,7 +985,14 @@ export class AgentSession {
           }
         }
         else {
-          if (!task.snapshot.startSent) task.snapshot.pendingInput = text;
+          if (allowNewRootCreditTask) {
+            // External wakeups own retries in WakeupInbox; never store replayable pendingInput
+            // in CreditTask so manual /resume can only settle billing without re-running tools.
+            task.snapshot.pendingInput = undefined;
+            task.snapshot.manualResumeGuard = 'review';
+          } else if (!task.snapshot.startSent) {
+            task.snapshot.pendingInput = text;
+          }
           await task.start();
           await task.status();
         }
@@ -1055,6 +1078,7 @@ export class AgentSession {
       let transcriptInputIds: string[] | undefined;
       let activityScopeId: string | undefined;
       let skipMemoryBranch: boolean | undefined;
+      let wakeupRecordId: string | undefined;
 
       if (callbacksOrOptions) {
         if (
@@ -1079,6 +1103,7 @@ export class AgentSession {
           || 'transcriptInputIds' in callbacksOrOptions
           || 'activityScopeId' in callbacksOrOptions
           || 'skipMemoryBranch' in callbacksOrOptions
+          || 'wakeupRecordId' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
           const opts = callbacksOrOptions as HandleMessageOptions;
@@ -1106,6 +1131,7 @@ export class AgentSession {
           transcriptInputIds = opts.transcriptInputIds;
           activityScopeId = opts.activityScopeId;
           skipMemoryBranch = opts.skipMemoryBranch;
+          wakeupRecordId = opts.wakeupRecordId;
         } else {
           // 旧签名 SessionCallbacks
           callbacks = callbacksOrOptions as SessionCallbacks;
@@ -1246,6 +1272,7 @@ export class AgentSession {
             shouldContinue: () => !this.interruptRequested,
             activityScopeId,
             skipMemoryBranch,
+            wakeupRecordId,
             deferActivityTurnEnd: true,
           });
           finishDeferredActivityTurn = result.finishActivityTurn;

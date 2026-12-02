@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { AgentSession } from '../src/core/agent-session';
 import { CreditTaskRuntime, currentCreditTask } from '../src/core/credit-task-runtime';
 import { MessageSessionManager } from '../src/core/message-session-manager';
-import { collectInterruptedTurns } from '../src/core/interrupted-turn-recovery';
+import { collectInterruptedTurns, markInterruptedTurn } from '../src/core/interrupted-turn-recovery';
 import { AIService } from '../src/utils/ai-service';
 import { PathResolver } from '../src/utils/path-resolver';
 import { SessionStore } from '../src/utils/session-store';
@@ -560,8 +560,8 @@ test('CatsCompanyBot defers wakeups while busy, revokes on stop/clear, never wri
   const baseUrl = `http://${addr.host}:${addr.port}`;
   const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
-  const sessionKey = `cc_group:bot-wakeup-${randomUUID()}`;
-  const topic = 'grp_bio_1';
+  const topic = `grp_bio_${randomUUID().slice(0, 8)}`;
+  const sessionKey = `cc_group:${topic}`;
   const session = bot.sessionManager.getOrCreate(sessionKey);
   t.after(() => {
     SessionStore.getInstance().deleteSession(sessionKey);
@@ -678,11 +678,215 @@ test('CatsCompanyBot defers wakeups while busy, revokes on stop/clear, never wri
   setTimeout(() => releaseInFlight(), 30);
   await destroyPromise;
 
-  // Verify no interrupted-turn recovery marker was created for this external wakeup session
-  const interrupted = collectInterruptedTurns(PathResolver.getDataPath('sessions'));
+  // Verify no interrupted-turn recovery marker was created for this external wakeup session,
+  // using both runtimeState inspection and collectInterruptedTurns with a positive control.
+  const stateDir = PathResolver.getDataPath('session-state');
+  const controlKey = `cc_group:grp_ctrl_${randomUUID().slice(0, 8)}`;
+  markInterruptedTurn(controlKey, { topic: controlKey.slice('cc_group:'.length), reason: 'sigterm' });
+  t.after(() => SessionStore.getInstance().deleteSession(controlKey));
+  assert.equal(SessionStore.getInstance().loadRuntimeState(sessionKey).interruptedTurn, undefined);
+  const interrupted = collectInterruptedTurns({ stateDir, maxAgeMs: 24 * 60 * 60 * 1000, maxAttempts: 2 });
+  assert.equal(interrupted.some(item => item.sessionKey === controlKey), true);
   assert.equal(interrupted.some(item => item.sessionKey === sessionKey), false);
   // Local control server is stopped
   assert.equal(bot.getLocalControlAddress(), null);
+});
+
+test('PR-2 P1 regressions: route validation, transactional write rollback, tombstone pruning, shared stop, queued user drain, failure mapping, and crash dedupe', async (t) => {
+  const dir = makeTempDir('xiaoba-wakeup-p1-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // P1-7: Revoked bindingId tombstone survives maxStoredBindings pruning across restart
+  const pruneStorePath = path.join(dir, 'prune.json');
+  const pruneStore = new WakeupStore({ filePath: pruneStorePath, maxActiveBindings: 2, maxStoredBindings: 2 });
+  await pruneStore.registerBinding({ bindingId: 'old-revoked', sessionKey: 'cc_group:grp_p1', topic: 'grp_p1', source: 'watcher' });
+  await pruneStore.revokeBinding('old-revoked', 'stop_task');
+  await pruneStore.registerBinding({ bindingId: 'new-1', sessionKey: 'cc_group:grp_p2', topic: 'grp_p2', source: 'watcher' });
+  await pruneStore.registerBinding({ bindingId: 'new-2', sessionKey: 'cc_group:grp_p3', topic: 'grp_p3', source: 'watcher' });
+  assert.equal(pruneStore.getBinding('old-revoked'), undefined);
+  const reloadedPrune = new WakeupStore({ filePath: pruneStorePath, maxActiveBindings: 2, maxStoredBindings: 2 });
+  const reactivatePruned = await reloadedPrune.registerBinding({
+    bindingId: 'old-revoked',
+    sessionKey: 'cc_group:grp_p1',
+    topic: 'grp_p1',
+    source: 'watcher',
+  });
+  assert.equal(reactivatePruned.outcome, 'revoked_conflict');
+
+  // P1-5: Disk write failure rolls back in-memory draft so retry succeeds and does NOT falsely return duplicate
+  const txStorePath = path.join(dir, 'tx.json');
+  const txStore = new WakeupStore({ filePath: txStorePath });
+  await txStore.registerBinding({ bindingId: 'b-tx', sessionKey: 'cc_group:grp_tx', topic: 'grp_tx', source: 'watcher' });
+  const origPersist = (txStore as any).persistStateToDiskSync.bind(txStore);
+  let failOnce = true;
+  (txStore as any).persistStateToDiskSync = (draft: any) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('ENOSPC simulated');
+    }
+    return origPersist(draft);
+  };
+  await assert.rejects(
+    () => txStore.enqueueWakeup({ bindingId: 'b-tx', eventId: 'evt-tx-1', summary: 's', prompt: 'p' }),
+    /ENOSPC/,
+  );
+  assert.equal(txStore.listInbox('b-tx').length, 0);
+  const retryAccepted = await txStore.enqueueWakeup({ bindingId: 'b-tx', eventId: 'evt-tx-1', summary: 's', prompt: 'p' });
+  assert.equal(retryAccepted.outcome, 'accepted');
+
+  // Bot-level tests: P1-1, P1-2, P1-3, P1-4, P1-6
+  const botStorePath = path.join(dir, 'bot-p1.json');
+  const botTokenPath = path.join(dir, 'bot-p1.token');
+  const { bot, replies, taskStatuses } = createFakeBotHarness(botStorePath, botTokenPath);
+  bot.botUid = 'usr43';
+  t.after(async () => {
+    await bot.destroy().catch(() => undefined);
+  });
+  await bot.startLocalControlIfConfigured();
+  const addr = bot.getLocalControlAddress();
+  assert.ok(addr);
+  const token = fs.readFileSync(botTokenPath, 'utf8').trim();
+  const baseUrl = `http://${addr.host}:${addr.port}`;
+  const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+  // P1-3: Cross-session route mismatch rejected with 400
+  const badRoute = await fetch(`${baseUrl}/v1/bindings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      bindingId: 'bad-route',
+      sessionKey: 'cc_group:grp_A',
+      topic: 'grp_B',
+      source: 'cluster_watcher',
+    }),
+  });
+  assert.equal(badRoute.status, 400);
+  assert.equal((await badRoute.json() as any).code, 'INVALID_BINDING_ROUTE');
+
+  // P1-2: Shared stopSessionExecution revokes binding even when session is NOT loaded in memory
+  const stopTopic = `grp_stop_${randomUUID().slice(0, 8)}`;
+  const stopSessionKey = `cc_group:${stopTopic}`;
+  const regStop = await fetch(`${baseUrl}/v1/bindings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ bindingId: 'bind-stop-unloaded', sessionKey: stopSessionKey, topic: stopTopic, source: 'cluster_watcher' }),
+  });
+  assert.equal(regStop.status, 201);
+  assert.equal(bot.sessionManager.peek(stopSessionKey), undefined);
+  bot.stopSessionExecution(stopSessionKey, { keepMemory: true });
+  await bot.getWakeupStore().flush();
+  assert.equal(bot.getWakeupStore().getBinding('bind-stop-unloaded')?.status, 'revoked');
+
+  // P1-1: User message queued during active wakeup drains automatically when wakeup ends
+  const drainTopic = `grp_drain_${randomUUID().slice(0, 8)}`;
+  const drainKey = `cc_group:${drainTopic}`;
+  const drainSession = bot.sessionManager.getOrCreate(drainKey);
+  t.after(() => SessionStore.getInstance().deleteSession(drainKey));
+
+  let drainedUserCount = 0;
+  bot.drainMessageQueue = async (key: string) => {
+    if (key === drainKey && (bot.messageQueue.get(key)?.length ?? 0) > 0) {
+      drainedUserCount += bot.messageQueue.get(key).length;
+      bot.messageQueue.delete(key);
+    }
+  };
+
+  let wakeupInProgress!: () => void;
+  const wakeupStartedPromise = new Promise<void>(r => { wakeupInProgress = r; });
+  let finishWakeup!: () => void;
+  const finishWakeupPromise = new Promise<void>(r => { finishWakeup = r; });
+
+  drainSession.handleExternalWakeup = async () => {
+    wakeupInProgress();
+    await finishWakeupPromise;
+    return { status: 'executed', result: { text: 'wakeup-done', visibleToUser: true, taskOutcome: 'completed' } };
+  };
+
+  const regDrain = await fetch(`${baseUrl}/v1/bindings`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ bindingId: 'bind-drain', sessionKey: drainKey, topic: drainTopic, source: 'cluster_watcher' }),
+  });
+  assert.equal(regDrain.status, 201);
+
+  await fetch(`${baseUrl}/v1/wakeup`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ bindingId: 'bind-drain', eventId: 'evt-drain', summary: 's', prompt: 'run' }),
+  });
+  await wakeupStartedPromise;
+  // Queue a human message while wakeup holds the session
+  bot.messageQueue.set(drainKey, [{ topic: drainTopic, text: 'human followup', source: 'user' }]);
+  finishWakeup();
+  await waitUntil(() => drainedUserCount === 1);
+  assert.equal(drainedUserCount, 1);
+
+  // P1-6: Model failure, reply failure, and silent completion map accurately
+  drainSession.handleExternalWakeup = async () => ({
+    status: 'executed',
+    result: { text: 'error text', visibleToUser: true, taskOutcome: 'failed' },
+  });
+  await fetch(`${baseUrl}/v1/wakeup`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ bindingId: 'bind-drain', eventId: 'evt-model-fail', summary: 's', prompt: 'fail' }),
+  });
+  await waitUntil(() => bot.getWakeupStore().getBindingCounts('bind-drain').failed === 1);
+
+  const origReply = bot.sender.reply;
+  bot.sender.reply = async () => { throw new Error('network down'); };
+  drainSession.handleExternalWakeup = async () => ({
+    status: 'executed',
+    result: { text: 'must deliver', visibleToUser: true, taskOutcome: 'completed' },
+  });
+  await fetch(`${baseUrl}/v1/wakeup`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ bindingId: 'bind-drain', eventId: 'evt-reply-fail', summary: 's', prompt: 'reply-fail' }),
+  });
+  await waitUntil(() => bot.getWakeupStore().getBindingCounts('bind-drain').failed === 2);
+  bot.sender.reply = origReply;
+
+  // Silent completion -> task completed + inbox delivered
+  const beforeStatuses = taskStatuses.length;
+  drainSession.handleExternalWakeup = async () => ({
+    status: 'executed',
+    result: { text: '', visibleToUser: false, taskOutcome: 'completed' },
+  });
+  await fetch(`${baseUrl}/v1/wakeup`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ bindingId: 'bind-drain', eventId: 'evt-silent-ok', summary: 's', prompt: 'silent' }),
+  });
+  await waitUntil(() => bot.getWakeupStore().getBindingCounts('bind-drain').delivered === 2);
+  const silentTerminal = taskStatuses.slice(beforeStatuses).find((s: any) => s.status?.state === 'completed');
+  assert.ok(silentTerminal);
+
+  // P1-4: Already-persisted wakeupRecordId skips duplicate model execution after crash recovery
+  let dedupeExecs = 0;
+  drainSession.handleExternalWakeup = async () => {
+    dedupeExecs += 1;
+    return { status: 'executed', result: { text: 'should not run', visibleToUser: true, taskOutcome: 'completed' } };
+  };
+  const dedupeRes = await bot.getWakeupStore().enqueueWakeup({
+    bindingId: 'bind-drain',
+    eventId: 'evt-crash-dedupe',
+    summary: 'already saved before crash',
+    prompt: 'no replay',
+  });
+  assert.equal(dedupeRes.outcome, 'accepted');
+  if (dedupeRes.outcome === 'accepted') {
+    (drainSession as any).messages.push({
+      role: 'user',
+      content: 'no replay',
+      __runtimeObservation: true,
+      __wakeupRecordId: dedupeRes.record.id,
+    });
+    const out = await bot.dispatchExternalWakeupRecord(dedupeRes.record);
+    assert.deepEqual(out, { status: 'delivered' });
+    assert.equal(dedupeExecs, 0);
+  }
+  assert.ok(replies.length >= 1);
 });
 
 test('WakeupDispatcher serializes per-session drains and retries deferred records', async (t) => {

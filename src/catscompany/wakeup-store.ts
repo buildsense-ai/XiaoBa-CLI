@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomUUID } from 'node:crypto';
 import { PathResolver } from '../utils/path-resolver';
+import { parseSessionKeyV2 } from '../core/session-router';
 
 export type WakeupBindingStatus = 'active' | 'revoked';
 export type WakeupRevokeReason = 'stop_task' | 'clear_session' | 'rebind' | 'manual' | 'expired';
@@ -29,6 +30,11 @@ export interface WakeupBinding {
   metadata?: Record<string, WakeupScalarValue>;
 }
 
+export interface WakeupRevokedTombstone {
+  revokedAt: string;
+  reason: WakeupRevokeReason;
+}
+
 export interface WakeupInboxRecord {
   id: string;
   bindingId: string;
@@ -54,6 +60,7 @@ export interface WakeupInboxRecord {
 export interface WakeupStoreStateV1 {
   version: 1;
   bindings: Record<string, WakeupBinding>;
+  revokedIds: Record<string, WakeupRevokedTombstone>;
   inbox: WakeupInboxRecord[];
 }
 
@@ -68,7 +75,7 @@ export interface RegisterWakeupBindingInput {
 
 export type RegisterWakeupBindingResult =
   | { outcome: 'created' | 'updated'; binding: WakeupBinding; revokedBindingIds: string[] }
-  | { outcome: 'revoked_conflict'; binding: WakeupBinding }
+  | { outcome: 'revoked_conflict'; binding?: WakeupBinding; revokeReason?: WakeupRevokeReason }
   | { outcome: 'binding_conflict'; binding: WakeupBinding }
   | { outcome: 'limit_exceeded'; maxActiveBindings: number };
 
@@ -87,7 +94,7 @@ export type EnqueueWakeupResult =
   | { outcome: 'duplicate'; record: WakeupInboxRecord }
   | { outcome: 'conflict'; existingRecord: WakeupInboxRecord }
   | { outcome: 'not_found' }
-  | { outcome: 'revoked'; binding: WakeupBinding }
+  | { outcome: 'revoked'; binding?: WakeupBinding; revokeReason?: WakeupRevokeReason }
   | { outcome: 'queue_full'; maxPendingInbox: number };
 
 export interface WakeupBindingCounts {
@@ -106,6 +113,7 @@ export interface WakeupStoreOptions {
   maxPendingInbox?: number;
   maxHistoryInbox?: number;
   maxDispatchAttempts?: number;
+  maxRevokedTombstones?: number;
 }
 
 export const DEFAULT_MAX_ACTIVE_BINDINGS = 32;
@@ -113,6 +121,7 @@ export const DEFAULT_MAX_STORED_BINDINGS = 128;
 export const DEFAULT_MAX_PENDING_INBOX = 256;
 export const DEFAULT_MAX_HISTORY_INBOX = 512;
 export const DEFAULT_MAX_DISPATCH_ATTEMPTS = 5;
+export const DEFAULT_MAX_REVOKED_TOMBSTONES = 4096;
 
 const MAX_ID_LENGTH = 128;
 const MAX_SUMMARY_LENGTH = 512;
@@ -122,10 +131,89 @@ const MAX_METADATA_STRING_LENGTH = 256;
 
 const VALID_SEVERITIES = new Set<WakeupSeverity>(['info', 'warning', 'error']);
 
+function normalizeUidToken(raw: string | null | undefined): string {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  return s.replace(/^usr/i, '');
+}
+
+/**
+ * Validates that a CatsCompany `sessionKey` and outbound `topic` belong to the
+ * same conversation (and current bot UID when known) so a binding cannot read
+ * history from session A while posting replies into topic B.
+ *
+ * Returns `null` when valid, or a descriptive error message when invalid.
+ */
+export function validateCatsCoWakeupRoute(
+  sessionKey: string,
+  topic: string,
+  botUid?: string | null,
+): string | null {
+  const key = String(sessionKey || '').trim();
+  const targetTopic = String(topic || '').trim();
+  if (!key || !targetTopic) {
+    return 'sessionKey and topic must be non-empty';
+  }
+
+  const normalizedBotUid = normalizeUidToken(botUid);
+  const v2 = parseSessionKeyV2(key);
+  if (v2) {
+    if (v2.source !== 'catscompany') {
+      return `Unsupported sessionKey source "${v2.source}" for CatsCompany wakeup binding`;
+    }
+    if (v2.topicId.includes('#bot:')) {
+      return 'Bot-call sub-session keys cannot host persistent external wakeup bindings';
+    }
+    if (v2.topicId !== targetTopic) {
+      return `sessionKey topic "${v2.topicId}" does not match target topic "${targetTopic}"`;
+    }
+    if (normalizedBotUid && v2.agentId) {
+      const keyAgent = normalizeUidToken(v2.agentId);
+      if (keyAgent && keyAgent !== normalizedBotUid) {
+        return `sessionKey agent "${v2.agentId}" does not match current bot "${botUid}"`;
+      }
+    }
+    return null;
+  }
+
+  if (key.startsWith('cc_group:')) {
+    const groupTopic = key.slice('cc_group:'.length).trim();
+    if (!groupTopic) {
+      return 'Invalid cc_group sessionKey: empty group topic';
+    }
+    if (groupTopic !== targetTopic) {
+      return `cc_group sessionKey topic "${groupTopic}" does not match target topic "${targetTopic}"`;
+    }
+    return null;
+  }
+
+  if (key.startsWith('cc_user:')) {
+    const userRaw = key.slice('cc_user:'.length).trim();
+    const userNorm = normalizeUidToken(userRaw);
+    if (!userNorm) {
+      return 'Invalid cc_user sessionKey: empty user id';
+    }
+    if (!targetTopic.startsWith('p2p_')) {
+      return `cc_user sessionKey requires a p2p_* topic, got "${targetTopic}"`;
+    }
+    const peerParts = targetTopic.slice('p2p_'.length).split('_').map(normalizeUidToken).filter(Boolean);
+    if (peerParts.length < 2 || !peerParts.includes(userNorm)) {
+      return `cc_user sessionKey "${key}" does not match p2p topic "${targetTopic}"`;
+    }
+    if (normalizedBotUid && !peerParts.includes(normalizedBotUid)) {
+      return `p2p topic "${targetTopic}" does not include current bot "${botUid}"`;
+    }
+    return null;
+  }
+
+  return `Unsupported CatsCompany sessionKey format: "${key}"`;
+}
+
 function createEmptyState(): WakeupStoreStateV1 {
   return {
     version: 1,
     bindings: {},
+    revokedIds: {},
     inbox: [],
   };
 }
@@ -235,8 +323,9 @@ function cloneRecord(record: WakeupInboxRecord): WakeupInboxRecord {
 /**
  * Zero-native-dependency durable persistence for external wakeup bindings and inbox records.
  *
- * All state mutations are serialized through an in-process promise chain and flushed
- * atomically via temp-file + fsync + rename so crashes never corrupt the store.
+ * All state mutations are serialized and transactional: candidate state is cloned,
+ * pruned, and atomically persisted via temp-file + fsync + rename BEFORE committing
+ * to in-memory state, so a disk write failure never diverges memory from disk.
  */
 export class WakeupStore {
   readonly filePath: string;
@@ -245,6 +334,7 @@ export class WakeupStore {
   private readonly maxPendingInbox: number;
   private readonly maxHistoryInbox: number;
   private readonly maxDispatchAttempts: number;
+  private readonly maxRevokedTombstones: number;
 
   private state: WakeupStoreStateV1;
   private mutationChain: Promise<void> = Promise.resolve();
@@ -258,6 +348,10 @@ export class WakeupStore {
     this.maxPendingInbox = Math.max(1, options.maxPendingInbox ?? DEFAULT_MAX_PENDING_INBOX);
     this.maxHistoryInbox = Math.max(16, options.maxHistoryInbox ?? DEFAULT_MAX_HISTORY_INBOX);
     this.maxDispatchAttempts = Math.max(1, options.maxDispatchAttempts ?? DEFAULT_MAX_DISPATCH_ATTEMPTS);
+    this.maxRevokedTombstones = Math.max(
+      this.maxStoredBindings,
+      options.maxRevokedTombstones ?? DEFAULT_MAX_REVOKED_TOMBSTONES,
+    );
     this.state = this.loadFromDisk();
   }
 
@@ -273,6 +367,17 @@ export class WakeupStore {
         return createEmptyState();
       }
       const bindings: Record<string, WakeupBinding> = {};
+      const revokedIds: Record<string, WakeupRevokedTombstone> = {};
+      if (parsed.revokedIds && typeof parsed.revokedIds === 'object' && !Array.isArray(parsed.revokedIds)) {
+        for (const [id, entry] of Object.entries(parsed.revokedIds as Record<string, any>)) {
+          if (entry && typeof entry === 'object' && typeof entry.revokedAt === 'string') {
+            revokedIds[id] = {
+              revokedAt: entry.revokedAt,
+              reason: (typeof entry.reason === 'string' ? entry.reason : 'manual') as WakeupRevokeReason,
+            };
+          }
+        }
+      }
       if (parsed.bindings && typeof parsed.bindings === 'object' && !Array.isArray(parsed.bindings)) {
         for (const [id, entry] of Object.entries(parsed.bindings as Record<string, any>)) {
           if (
@@ -298,6 +403,12 @@ export class WakeupStore {
                 ? { metadata: entry.metadata as Record<string, WakeupScalarValue> }
                 : {}),
             };
+            if (entry.status === 'revoked' && !revokedIds[id]) {
+              revokedIds[id] = {
+                revokedAt: bindings[id].revokedAt || bindings[id].updatedAt,
+                reason: bindings[id].revokeReason || 'manual',
+              };
+            }
           }
         }
       }
@@ -351,19 +462,19 @@ export class WakeupStore {
           }
         }
       }
-      return { version: 1, bindings, inbox };
+      return { version: 1, bindings, revokedIds, inbox };
     } catch {
       return createEmptyState();
     }
   }
 
-  private persistToDiskSync(): void {
+  private persistStateToDiskSync(candidate: WakeupStoreStateV1): void {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     assertNotSymlinkIfExists(dir);
     assertNotSymlinkIfExists(this.filePath);
 
-    const payload = JSON.stringify(this.state, null, 2);
+    const payload = JSON.stringify(candidate, null, 2);
     const tmpPath = path.join(
       dir,
       `.${path.basename(this.filePath)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`,
@@ -388,7 +499,6 @@ export class WakeupStore {
           break;
         } catch (err: any) {
           if (process.platform === 'win32' && (err?.code === 'EPERM' || err?.code === 'EACCES') && attempt < 4) {
-            // Brief spin on transient Windows AV/rename contention.
             const until = Date.now() + 10 * (attempt + 1);
             while (Date.now() < until) {
               // intentional short wait
@@ -411,9 +521,10 @@ export class WakeupStore {
     }
   }
 
-  private pruneState(): void {
-    // Prune oldest revoked bindings when total bindings exceed maxStoredBindings.
-    const allBindings = Object.values(this.state.bindings);
+  private pruneState(draft: WakeupStoreStateV1): void {
+    // Prune oldest revoked binding detail records when total bindings exceed maxStoredBindings;
+    // their tombstones remain in draft.revokedIds so old bindingIds can never be reactivated.
+    const allBindings = Object.values(draft.bindings);
     if (allBindings.length > this.maxStoredBindings) {
       const revoked = allBindings
         .filter(b => b.status === 'revoked')
@@ -421,23 +532,44 @@ export class WakeupStore {
       let excess = allBindings.length - this.maxStoredBindings;
       for (const b of revoked) {
         if (excess <= 0) break;
-        delete this.state.bindings[b.bindingId];
+        if (!draft.revokedIds[b.bindingId]) {
+          draft.revokedIds[b.bindingId] = {
+            revokedAt: b.revokedAt || b.updatedAt,
+            reason: b.revokeReason || 'manual',
+          };
+        }
+        delete draft.bindings[b.bindingId];
         excess -= 1;
       }
     }
 
+    const tombstoneEntries = Object.entries(draft.revokedIds);
+    if (tombstoneEntries.length > this.maxRevokedTombstones) {
+      tombstoneEntries.sort((a, b) => Date.parse(a[1].revokedAt) - Date.parse(b[1].revokedAt));
+      draft.revokedIds = Object.fromEntries(tombstoneEntries.slice(-this.maxRevokedTombstones));
+    }
+
     // Keep all pending-like inbox records plus bounded historical tail.
-    const activeRecords = this.state.inbox.filter(r => isPendingLike(r.status));
-    const terminalRecords = this.state.inbox.filter(r => !isPendingLike(r.status));
+    const activeRecords = draft.inbox.filter(r => isPendingLike(r.status));
+    const terminalRecords = draft.inbox.filter(r => !isPendingLike(r.status));
     if (terminalRecords.length > this.maxHistoryInbox) {
       const keptTerminal = terminalRecords.slice(-this.maxHistoryInbox);
       const keepIds = new Set([...activeRecords.map(r => r.id), ...keptTerminal.map(r => r.id)]);
-      this.state.inbox = this.state.inbox.filter(r => keepIds.has(r.id));
+      draft.inbox = draft.inbox.filter(r => keepIds.has(r.id));
     }
   }
 
-  private runSerialized<T>(fn: () => T): Promise<T> {
-    const next = this.mutationChain.then(() => fn());
+  private mutateState<T>(fn: (draft: WakeupStoreStateV1) => { result: T; persist: boolean }): Promise<T> {
+    const next = this.mutationChain.then(() => {
+      const draft = structuredClone(this.state);
+      const { result, persist } = fn(draft);
+      if (persist) {
+        this.pruneState(draft);
+        this.persistStateToDiskSync(draft);
+        this.state = draft;
+      }
+      return result;
+    });
     this.mutationChain = next.then(() => undefined, () => undefined);
     return next;
   }
@@ -451,16 +583,16 @@ export class WakeupStore {
    * is returned to `pending` (if below max attempts) or marked `failed`.
    */
   async recoverInFlightOnStartup(): Promise<{ recovered: number; failed: number }> {
-    return this.runSerialized(() => {
+    return this.mutateState((draft) => {
       const now = new Date().toISOString();
       let recovered = 0;
       let failed = 0;
       let mutated = false;
-      for (const record of this.state.inbox) {
+      for (const record of draft.inbox) {
         if (record.status !== 'dispatching') continue;
         mutated = true;
-        const binding = this.state.bindings[record.bindingId];
-        if (!binding || binding.status !== 'active') {
+        const binding = draft.bindings[record.bindingId];
+        if (!binding || binding.status !== 'active' || draft.revokedIds[record.bindingId]) {
           record.status = 'dropped_revoked';
           record.updatedAt = now;
           record.lastError = 'binding_revoked_before_recovery';
@@ -478,11 +610,7 @@ export class WakeupStore {
           recovered += 1;
         }
       }
-      if (mutated) {
-        this.pruneState();
-        this.persistToDiskSync();
-      }
-      return { recovered, failed };
+      return { result: { recovered, failed }, persist: mutated };
     });
   }
 
@@ -494,49 +622,58 @@ export class WakeupStore {
     const metadata = normalizeOptionalMetadata(input.metadata);
     const rebind = input.rebind === true;
 
-    return this.runSerialized(() => {
+    return this.mutateState<RegisterWakeupBindingResult>((draft) => {
       const now = new Date().toISOString();
-      const existing = this.state.bindings[bindingId];
+      const tombstone = draft.revokedIds[bindingId];
+      const existing = draft.bindings[bindingId];
+      if (tombstone || existing?.status === 'revoked') {
+        return {
+          result: {
+            outcome: 'revoked_conflict',
+            ...(existing ? { binding: cloneBinding(existing) } : {}),
+            revokeReason: tombstone?.reason ?? existing?.revokeReason,
+          },
+          persist: false,
+        };
+      }
       if (existing) {
-        if (existing.status === 'revoked') {
-          return { outcome: 'revoked_conflict', binding: cloneBinding(existing) };
-        }
         if (existing.sessionKey !== sessionKey || existing.topic !== topic || existing.source !== source) {
-          return { outcome: 'binding_conflict', binding: cloneBinding(existing) };
+          return {
+            result: { outcome: 'binding_conflict', binding: cloneBinding(existing) },
+            persist: false,
+          };
         }
         existing.updatedAt = now;
         if (metadata !== undefined) {
           existing.metadata = metadata;
         }
-        this.persistToDiskSync();
-        return { outcome: 'updated', binding: cloneBinding(existing), revokedBindingIds: [] };
+        return {
+          result: { outcome: 'updated', binding: cloneBinding(existing), revokedBindingIds: [] },
+          persist: true,
+        };
       }
 
       const revokedBindingIds: string[] = [];
       if (rebind) {
-        for (const candidate of Object.values(this.state.bindings)) {
+        for (const candidate of Object.values(draft.bindings)) {
           if (
             candidate.status === 'active'
             && candidate.sessionKey === sessionKey
             && candidate.source === source
             && candidate.bindingId !== bindingId
           ) {
-            candidate.status = 'revoked';
-            candidate.revokeReason = 'rebind';
-            candidate.revokedAt = now;
-            candidate.updatedAt = now;
+            this.revokeBindingInternal(draft, candidate, 'rebind', now);
             revokedBindingIds.push(candidate.bindingId);
-            this.dropInboxForBindingInternal(candidate.bindingId, 'rebind', now);
           }
         }
       }
 
-      const activeCount = Object.values(this.state.bindings).filter(b => b.status === 'active').length;
+      const activeCount = Object.values(draft.bindings).filter(b => b.status === 'active').length;
       if (activeCount >= this.maxActiveBindings) {
-        if (revokedBindingIds.length > 0) {
-          this.persistToDiskSync();
-        }
-        return { outcome: 'limit_exceeded', maxActiveBindings: this.maxActiveBindings };
+        return {
+          result: { outcome: 'limit_exceeded', maxActiveBindings: this.maxActiveBindings },
+          persist: revokedBindingIds.length > 0,
+        };
       }
 
       const created: WakeupBinding = {
@@ -549,16 +686,41 @@ export class WakeupStore {
         updatedAt: now,
         ...(metadata ? { metadata } : {}),
       };
-      this.state.bindings[bindingId] = created;
-      this.pruneState();
-      this.persistToDiskSync();
-      return { outcome: 'created', binding: cloneBinding(created), revokedBindingIds };
+      draft.bindings[bindingId] = created;
+      return {
+        result: { outcome: 'created', binding: cloneBinding(created), revokedBindingIds },
+        persist: true,
+      };
     });
   }
 
-  private dropInboxForBindingInternal(bindingId: string, reason: WakeupRevokeReason, nowIso: string): number {
+  private revokeBindingInternal(
+    draft: WakeupStoreStateV1,
+    binding: WakeupBinding,
+    reason: WakeupRevokeReason,
+    nowIso: string,
+  ): number {
+    if (binding.status === 'active') {
+      binding.status = 'revoked';
+      binding.revokeReason = reason;
+      binding.revokedAt = nowIso;
+      binding.updatedAt = nowIso;
+    }
+    draft.revokedIds[binding.bindingId] = {
+      revokedAt: binding.revokedAt || nowIso,
+      reason: binding.revokeReason || reason,
+    };
+    return this.dropInboxForBindingInternal(draft, binding.bindingId, reason, nowIso);
+  }
+
+  private dropInboxForBindingInternal(
+    draft: WakeupStoreStateV1,
+    bindingId: string,
+    reason: WakeupRevokeReason,
+    nowIso: string,
+  ): number {
     let dropped = 0;
-    for (const record of this.state.inbox) {
+    for (const record of draft.inbox) {
       if (record.bindingId !== bindingId) continue;
       if (record.status === 'pending' || record.status === 'deferred' || record.status === 'dispatching') {
         record.status = 'dropped_revoked';
@@ -576,25 +738,18 @@ export class WakeupStore {
     reason: WakeupRevokeReason = 'manual',
   ): Promise<{ found: boolean; binding?: WakeupBinding; droppedCount: number }> {
     const normalizedId = normalizeRequiredString(bindingId, 'bindingId', MAX_ID_LENGTH);
-    return this.runSerialized(() => {
-      const binding = this.state.bindings[normalizedId];
+    return this.mutateState<{ found: boolean; binding?: WakeupBinding; droppedCount: number }>((draft) => {
+      const binding = draft.bindings[normalizedId];
       if (!binding) {
-        return { found: false, droppedCount: 0 };
+        return { result: { found: false, droppedCount: 0 }, persist: false };
       }
       const now = new Date().toISOString();
       const wasActive = binding.status === 'active';
-      if (wasActive) {
-        binding.status = 'revoked';
-        binding.revokeReason = reason;
-        binding.revokedAt = now;
-        binding.updatedAt = now;
-      }
-      const droppedCount = this.dropInboxForBindingInternal(normalizedId, reason, now);
-      if (wasActive || droppedCount > 0) {
-        this.pruneState();
-        this.persistToDiskSync();
-      }
-      return { found: true, binding: cloneBinding(binding), droppedCount };
+      const droppedCount = this.revokeBindingInternal(draft, binding, reason, now);
+      return {
+        result: { found: true, binding: cloneBinding(binding), droppedCount },
+        persist: wasActive || droppedCount > 0,
+      };
     });
   }
 
@@ -604,26 +759,21 @@ export class WakeupStore {
   ): Promise<{ revokedBindingIds: string[]; droppedCount: number }> {
     const key = String(sessionKey || '').trim();
     if (!key) return { revokedBindingIds: [], droppedCount: 0 };
-    return this.runSerialized(() => {
+    return this.mutateState((draft) => {
       const now = new Date().toISOString();
       const revokedBindingIds: string[] = [];
       let droppedCount = 0;
-      for (const binding of Object.values(this.state.bindings)) {
+      for (const binding of Object.values(draft.bindings)) {
         if (binding.sessionKey !== key) continue;
         if (binding.status === 'active') {
-          binding.status = 'revoked';
-          binding.revokeReason = reason;
-          binding.revokedAt = now;
-          binding.updatedAt = now;
           revokedBindingIds.push(binding.bindingId);
         }
-        droppedCount += this.dropInboxForBindingInternal(binding.bindingId, reason, now);
+        droppedCount += this.revokeBindingInternal(draft, binding, reason, now);
       }
-      if (revokedBindingIds.length > 0 || droppedCount > 0) {
-        this.pruneState();
-        this.persistToDiskSync();
-      }
-      return { revokedBindingIds, droppedCount };
+      return {
+        result: { revokedBindingIds, droppedCount },
+        persist: revokedBindingIds.length > 0 || droppedCount > 0,
+      };
     });
   }
 
@@ -640,29 +790,38 @@ export class WakeupStore {
     const metadata = normalizeOptionalMetadata(req.metadata);
     const payloadHash = computeWakeupPayloadHash({ bindingId, kind, severity, summary, prompt, metadata });
 
-    return this.runSerialized(() => {
-      const binding = this.state.bindings[bindingId];
-      if (!binding) {
-        return { outcome: 'not_found' };
+    return this.mutateState<EnqueueWakeupResult>((draft) => {
+      const tombstone = draft.revokedIds[bindingId];
+      const binding = draft.bindings[bindingId];
+      if (!binding && !tombstone) {
+        return { result: { outcome: 'not_found' }, persist: false };
       }
 
-      // Check idempotency/conflict against existing records for this binding+eventId first,
-      // except if the binding is revoked and this is a brand-new eventId.
-      const existing = this.state.inbox.find(r => r.bindingId === bindingId && r.eventId === eventId);
+      const existing = draft.inbox.find(r => r.bindingId === bindingId && r.eventId === eventId);
       if (existing) {
         if (existing.payloadHash === payloadHash) {
-          return { outcome: 'duplicate', record: cloneRecord(existing) };
+          return { result: { outcome: 'duplicate', record: cloneRecord(existing) }, persist: false };
         }
-        return { outcome: 'conflict', existingRecord: cloneRecord(existing) };
+        return { result: { outcome: 'conflict', existingRecord: cloneRecord(existing) }, persist: false };
       }
 
-      if (binding.status !== 'active') {
-        return { outcome: 'revoked', binding: cloneBinding(binding) };
+      if (tombstone || !binding || binding.status !== 'active') {
+        return {
+          result: {
+            outcome: 'revoked',
+            ...(binding ? { binding: cloneBinding(binding) } : {}),
+            revokeReason: tombstone?.reason ?? binding?.revokeReason,
+          },
+          persist: false,
+        };
       }
 
-      const pendingCount = this.state.inbox.filter(r => isPendingLike(r.status)).length;
+      const pendingCount = draft.inbox.filter(r => isPendingLike(r.status)).length;
       if (pendingCount >= this.maxPendingInbox) {
-        return { outcome: 'queue_full', maxPendingInbox: this.maxPendingInbox };
+        return {
+          result: { outcome: 'queue_full', maxPendingInbox: this.maxPendingInbox },
+          persist: false,
+        };
       }
 
       const now = new Date().toISOString();
@@ -684,16 +843,19 @@ export class WakeupStore {
         createdAt: now,
         updatedAt: now,
       };
-      this.state.inbox.push(record);
-      this.pruneState();
-      this.persistToDiskSync();
-      return { outcome: 'accepted', record: cloneRecord(record) };
+      draft.inbox.push(record);
+      return { result: { outcome: 'accepted', record: cloneRecord(record) }, persist: true };
     });
   }
 
   getBinding(bindingId: string): WakeupBinding | undefined {
     const binding = this.state.bindings[String(bindingId || '').trim()];
     return binding ? cloneBinding(binding) : undefined;
+  }
+
+  isBindingRevoked(bindingId: string): boolean {
+    const id = String(bindingId || '').trim();
+    return Boolean(this.state.revokedIds[id] || this.state.bindings[id]?.status === 'revoked');
   }
 
   listBindings(sessionKey?: string): WakeupBinding[] {
@@ -732,7 +894,7 @@ export class WakeupStore {
       if (record.status !== 'pending' && record.status !== 'deferred') continue;
       if (record.status === 'deferred' && record.nextAttemptAt && record.nextAttemptAt > nowMs) continue;
       const binding = this.state.bindings[record.bindingId];
-      if (!binding || binding.status !== 'active') continue;
+      if (!binding || binding.status !== 'active' || this.state.revokedIds[record.bindingId]) continue;
       sessions.add(record.sessionKey);
     }
     return Array.from(sessions);
@@ -743,7 +905,7 @@ export class WakeupStore {
     for (const record of this.state.inbox) {
       if (record.status !== 'deferred' || typeof record.nextAttemptAt !== 'number') continue;
       const binding = this.state.bindings[record.bindingId];
-      if (!binding || binding.status !== 'active') continue;
+      if (!binding || binding.status !== 'active' || this.state.revokedIds[record.bindingId]) continue;
       if (earliest === null || record.nextAttemptAt < earliest) {
         earliest = record.nextAttemptAt;
       }
@@ -757,18 +919,17 @@ export class WakeupStore {
   ): Promise<WakeupInboxRecord | undefined> {
     const key = String(sessionKey || '').trim();
     if (!key) return undefined;
-    return this.runSerialized(() => {
+    return this.mutateState((draft) => {
       const nowIso = new Date(nowMs).toISOString();
-      // Never claim a second record if this session already has one dispatching.
-      if (this.state.inbox.some(r => r.sessionKey === key && r.status === 'dispatching')) {
-        return undefined;
+      if (draft.inbox.some(r => r.sessionKey === key && r.status === 'dispatching')) {
+        return { result: undefined, persist: false };
       }
       let mutated = false;
-      for (const record of this.state.inbox) {
+      for (const record of draft.inbox) {
         if (record.sessionKey !== key) continue;
         if (record.status !== 'pending' && record.status !== 'deferred') continue;
-        const binding = this.state.bindings[record.bindingId];
-        if (!binding || binding.status !== 'active') {
+        const binding = draft.bindings[record.bindingId];
+        if (!binding || binding.status !== 'active' || draft.revokedIds[record.bindingId]) {
           record.status = 'dropped_revoked';
           record.updatedAt = nowIso;
           record.nextAttemptAt = undefined;
@@ -783,30 +944,24 @@ export class WakeupStore {
         record.attempts += 1;
         record.updatedAt = nowIso;
         record.nextAttemptAt = undefined;
-        this.persistToDiskSync();
-        return cloneRecord(record);
+        return { result: cloneRecord(record), persist: true };
       }
-      if (mutated) {
-        this.persistToDiskSync();
-      }
-      return undefined;
+      return { result: undefined, persist: mutated };
     });
   }
 
   async markDelivered(recordId: string): Promise<WakeupInboxRecord | undefined> {
-    return this.runSerialized(() => {
-      const record = this.state.inbox.find(r => r.id === recordId);
-      if (!record) return undefined;
-      if (record.status === 'dropped_revoked') return cloneRecord(record);
+    return this.mutateState((draft) => {
+      const record = draft.inbox.find(r => r.id === recordId);
+      if (!record) return { result: undefined, persist: false };
+      if (record.status === 'dropped_revoked') return { result: cloneRecord(record), persist: false };
       const now = new Date().toISOString();
       record.status = 'delivered';
       record.deliveredAt = now;
       record.updatedAt = now;
       record.nextAttemptAt = undefined;
       record.lastError = undefined;
-      this.pruneState();
-      this.persistToDiskSync();
-      return cloneRecord(record);
+      return { result: cloneRecord(record), persist: true };
     });
   }
 
@@ -815,57 +970,51 @@ export class WakeupStore {
     retryDelayMs: number,
     reason?: string,
   ): Promise<WakeupInboxRecord | undefined> {
-    return this.runSerialized(() => {
-      const record = this.state.inbox.find(r => r.id === recordId);
-      if (!record) return undefined;
-      if (record.status === 'dropped_revoked') return cloneRecord(record);
-      const binding = this.state.bindings[record.bindingId];
+    return this.mutateState((draft) => {
+      const record = draft.inbox.find(r => r.id === recordId);
+      if (!record) return { result: undefined, persist: false };
+      if (record.status === 'dropped_revoked') return { result: cloneRecord(record), persist: false };
+      const binding = draft.bindings[record.bindingId];
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
-      if (!binding || binding.status !== 'active') {
+      if (!binding || binding.status !== 'active' || draft.revokedIds[record.bindingId]) {
         record.status = 'dropped_revoked';
         record.updatedAt = nowIso;
         record.nextAttemptAt = undefined;
         record.lastError = 'binding_revoked';
       } else {
         record.status = 'deferred';
-        // Deferrals due to busy/paused sessions should not consume crash-retry attempts.
         record.attempts = Math.max(0, record.attempts - 1);
         record.nextAttemptAt = nowMs + Math.max(50, retryDelayMs);
         record.updatedAt = nowIso;
         record.lastError = reason;
       }
-      this.persistToDiskSync();
-      return cloneRecord(record);
+      return { result: cloneRecord(record), persist: true };
     });
   }
 
   async markDroppedRevoked(recordId: string, reason = 'revoked_during_dispatch'): Promise<WakeupInboxRecord | undefined> {
-    return this.runSerialized(() => {
-      const record = this.state.inbox.find(r => r.id === recordId);
-      if (!record) return undefined;
+    return this.mutateState((draft) => {
+      const record = draft.inbox.find(r => r.id === recordId);
+      if (!record) return { result: undefined, persist: false };
       record.status = 'dropped_revoked';
       record.updatedAt = new Date().toISOString();
       record.nextAttemptAt = undefined;
       record.lastError = reason;
-      this.pruneState();
-      this.persistToDiskSync();
-      return cloneRecord(record);
+      return { result: cloneRecord(record), persist: true };
     });
   }
 
   async markFailed(recordId: string, errorMessage: string): Promise<WakeupInboxRecord | undefined> {
-    return this.runSerialized(() => {
-      const record = this.state.inbox.find(r => r.id === recordId);
-      if (!record) return undefined;
-      if (record.status === 'dropped_revoked') return cloneRecord(record);
+    return this.mutateState((draft) => {
+      const record = draft.inbox.find(r => r.id === recordId);
+      if (!record) return { result: undefined, persist: false };
+      if (record.status === 'dropped_revoked') return { result: cloneRecord(record), persist: false };
       record.status = 'failed';
       record.updatedAt = new Date().toISOString();
       record.nextAttemptAt = undefined;
       record.lastError = errorMessage.slice(0, 512);
-      this.pruneState();
-      this.persistToDiskSync();
-      return cloneRecord(record);
+      return { result: cloneRecord(record), persist: true };
     });
   }
 

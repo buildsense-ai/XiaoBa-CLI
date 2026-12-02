@@ -217,6 +217,8 @@ export interface RunAgentTurnParams {
   messages: Message[];
   runtimeFeedback: string[];
   runtimeObservationSource?: string;
+  /** Durable external wakeup record ID stamped on the persisted user message. */
+  wakeupRecordId?: string;
   suppressFinalResponse?: boolean;
   /** Skip starting memory/wiki side-branches for this turn (e.g. external wakeups). */
   skipMemoryBranch?: boolean;
@@ -422,6 +424,7 @@ export class AgentTurnController {
           __runtimeObservation: true,
           runtimeObservationSource: params.runtimeObservationSource,
         }),
+        ...(params.wakeupRecordId ? { __wakeupRecordId: params.wakeupRecordId } : {}),
       });
 
       const turnContext = await this.options.turnContextBuilder.build({

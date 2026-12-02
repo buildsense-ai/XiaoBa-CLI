@@ -29,6 +29,7 @@ export interface LocalControlServerOptions {
   store: WakeupStore;
   token?: string;
   tokenFilePath?: string;
+  validateBindingRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   getSessionStatus?: (sessionKey: string) => LocalControlSessionStatus;
   onWakeupAccepted?: (binding: WakeupBinding, record: WakeupInboxRecord) => void;
   onBindingChanged?: (binding: WakeupBinding) => void;
@@ -176,6 +177,7 @@ export class LocalControlServer {
   private readonly requestedPort: number;
   private readonly token: string;
   readonly tokenFilePath: string;
+  private readonly validateBindingRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   private readonly getSessionStatus?: (sessionKey: string) => LocalControlSessionStatus;
   private readonly onWakeupAccepted?: (binding: WakeupBinding, record: WakeupInboxRecord) => void;
   private readonly onBindingChanged?: (binding: WakeupBinding) => void;
@@ -193,6 +195,7 @@ export class LocalControlServer {
       options.tokenFilePath || PathResolver.getDataPath('catscompany-wakeup', 'control.token'),
     );
     this.token = options.token?.trim() || loadOrCreateControlToken(this.tokenFilePath);
+    this.validateBindingRoute = options.validateBindingRoute;
     this.getSessionStatus = options.getSessionStatus;
     this.onWakeupAccepted = options.onWakeupAccepted;
     this.onBindingChanged = options.onBindingChanged;
@@ -341,6 +344,19 @@ export class LocalControlServer {
 
   private async handleRegisterBinding(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const body = await readJsonBody(req);
+    const sessionKey = typeof body.sessionKey === 'string' ? body.sessionKey.trim() : '';
+    const topic = typeof body.topic === 'string' ? body.topic.trim() : '';
+    if (this.validateBindingRoute && sessionKey && topic) {
+      const routeError = this.validateBindingRoute({ sessionKey, topic });
+      if (routeError) {
+        sendJson(res, 400, {
+          ok: false,
+          code: 'INVALID_BINDING_ROUTE',
+          error: routeError,
+        });
+        return;
+      }
+    }
     const result = await this.store.registerBinding({
       bindingId: body.bindingId as string,
       sessionKey: body.sessionKey as string,
@@ -353,8 +369,9 @@ export class LocalControlServer {
       sendJson(res, 409, {
         ok: false,
         code: 'BINDING_REVOKED',
+        revokeReason: result.revokeReason,
         error: 'Cannot reactivate a revoked bindingId; create a new bindingId with rebind',
-        binding: result.binding,
+        ...(result.binding ? { binding: result.binding } : {}),
       });
       return;
     }
@@ -436,7 +453,7 @@ export class LocalControlServer {
         sendJson(res, 410, {
           ok: false,
           code: 'BINDING_REVOKED',
-          revokeReason: result.binding.revokeReason,
+          revokeReason: result.revokeReason ?? result.binding?.revokeReason,
           error: 'Wakeup binding has been revoked',
         });
         return;

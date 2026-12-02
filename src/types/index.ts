@@ -40,6 +40,8 @@ export interface Message {
   /** 标记内部 runtime observation，例如子 agent 完成结果；对模型仍以 user role 承载 */
   __runtimeObservation?: boolean;
   runtimeObservationSource?: string;
+  /** Durable external wakeup inbox record ID stamped on persisted prompt for crash-idempotent recovery. */
+  __wakeupRecordId?: string;
   /** 标记内部错误占位，仅用于本地恢复/继续，不应进入模型上下文或持久历史。 */
   __internalErrorArtifact?: boolean;
   /** Synthetic tool-call/tool-result pair used as transient runtime context. */

@@ -29,7 +29,7 @@ import {
   type LocalControlSessionStatus,
 } from './local-control-server';
 import { WakeupDispatcher, type WakeupDispatchOutcome } from './wakeup-dispatcher';
-import { WakeupStore, type WakeupInboxRecord } from './wakeup-store';
+import { WakeupStore, validateCatsCoWakeupRoute, type WakeupInboxRecord, type WakeupRevokeReason } from './wakeup-store';
 import {
   clearInterruptedTurn as clearInterruptedTurnMarker,
   classifyShutdownReason,
@@ -2412,7 +2412,11 @@ export class CatsCompanyBot {
     // before any asynchronous history restore or ordinary message queueing.
     if (/^\/stop(?:\s|$)/i.test(msg.text)) {
       this.stopSessionExecution(key, { keepMemory: true });
-      await this.sender.reply(msg.topic, '已停止当前请求。').catch((err: any) => {
+      const wakeupRevoked = await this.revokeSessionWakeupBindings(key, 'stop_task');
+      const stopReply = wakeupRevoked
+        ? '已停止当前请求。'
+        : '已停止当前请求，但外部唤醒绑定撤销持久化失败，请重试 /stop。';
+      await this.sender.reply(msg.topic, stopReply).catch((err: any) => {
         Logger.warning(`停止提示发送失败: ${err?.message || err}`);
       });
       return;
@@ -2532,13 +2536,17 @@ export class CatsCompanyBot {
         // interruption marker behind would auto-resume a turn into the very
         // history they just wiped, so retire it here as well.
         this.clearInterruptedTurn(key);
-        void this.wakeupStore?.revokeBindingsForSession(key, 'clear_session').catch((error: any) => {
-          Logger.warning(`[${key}] /clear 撤销外部唤醒绑定失败: ${error?.message || error}`);
-        });
         session.requestInterrupt?.();
         this.cancelConversationTask(key);
       }
       let commandReply = result.reply;
+      if (clearApplied) {
+        const wakeupRevoked = await this.revokeSessionWakeupBindings(key, 'clear_session');
+        if (!wakeupRevoked) {
+          commandReply = '历史已在当前进程清空，但外部唤醒绑定撤销持久化失败，请立即重试 /clear。';
+          Logger.error(`[${key}] /clear 外部唤醒绑定撤销持久化失败，禁止误报完全清空成功`);
+        }
+      }
       if (clearApplied && !args.includes('--all')) {
         const clearPersisted = this.cloudSessionRestorer.markLocalSessionCleared(sessionRoute?.sessionKey || key);
         if (!clearPersisted) {
@@ -4691,6 +4699,7 @@ export class CatsCompanyBot {
     } catch (error: any) {
       Logger.warning(`[${key}] 清除中断标记失败: ${error?.message || error}`);
     }
+    void this.revokeSessionWakeupBindings(key, 'stop_task');
     Logger.info(`[${key}] 停止边界已推进至 ${stopGeneration}，丢弃停止前排队消息`);
     const session = (this.sessionManager as any).get?.(key) ?? null;
     if (!session) {
@@ -4845,9 +4854,7 @@ export class CatsCompanyBot {
     } catch (error: any) {
       Logger.warning(`[${sessionKey}] 任务控制 stop 清除中断标记失败: ${error?.message || error}`);
     }
-    void this.wakeupStore?.revokeBindingsForSession(sessionKey, 'stop_task').catch((error: any) => {
-      Logger.warning(`[${sessionKey}] 任务控制 stop 撤销外部唤醒绑定失败: ${error?.message || error}`);
-    });
+    void this.revokeSessionWakeupBindings(sessionKey, 'stop_task');
     const session = (this.sessionManager as any)?.get?.(sessionKey) ?? null;
     session?.requestInterrupt?.({ keepMemory: true });
     Logger.info(
@@ -5486,6 +5493,20 @@ export class CatsCompanyBot {
     };
   }
 
+  private async revokeSessionWakeupBindings(
+    sessionKey: string,
+    reason: WakeupRevokeReason,
+  ): Promise<boolean> {
+    if (!this.wakeupStore) return true;
+    try {
+      await this.wakeupStore.revokeBindingsForSession(sessionKey, reason);
+      return true;
+    } catch (error: any) {
+      Logger.warning(`[${sessionKey}] 撤销外部唤醒绑定持久化失败 (${reason}): ${error?.message || error}`);
+      return false;
+    }
+  }
+
   private async startLocalControlIfConfigured(): Promise<void> {
     if (this.localControlServer) return;
     const explicit = this.localControlConfig;
@@ -5521,6 +5542,7 @@ export class CatsCompanyBot {
       store,
       token,
       tokenFilePath,
+      validateBindingRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
       getSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
       onWakeupAccepted: (binding) => {
         if (!this.shuttingDown && this.connectorReady) {
@@ -5548,13 +5570,18 @@ export class CatsCompanyBot {
   }
 
   private async dispatchExternalWakeupRecord(record: WakeupInboxRecord): Promise<WakeupDispatchOutcome> {
+    let shouldDrainUserQueue = false;
     const outcome = await this.runTrackedConversationWork<WakeupDispatchOutcome>(async () => {
       if (this.shuttingDown || !this.connectorReady) {
         return { status: 'deferred', reason: 'not_operational' };
       }
       const binding = this.wakeupStore?.getBinding(record.bindingId);
-      if (!binding || binding.status !== 'active') {
+      if (!binding || binding.status !== 'active' || this.wakeupStore?.isBindingRevoked(record.bindingId)) {
         return { status: 'dropped_revoked', reason: 'binding_revoked' };
+      }
+      const routeError = validateCatsCoWakeupRoute(record.sessionKey, record.topic, this.botUid);
+      if (routeError || binding.sessionKey !== record.sessionKey || binding.topic !== record.topic) {
+        return { status: 'failed', error: routeError || 'binding_route_mismatch' };
       }
       const { sessionKey, topic } = record;
       if (
@@ -5590,8 +5617,16 @@ export class CatsCompanyBot {
         }
 
         const latestBinding = this.wakeupStore?.getBinding(record.bindingId);
-        if (!latestBinding || latestBinding.status !== 'active') {
+        if (!latestBinding || latestBinding.status !== 'active' || this.wakeupStore?.isBindingRevoked(record.bindingId)) {
           return { status: 'dropped_revoked', reason: 'binding_revoked' };
+        }
+
+        // Crash-idempotency guard: if a previous process crashed after persisting this
+        // wakeup turn into durable session history but before marking the inbox delivered,
+        // settle the inbox record without re-executing the model/tools.
+        if (session.hasPersistedWakeupRecord?.(record.id)) {
+          Logger.info(`[${sessionKey}] 外部唤醒记录 ${record.id} 已持久化于会话历史，跳过重复执行`);
+          return { status: 'delivered' };
         }
 
         task = this.beginConversationTask(sessionKey, topic);
@@ -5607,6 +5642,7 @@ export class CatsCompanyBot {
         });
         const wakeupResult = await session.handleExternalWakeup(record.prompt, {
           source: record.source,
+          wakeupRecordId: record.id,
           callbacks,
           channel: this.buildChannel(topic, { sessionKey }),
         });
@@ -5623,6 +5659,7 @@ export class CatsCompanyBot {
         const postBinding = this.wakeupStore?.getBinding(record.bindingId);
         const invalidated = !postBinding
           || postBinding.status !== 'active'
+          || this.wakeupStore?.isBindingRevoked(record.bindingId)
           || startStopGen !== this.getSessionStopGeneration(sessionKey)
           || startClearGen !== this.getSessionClearGeneration(sessionKey);
         if (invalidated) {
@@ -5644,16 +5681,21 @@ export class CatsCompanyBot {
         }
 
         const result = wakeupResult.result;
-        let replyDelivered = false;
-        if (result.visibleToUser !== false && result.text && result.text.trim()) {
+        const wantsReply = result.visibleToUser !== false && Boolean(result.text && result.text.trim());
+        let replyDelivered = !wantsReply;
+        let replySendError: string | undefined;
+        if (wantsReply) {
           try {
             await this.sender.reply(topic, result.text);
             replyDelivered = true;
           } catch (sendErr: any) {
-            Logger.warning(`[${sessionKey}] 外部唤醒回复发送失败: ${sendErr?.message || sendErr}`);
+            replySendError = sendErr?.message || String(sendErr);
+            Logger.warning(`[${sessionKey}] 外部唤醒回复发送失败: ${replySendError}`);
           }
         }
-        const status = this.taskStatusForResult(result, replyDelivered);
+        const status = replySendError
+          ? { state: 'failed' as const, summary: '外部唤醒回复发送失败', error: replySendError }
+          : this.taskStatusForResult(result, replyDelivered);
         this.finishConversationTask(sessionKey, task, status, { preserveInterruptedTurn: false });
         taskFinished = true;
 
@@ -5662,6 +5704,12 @@ export class CatsCompanyBot {
         }
         if (result.taskOutcome === 'cancelled') {
           return { status: 'dropped_revoked', reason: 'turn_cancelled' };
+        }
+        if (result.taskOutcome === 'failed') {
+          return { status: 'failed', error: 'turn_failed' };
+        }
+        if (replySendError) {
+          return { status: 'failed', error: `reply_delivery_failed:${replySendError}` };
         }
         return { status: 'delivered' };
       } catch (error: any) {
@@ -5683,8 +5731,15 @@ export class CatsCompanyBot {
           }, { preserveInterruptedTurn: false });
         }
         this.releaseSessionExecution(sessionKey);
+        shouldDrainUserQueue = !this.shuttingDown && (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0;
       }
     });
+
+    if (shouldDrainUserQueue && !this.shuttingDown) {
+      await this.drainMessageQueue(record.sessionKey).catch((error: any) => {
+        Logger.warning(`[${record.sessionKey}] 外部唤醒结束后排空用户队列失败: ${error?.message || error}`);
+      });
+    }
 
     return outcome ?? { status: 'deferred', reason: 'shutting_down' };
   }
