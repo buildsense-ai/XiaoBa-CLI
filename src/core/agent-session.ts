@@ -93,6 +93,10 @@ import {
   resolveCheckpointSummaryThresholds,
 } from './checkpoint-candidate';
 import type { SessionRuntimeLogEvent, TurnErrorPayload } from '../utils/session-log-schema';
+import {
+  isActivityCancellationError,
+  type SessionActivitySink,
+} from '../observability/session-activity';
 
 export type { RuntimeFeedbackInput, RuntimeFeedbackOptions } from './runtime-feedback-inbox';
 
@@ -147,6 +151,8 @@ export interface AgentServices {
   skillManager: SkillManager;
   /** Optional so tests and embedded legacy runtimes keep their existing path. */
   turnSkillSnapshotStore?: TurnSkillSnapshotStore;
+  /** Optional opt-in metadata-only activity sink (main turns only). */
+  activitySink?: SessionActivitySink;
 }
 
 export type SystemPromptProvider = () => Promise<string> | string;
@@ -217,6 +223,8 @@ export interface HandleMessageOptions {
   /** Pulls explicit supplemental text admitted into this run by its channel. */
   taskFollowupProvider?: TaskFollowupProvider;
   transcriptInputIds?: string[];
+  /** Optional frozen attribution scope ID for structured activity telemetry. */
+  activityScopeId?: string;
 }
 
 export interface HandleRuntimeObservationOptions extends HandleMessageOptions {
@@ -238,6 +246,8 @@ export interface HandleMessageResult {
   visibleToUser: boolean;
   /** Explicit lifecycle result for adapters that expose per-turn task state. */
   taskOutcome?: 'completed' | 'failed' | 'cancelled';
+  /** @internal True when the model turn itself completed but final context persistence failed. */
+  contextPersistenceFailed?: boolean;
   /** code mode 过程数据（thinking / tool_use / tool_result） */
   newMessages?: import('../types').Message[];
 }
@@ -808,6 +818,29 @@ export class AgentSession {
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         const result = await this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
+        if (result.contextPersistenceFailed) {
+          // Model/tools already executed: purge replayable pendingInput and lock manual
+          // resume against re-submitting `credit_resume_first_input` before settling.
+          // Do NOT clear these guards until `finish()` itself confirms Relay settlement
+          // (so in-flight SubAgents keep the anti-replay lock intact across restarts).
+          task.snapshot.pendingInput = undefined;
+          task.snapshot.manualResumeGuard = 'review';
+          task.snapshot.contextPersistencePending = true;
+          task.persist();
+          if (!inherited || resumeTask) {
+            try {
+              await task.complete();
+            } catch {
+              Logger.warning('会话历史持久化失败后，任务结束确认待同步，已锁定防重放保护。');
+              if (!task.snapshot.finishPending) {
+                task.markContextPersistenceFailed();
+              }
+            }
+          } else {
+            task.markContextPersistenceFailed();
+          }
+          return result;
+        }
         if (task.snapshot.state !== 'paused') {
           if (result.taskOutcome === 'completed' || result.taskOutcome === 'cancelled' || task.snapshot.enabled === false) {
             if (!inherited || resumeTask) {
@@ -860,6 +893,7 @@ export class AgentSession {
       let pendingUserInputProvider: PendingUserInputProvider | undefined;
       let taskFollowupProvider: TaskFollowupProvider | undefined;
       let transcriptInputIds: string[] | undefined;
+      let activityScopeId: string | undefined;
 
       if (callbacksOrOptions) {
         if (
@@ -882,6 +916,7 @@ export class AgentSession {
           || 'pendingUserInputProvider' in callbacksOrOptions
           || 'taskFollowupProvider' in callbacksOrOptions
           || 'transcriptInputIds' in callbacksOrOptions
+          || 'activityScopeId' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
           const opts = callbacksOrOptions as HandleMessageOptions;
@@ -907,6 +942,7 @@ export class AgentSession {
           pendingUserInputProvider = this.creditTask?.snapshot.enabled === true ? undefined : opts.pendingUserInputProvider;
           taskFollowupProvider = opts.taskFollowupProvider;
           transcriptInputIds = opts.transcriptInputIds;
+          activityScopeId = opts.activityScopeId;
         } else {
           // 旧签名 SessionCallbacks
           callbacks = callbacksOrOptions as SessionCallbacks;
@@ -1015,46 +1051,74 @@ export class AgentSession {
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         failurePhase = 'agent_turn';
-        const result = await this.turnController.run({
-          input: text,
-          messages: this.messages,
-          runtimeFeedback,
-          runtimeObservationSource,
-          suppressFinalResponse,
-          transcriptInputIds,
-          callbacks,
-          channel,
-          sessionRoute,
-          executionScope,
-          currentUserApprovalInputs,
-          artifactContextRef,
-          artifactTaskRef,
-          skillConnectorGrants,
-          localDeviceGrant,
-          deviceGrants,
-          deviceSelection,
-          deviceRpc,
-          thinToolRpc,
-          targetRoutes,
-          groupRoster,
-          dispatchedAsTool,
-          localFileGrants,
-          pendingUserInputProvider,
-          taskFollowupProvider,
-          abortSignal: this.activeAbortController.signal,
-          shouldContinue: () => !this.interruptRequested,
-        });
-        if (this.interruptRequested || this.activeAbortController.signal.aborted) {
-          Logger.info(`[会话 ${this.key}] 当前请求已取消，忽略模型在中断后的返回`);
-          if (lifecycleGeneration === this.lifecycleGeneration) this.messages = result.messages;
-          this.messages = this.turnContextBuilder.removeTransientMessages(this.messages);
-          this.saveInterruptedContextIfCurrent(lifecycleGeneration);
-          return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
+        let finishDeferredActivityTurn: ((outcome: 'completed' | 'cancelled' | 'failed') => void) | undefined;
+        try {
+          const result = await this.turnController.run({
+            input: text,
+            messages: this.messages,
+            runtimeFeedback,
+            runtimeObservationSource,
+            suppressFinalResponse,
+            transcriptInputIds,
+            callbacks,
+            channel,
+            sessionRoute,
+            executionScope,
+            currentUserApprovalInputs,
+            artifactContextRef,
+            artifactTaskRef,
+            skillConnectorGrants,
+            localDeviceGrant,
+            deviceGrants,
+            deviceSelection,
+            deviceRpc,
+            thinToolRpc,
+            targetRoutes,
+            groupRoster,
+            dispatchedAsTool,
+            localFileGrants,
+            pendingUserInputProvider,
+            taskFollowupProvider,
+            abortSignal: this.activeAbortController.signal,
+            shouldContinue: () => !this.interruptRequested,
+            activityScopeId,
+            deferActivityTurnEnd: true,
+          });
+          finishDeferredActivityTurn = result.finishActivityTurn;
+          if (this.interruptRequested || this.activeAbortController.signal.aborted) {
+            Logger.info(`[会话 ${this.key}] 当前请求已取消，忽略模型在中断后的返回`);
+            if (lifecycleGeneration === this.lifecycleGeneration) this.messages = result.messages;
+            this.messages = this.turnContextBuilder.removeTransientMessages(this.messages);
+            this.saveInterruptedContextIfCurrent(lifecycleGeneration);
+            finishDeferredActivityTurn?.('cancelled');
+            finishDeferredActivityTurn = undefined;
+            return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
+          }
+          this.messages = result.messages;
+          failurePhase = 'result_persistence';
+          const contextSaved = this.lifecycleManager.saveContext(this.messages);
+          const { finishActivityTurn: _ignoreFinish, ...publicResult } = result;
+          if (contextSaved === false) {
+            Logger.warning(`[会话 ${this.key}] 会话历史持久化失败，本次回合按 failed 记录`);
+            finishDeferredActivityTurn?.('failed');
+            finishDeferredActivityTurn = undefined;
+            return { ...publicResult, taskOutcome: 'failed', contextPersistenceFailed: true };
+          }
+          finishDeferredActivityTurn?.('completed');
+          finishDeferredActivityTurn = undefined;
+          return { ...publicResult, taskOutcome: 'completed' };
+        } catch (turnOrPersistErr) {
+          if (finishDeferredActivityTurn) {
+            const finalOutcome = this.isAbortError(turnOrPersistErr)
+              || this.interruptRequested
+              || this.activeAbortController.signal.aborted
+              ? 'cancelled'
+              : 'failed';
+            finishDeferredActivityTurn(finalOutcome);
+            finishDeferredActivityTurn = undefined;
+          }
+          throw turnOrPersistErr;
         }
-        this.messages = result.messages;
-        failurePhase = 'result_persistence';
-        this.lifecycleManager.saveContext(this.messages);
-        return { ...result, taskOutcome: 'completed' };
       } catch (err: any) {
         this.cancelCheckpointCandidate();
         if (this.isAbortError(err) || this.interruptRequested || this.activeAbortController.signal.aborted) {
@@ -1308,7 +1372,9 @@ export class AgentSession {
           const pending = task.snapshot.pendingInput;
           const stored = this.messages.length ? this.messages : this.lifecycleManager.loadContextForResume();
           const submitted = findSavedCreditInput(stored, pending) >= 0;
-          if (task.snapshot.manualResumeGuard === 'review') return { handled: true, reply: task.pauseMessage };
+          if (task.snapshot.manualResumeGuard === 'review' || task.snapshot.contextPersistencePending) {
+            return { handled: true, reply: task.pauseMessage };
+          }
           if (!submitted && task.snapshot.manualResumeGuard === 'budget') {
             return { handled: true, reply: task.pause(CREDIT_RESUME_INPUT_NOT_FOUND).message };
           }
@@ -2336,9 +2402,7 @@ export class AgentSession {
   }
 
   private isAbortError(error: any): boolean {
-    return error?.name === 'AbortError'
-      || error?.code === 'ERR_CANCELED'
-      || /请求已取消|aborted|aborterror|canceled|cancelled/i.test(String(error?.message || ''));
+    return isActivityCancellationError(error);
   }
 
   private getPartialMessagesFromError(error: AgentTurnRunError): Message[] | null {

@@ -13,6 +13,10 @@ export const RUNTIME_WRITE_PATH_ENV_KEYS = Object.freeze([
   'XIAOBA_PROMPT_OVERRIDES_DIR',
   'CATSCO_PROMPT_OVERRIDES_DIR',
   'XIAOBA_PROMPT_TRACE_DIR',
+  'XIAOBA_ACTIVITY_JSONL_DIR',
+  'XIAOBA_ACTIVITY_MAX_QUEUE_SIZE',
+  'XIAOBA_ACTIVITY_MAX_FILE_BYTES',
+  'XIAOBA_ACTIVITY_MAX_ROTATED_FILES',
 ]);
 
 export function buildIsolatedTestEnvironment(
@@ -20,7 +24,12 @@ export function buildIsolatedTestEnvironment(
   options = {},
 ) {
   const env = { ...source };
-  for (const key of RUNTIME_WRITE_PATH_ENV_KEYS) delete env[key];
+  const blockedUpper = new Set(RUNTIME_WRITE_PATH_ENV_KEYS.map(key => key.toUpperCase()));
+  for (const key of Object.keys(env)) {
+    if (blockedUpper.has(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
 
   const homeDir = String(options.homeDir || '').trim();
   const tempDir = String(options.tempDir || '').trim();

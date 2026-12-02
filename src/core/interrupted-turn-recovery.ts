@@ -66,6 +66,7 @@ export function markInterruptedTurn(
     reason: string;
     senderId?: string;
     deviceContext?: InterruptedTurnDeviceContext;
+    manualReviewRequired?: boolean;
   },
 ): boolean {
   const key = String(sessionKey || '').trim();
@@ -88,16 +89,35 @@ export function markInterruptedTurn(
       interruptedTurn: {
         topic,
         reason: String(input?.reason || '').trim() || 'unknown',
-        ...(input?.senderId ? { senderId: String(input.senderId) } : {}),
+        ...((input?.senderId || previous?.senderId) ? { senderId: String(input?.senderId || previous?.senderId) } : {}),
         sessionKey: key,
         startedAt: new Date().toISOString(),
         attempts,
+        ...(input?.manualReviewRequired ? { manualReviewRequired: true } : {}),
         ...(deviceContext ? { deviceContext } : {}),
       },
     });
   } catch {
     return false;
   }
+}
+
+export function markInterruptedTurnManualReview(
+  sessionKey: string,
+  input: {
+    topic: string;
+    reason?: string;
+    senderId?: string;
+    deviceContext?: InterruptedTurnDeviceContext;
+  },
+): boolean {
+  return markInterruptedTurn(sessionKey, {
+    topic: input.topic,
+    reason: input.reason || 'context_persistence_failed',
+    senderId: input.senderId,
+    deviceContext: input.deviceContext,
+    manualReviewRequired: true,
+  });
 }
 
 /**
@@ -392,6 +412,7 @@ export function collectInterruptedTurns(
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
     const marker = readInterruptedTurn(path.join(stateDir, entry.name));
     if (!marker) continue;
+    if (marker.manualReviewRequired) continue;
     if (marker.attempts >= maxAttempts) continue;
 
     const startedAtMs = Date.parse(marker.startedAt);
@@ -432,6 +453,7 @@ function readInterruptedTurn(stateFile: string): InterruptedTurnState | undefine
       ...(marker.sessionKey ? { sessionKey: String(marker.sessionKey) } : {}),
       startedAt: String(marker.startedAt),
       attempts: Number.isFinite(marker.attempts) ? Number(marker.attempts) : 0,
+      ...(marker.manualReviewRequired === true ? { manualReviewRequired: true } : {}),
       ...(deviceContext ? { deviceContext } : {}),
     };
   } catch {

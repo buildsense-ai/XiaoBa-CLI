@@ -60,6 +60,15 @@ import type { CheckpointCompactionCoordinator } from './checkpoint-compaction';
 import type { MemoryBranchBudget } from './branch-budget';
 import type { MemoryBranchKind } from './branch-agent-config';
 import type { MemoryBranchActivationContext } from './sidecar-memory-branch';
+import {
+  getOrCreateActivityRecorder,
+  isActivityCancellationError,
+  resolveEnvActivitySink,
+  type SessionActivitySink,
+  type SessionActivityTurnOutcome,
+  type TurnActivityHandle,
+  type TurnActivityObserver,
+} from '../observability/session-activity';
 
 export const DEFAULT_MEMORY_BRANCH_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 const MEMORY_BRANCH_FINISH_GRACE_MS = 2 * 60_000;
@@ -177,6 +186,8 @@ export interface AgentTurnServices {
   toolManager: ToolManager;
   skillManager: SkillManager;
   turnSkillSnapshotStore?: TurnSkillSnapshotStore;
+  /** Optional opt-in structured activity sink (main turn only). */
+  activitySink?: SessionActivitySink;
 }
 
 export interface MemoryBranchRuntime {
@@ -233,6 +244,14 @@ export interface RunAgentTurnParams {
   taskFollowupProvider?: TaskFollowupProvider;
   abortSignal?: AbortSignal;
   shouldContinue: () => boolean;
+  /** Optional frozen attribution scope ID for structured activity telemetry. */
+  activityScopeId?: string;
+  /**
+   * When true, successful returns defer emitting `turn_end` to the caller via
+   * `RunAgentTurnResult.finishActivityTurn` so AgentSession can align the final
+   * activity outcome with its own post-turn cancellation/persistence check.
+   */
+  deferActivityTurnEnd?: boolean;
 }
 
 export interface RunAgentTurnResult {
@@ -240,6 +259,8 @@ export interface RunAgentTurnResult {
   visibleToUser: boolean;
   newMessages: Message[];
   messages: Message[];
+  /** Present only when `deferActivityTurnEnd` was requested and an activity turn is active. */
+  finishActivityTurn?: (finalOutcome: SessionActivityTurnOutcome) => void;
 }
 
 export interface AgentTurnRunError extends Error {
@@ -340,6 +361,23 @@ export class AgentTurnController {
       turnStartedAt,
     });
     const episodeId = this.createEpisodeId(turnNumber);
+    const surface = resolveSessionSurface(this.options.sessionKey, this.options.sessionType);
+    const activitySink =
+      this.options.services.activitySink ??
+      (surface === 'cli' || surface === 'catscompany' ? resolveEnvActivitySink() : undefined);
+    let activityTurn: TurnActivityHandle | undefined;
+    if (activitySink) {
+      try {
+        activityTurn = getOrCreateActivityRecorder(activitySink).beginTurn({
+          sessionKey: this.options.sessionKey,
+          turnId: episodeId,
+          runtimeObservationSource: params.runtimeObservationSource,
+          scopeId: params.activityScopeId,
+        });
+      } catch {
+        activityTurn = undefined;
+      }
+    }
     let turnSkills: Awaited<ReturnType<AgentTurnController['prepareTurnSkills']>> | undefined;
     const turnMemory: TurnMemory = { carryover: null, current: null, preserveOnStop: false };
     this.activeTurnMemory = turnMemory;
@@ -350,6 +388,8 @@ export class AgentTurnController {
     else params.abortSignal?.addEventListener('abort', abortMemory, { once: true });
     let outcome: 'completed' | 'failed' | 'cancelled' = 'failed';
     let errorName: string | undefined;
+    let deferredActivityCloser: ((finalOutcome: SessionActivityTurnOutcome) => void) | undefined;
+    let returnedNormally = false;
     try {
       this.options.turnLogRecorder.startRun(episodeId, params.input, params.transcriptInputIds, params.runtimeObservationSource);
       for (const feedback of params.runtimeFeedback) {
@@ -451,6 +491,7 @@ export class AgentTurnController {
         skillManager: turnSkills.skillManager,
         turnSkillSnapshot: turnSkills.snapshotLease,
         onTranscript: event => this.options.turnLogRecorder.recordEvent(episodeId, event),
+        activityObserver: activityTurn?.observer,
       });
 
       let result;
@@ -520,14 +561,30 @@ export class AgentTurnController {
       }
 
       outcome = params.abortSignal?.aborted || !params.shouldContinue() ? 'cancelled' : 'completed';
+      if (params.deferActivityTurnEnd && activityTurn) {
+        const handle = activityTurn;
+        deferredActivityCloser = (finalOutcome: SessionActivityTurnOutcome) => {
+          try {
+            handle.finishTurn(finalOutcome, Date.now() - turnStartedAt);
+          } catch {
+            // Best-effort observer: never disrupt session return.
+          }
+        };
+      }
+      returnedNormally = true;
       return {
         text: finalResponseVisible ? (result.response || EMPTY_FINAL_RESPONSE_MESSAGE) : '',
         visibleToUser: finalResponseVisible,
         newMessages: result.newMessages,
         messages: nextMessages,
+        ...(deferredActivityCloser ? { finishActivityTurn: deferredActivityCloser } : {}),
       };
     } catch (error) {
-      outcome = params.abortSignal?.aborted || (error instanceof Error && error.name === 'AbortError') ? 'cancelled' : 'failed';
+      // Never invoke params.shouldContinue() here: a stateful or throwing
+      // predicate must never shadow the original error.
+      outcome = params.abortSignal?.aborted || isActivityCancellationError(error)
+        ? 'cancelled'
+        : 'failed';
       errorName = error instanceof Error ? error.name : 'Error';
       throw error;
     } finally {
@@ -555,6 +612,17 @@ export class AgentTurnController {
           await turnSkills.snapshotLease.release();
         } catch (error: any) {
           Logger.warning(`[${this.options.sessionKey}] Turn Skill 快照租约释放失败: ${error.message}`);
+        }
+      }
+      if (activityTurn && !(returnedNormally && deferredActivityCloser)) {
+        try {
+          // Re-check abortSignal right before returning to AgentSession so a
+          // /stop or /clear arriving during snapshotLease.release() produces a
+          // turn_end outcome that matches AgentSession's final taskOutcome.
+          const finalOutcome = params.abortSignal?.aborted ? 'cancelled' : outcome;
+          activityTurn.finishTurn(finalOutcome, Date.now() - turnStartedAt);
+        } catch {
+          // Best-effort observer: never disrupt turn teardown.
         }
       }
     }
@@ -644,6 +712,7 @@ export class AgentTurnController {
     skillManager: SkillManager;
     turnSkillSnapshot?: TurnSkillSnapshotLease;
     onTranscript?: (event: SessionTranscriptEvent) => void;
+    activityObserver?: TurnActivityObserver;
   }): ConversationRunner {
     const surface = resolveSessionSurface(this.options.sessionKey, this.options.sessionType);
     return new ConversationRunner(
@@ -654,6 +723,7 @@ export class AgentTurnController {
         pendingUserInputProvider: options.pendingUserInputProvider,
         taskFollowupProvider: options.taskFollowupProvider,
         onTranscript: options.onTranscript,
+        activityObserver: options.activityObserver,
         syntheticObservationProvider: options.syntheticObservationProvider,
         episodeId: options.episodeId,
         maxContextTokens: this.options.maxPromptTokens,

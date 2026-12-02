@@ -56,6 +56,13 @@ import { formatProviderErrorForLog } from '../utils/provider-error-log-sanitizer
 import { renderRequiredDefaultPromptFile } from '../utils/prompt-template';
 import { PromptTraceLogger } from '../utils/prompt-trace-logger';
 import { CacheTraceObserver, type CacheTraceSink } from '../observability/cache-trace';
+import {
+  isActivityCancellationError,
+  UNKNOWN_ACTIVITY_TOOL_NAME,
+  type SessionActivityToolOutcome,
+  type TurnActivityObserver,
+} from '../observability/session-activity';
+import { resolveToolName } from '../tools/tool-manager';
 import { PathResolver } from '../utils/path-resolver';
 import {
   restoreProviderReplayToolCalls,
@@ -264,6 +271,12 @@ export interface RunnerOptions {
   /** Best-effort observer. Its result never participates in reply control flow. */
   cacheTraceSink?: CacheTraceSink;
   /**
+   * Main-Agent-only opt-in structured activity observer.
+   * Autonomous branch and subagent runners omit this so activity stays scoped
+   * to the primary turn.
+   */
+  activityObserver?: TurnActivityObserver;
+  /**
    * Execute multiple tool calls emitted in one assistant turn concurrently
    * instead of serially. Opt-in for autonomous branches whose tools are
    * read-only and independent; results are mapped back to their tool_use ids
@@ -340,6 +353,7 @@ export class ConversationRunner {
   private readonly onTranscript?: (event: SessionTranscriptEvent) => { event_id: string; timestamp: string } | void;
   private promptTraceLogger: PromptTraceLogger;
   private cacheTraceSink?: CacheTraceSink;
+  private readonly activityObserver?: TurnActivityObserver;
   private syntheticObservationProvider?: SyntheticObservationProvider;
   private runtimeTransientProvider?: RuntimeTransientProvider;
   private episodeId?: string;
@@ -394,6 +408,7 @@ export class ConversationRunner {
     this.suppressFinalResponse = options?.suppressFinalResponse === true;
     this.parallelToolExecution = options?.parallelToolExecution === true;
     this.metrics = options?.metrics ?? new MetricsCollector();
+    this.activityObserver = options?.activityObserver;
 
     this.maxPromptTokens = this.resolvePromptBudget(options?.maxContextTokens);
     this.sessionLabel = this.toolExecutionContext?.sessionId
@@ -2277,10 +2292,40 @@ export class ConversationRunner {
     callbacks?.onToolStart?.(toolName, toolUseId, toolInput);
     Logger.info(`[${this.sessionLabel}Turn ${turns}] 执行工具: ${toolName} | 参数: ${ConversationRunner.truncateForLog(toolCall.function.arguments, 500)}`);
     const toolStart = Date.now();
-    const result = await this.executeToolWithRetry(
-      toolCall, messages, this.toolExecutionContext || {}, turns,
-    );
+    // Resolve executor aliases (e.g. Bash -> execute_shell, Read -> read_file)
+    // before checking registered definitions so valid aliases are classified
+    // accurately while hallucinated names collapse to UNKNOWN_ACTIVITY_TOOL_NAME.
+    const resolvedToolName = resolveToolName(toolName);
+    const registeredToolName = toolDefinitions.has(resolvedToolName)
+      ? resolvedToolName
+      : UNKNOWN_ACTIVITY_TOOL_NAME;
+    const activityCallId = this.activityObserver
+      ? this.emitActivityToolStart(registeredToolName)
+      : '';
+    let result: ToolResult;
+    let abortedByStop = false;
+    try {
+      const execOutcome = await this.executeToolWithRetry(
+        toolCall, messages, this.toolExecutionContext || {}, turns,
+      );
+      result = execOutcome.result;
+      abortedByStop = execOutcome.abortedByStop === true;
+    } catch (error) {
+      if (this.activityObserver && activityCallId) {
+        this.emitActivityToolEndFromError(activityCallId, registeredToolName, error, Date.now() - toolStart);
+      }
+      throw error;
+    }
     const toolDuration = Date.now() - toolStart;
+    if (this.activityObserver && activityCallId) {
+      this.emitActivityToolEndFromResult(
+        activityCallId,
+        registeredToolName,
+        result,
+        toolDuration,
+        abortedByStop,
+      );
+    }
     if (this.onTranscript) this.runObservation(() => {
       const transcriptResult = sessionToolTranscriptContent(result.content);
       this.observeTranscript({ type: 'tool_finished', call_id: toolUseId, name: toolName,
@@ -2317,35 +2362,111 @@ export class ConversationRunner {
     messages: Message[],
     context: Partial<ToolExecutionContext>,
     turn: number,
-  ): Promise<ToolResult> {
+  ): Promise<{ result: ToolResult; abortedByStop?: boolean }> {
     context.abortSignal?.throwIfAborted();
     if (this.shouldContinue?.() === false) {
-      return { tool_call_id: toolCall.id, role: 'tool', name: toolCall.function.name,
-        ok: false, content: '任务已停止，操作未派发。', errorCode: 'TOOL_EXECUTION_ERROR', retryable: false };
+      return {
+        result: {
+          tool_call_id: toolCall.id, role: 'tool', name: toolCall.function.name,
+          ok: false, content: '任务已停止，操作未派发。', errorCode: 'TOOL_EXECUTION_ERROR', retryable: false,
+        },
+        abortedByStop: true,
+      };
     }
     let lastResult = await this.toolExecutor.executeTool(toolCall, messages, context);
 
     for (let attempt = 1; attempt <= ConversationRunner.MAX_RETRIES; attempt++) {
       if (!ConversationRunner.isRateLimitError(lastResult)) {
-        return lastResult;
+        return { result: lastResult };
       }
-      if (context.abortSignal?.aborted) return lastResult;
-      if (this.shouldContinue && !this.shouldContinue()) return lastResult;
-      if (this.stageTaskFollowup()) return lastResult;
+      if (context.abortSignal?.aborted) return { result: lastResult, abortedByStop: true };
+      if (this.shouldContinue && !this.shouldContinue()) return { result: lastResult, abortedByStop: true };
+      if (this.stageTaskFollowup()) return { result: lastResult };
       const delay = ConversationRunner.RETRY_BASE_DELAY_MS * attempt;
       Logger.warning(`[${this.sessionLabel}Turn ${turn}] ${toolCall.function.name} 触发限流 (429)，${delay}ms 后重试 (${attempt}/${ConversationRunner.MAX_RETRIES})`);
       try {
         await abortableDelay(delay, undefined, { signal: context.abortSignal });
       } catch (error) {
         if (!context.abortSignal?.aborted) throw error;
-        return lastResult;
+        return { result: lastResult, abortedByStop: true };
       }
-      if (context.abortSignal?.aborted) return lastResult;
-      if (this.shouldContinue && !this.shouldContinue()) return lastResult;
-      if (this.stageTaskFollowup()) return lastResult;
+      if (context.abortSignal?.aborted) return { result: lastResult, abortedByStop: true };
+      if (this.shouldContinue && !this.shouldContinue()) return { result: lastResult, abortedByStop: true };
+      if (this.stageTaskFollowup()) return { result: lastResult };
       lastResult = await this.toolExecutor.executeTool(toolCall, messages, context);
     }
 
-    return lastResult;
+    return { result: lastResult };
+  }
+
+  private emitActivityToolStart(toolName: string): string {
+    if (!this.activityObserver) return '';
+    try {
+      const result = this.activityObserver.onToolStart(toolName);
+      if (typeof result === 'string') return result;
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+        Promise.resolve(result).catch(() => undefined);
+      }
+      return '';
+    } catch {
+      // Best-effort observer: never alter tool execution control flow.
+      return '';
+    }
+  }
+
+  private emitActivityToolEndFromResult(
+    activityCallId: string,
+    toolName: string,
+    result: ToolResult,
+    durationMs: number,
+    abortedByStop: boolean,
+  ): void {
+    if (!this.activityObserver) return;
+    try {
+      const isOk = result.ok === true && !result.errorCode;
+      const outcome: SessionActivityToolOutcome = isOk
+        ? 'ok'
+        : (abortedByStop || Boolean(this.toolExecutionContext?.abortSignal?.aborted))
+          ? 'aborted'
+          : 'error';
+      const res = this.activityObserver.onToolEnd(
+        activityCallId,
+        toolName,
+        outcome,
+        durationMs,
+        outcome === 'ok' ? undefined : result.errorCode,
+      );
+      if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+        Promise.resolve(res).catch(() => undefined);
+      }
+    } catch {
+      // Best-effort observer: never alter tool execution control flow or shadow tool results.
+    }
+  }
+
+  private emitActivityToolEndFromError(
+    activityCallId: string,
+    toolName: string,
+    error: unknown,
+    durationMs: number,
+  ): void {
+    if (!this.activityObserver) return;
+    try {
+      const isAbort = Boolean(
+        this.toolExecutionContext?.abortSignal?.aborted
+        || isActivityCancellationError(error),
+      );
+      const res = this.activityObserver.onToolEnd(
+        activityCallId,
+        toolName,
+        isAbort ? 'aborted' : 'error',
+        durationMs,
+      );
+      if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+        Promise.resolve(res).catch(() => undefined);
+      }
+    } catch {
+      // Best-effort observer: never shadow the original thrown error.
+    }
   }
 }

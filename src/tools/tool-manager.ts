@@ -45,7 +45,7 @@ const TOOL_NAME_ALIASES: Record<string, string> = {
   Edit: 'edit_file',
 };
 
-function resolveToolName(name: string): string {
+export function resolveToolName(name: string): string {
   return TOOL_NAME_ALIASES[name] ?? name;
 }
 

@@ -7,6 +7,7 @@ import { styles } from '../theme/colors';
 import { AgentSession, SessionCallbacks } from '../core/agent-session';
 import type { ToolExecutionConfirmationRequest, ToolExecutionConfirmationResult } from '../types/tool';
 import { startRuntimeCommandSupport, stopRuntimeCommandSupport } from '../utils/runtime-command-support';
+import { closeSharedEnvActivitySinksWithTimeout } from '../observability/session-activity';
 import { RuntimeFactory } from '../runtime/runtime-factory';
 import { resolveRuntimeProfileFromConfig } from '../runtime/runtime-profile-config';
 
@@ -38,9 +39,7 @@ export async function chatCommand(options: CommandOptions): Promise<void> {
 
   // 单条消息模式
   if (options.message) {
-    await sendSingleMessage(session, options.message);
-    await stopRuntimeCommandSupport();
-    Logger.closeLogFile();
+    await runSingleMessageWithShutdown(session, options.message);
     return;
   }
 
@@ -127,6 +126,99 @@ async function confirmCliToolExecution(
     : { approved: false, reason: `用户取消了 ${request.toolName}。` };
 }
 
+async function waitForActiveTurnsWithTimeout(
+  activeTurns: Iterable<Promise<unknown>>,
+  timeoutMs = 2000,
+): Promise<void> {
+  const pending = new Set<Promise<unknown>>(activeTurns);
+  if (pending.size === 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (pending.size > 0 && Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now());
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(Array.from(pending)),
+      new Promise<void>(resolve => {
+        waitTimer = setTimeout(resolve, remaining);
+        waitTimer.unref?.();
+      }),
+    ]);
+    if (waitTimer) clearTimeout(waitTimer);
+    break;
+  }
+}
+
+export async function runSingleMessageWithShutdown(
+  session: AgentSession,
+  message: string,
+  hooks?: {
+    runMessage?: (session: AgentSession, message: string) => Promise<void>;
+    exit?: (code: number) => void;
+    stopSupport?: () => Promise<void>;
+    closeActivitySinks?: () => Promise<void>;
+    closeLogFile?: () => void;
+  },
+): Promise<void> {
+  const runMessage = hooks?.runMessage ?? sendSingleMessage;
+  const exitFn = hooks?.exit ?? ((code: number) => process.exit(code));
+  const stopSupport = hooks?.stopSupport ?? stopRuntimeCommandSupport;
+  const closeActivitySinks = hooks?.closeActivitySinks ?? (() => closeSharedEnvActivitySinksWithTimeout());
+  const closeLogFile = hooks?.closeLogFile ?? (() => Logger.closeLogFile());
+
+  let finalizePromise: Promise<void> | null = null;
+  let signalExitCode: number | null = null;
+  let activeTurn: Promise<void> | null = null;
+
+  const cleanupListeners = () => {
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+  };
+
+  const beginFinalize = (reason: 'normal' | 'signal', code?: number): Promise<void> => {
+    if (reason === 'signal') {
+      if (signalExitCode === null && typeof code === 'number') {
+        signalExitCode = code;
+      }
+      session.requestInterrupt();
+    }
+    if (finalizePromise) return finalizePromise;
+
+    const keepAliveTimer = reason === 'signal' ? setInterval(() => {}, 100) : undefined;
+    finalizePromise = (async () => {
+      try {
+        if (reason === 'signal') {
+          if (activeTurn) {
+            await waitForActiveTurnsWithTimeout([activeTurn], 2000);
+          }
+          await session.cleanup().catch(() => undefined);
+        }
+        await stopSupport().catch(() => undefined);
+      } finally {
+        await closeActivitySinks().catch(() => undefined);
+        closeLogFile();
+        if (keepAliveTimer) clearInterval(keepAliveTimer);
+        cleanupListeners();
+        if (signalExitCode !== null) {
+          exitFn(signalExitCode);
+        }
+      }
+    })();
+    return finalizePromise;
+  };
+
+  const onSigInt = () => { void beginFinalize('signal', 130); };
+  const onSigTerm = () => { void beginFinalize('signal', 143); };
+  process.prependListener('SIGINT', onSigInt);
+  process.prependListener('SIGTERM', onSigTerm);
+
+  try {
+    activeTurn = runMessage(session, message);
+    await activeTurn;
+  } finally {
+    await beginFinalize('normal');
+  }
+}
+
 async function sendSingleMessage(
   session: AgentSession,
   message: string,
@@ -134,9 +226,13 @@ async function sendSingleMessage(
   const spinner = ora(styles.text('思考中...')).start();
 
   const { callbacks, didStream } = createStreamingCallbacks(spinner);
-  const result = await session.handleMessage(message, callbacks);
+  let result: Awaited<ReturnType<AgentSession['handleMessage']>>;
+  try {
+    result = await session.handleMessage(message, callbacks);
+  } finally {
+    spinner.stop();
+  }
 
-  spinner.stop();
   if (didStream()) {
     process.stdout.write('\n\n');
   } else {
@@ -148,38 +244,88 @@ async function sendSingleMessage(
 async function interactiveChat(session: AgentSession): Promise<void> {
   // 保存原始的 process.exit 函数
   const originalExit = process.exit.bind(process);
-  let isExiting = false;
+  let exitPromise: Promise<void> | null = null;
+  const activeTurns = new Set<Promise<unknown>>();
+  let rl: readline.Interface | null = null;
 
-  /** 统一的退出清理逻辑 */
-  const gracefulExit = (code: number) => {
-    if (isExiting) {
-      originalExit(code);
-      return;
-    }
-    isExiting = true;
-    console.log('\n');
+  const trackActiveTurn = <T>(promise: Promise<T>): Promise<T> => {
+    activeTurns.add(promise);
+    return promise.finally(() => {
+      activeTurns.delete(promise);
+    });
+  };
+
+  /**
+   * 统一的退出清理逻辑：
+   * 1) 先同步登记唯一的 exitPromise 再关闭 readline，彻底防止 rl.on('close') 重入；
+   * 2) 先中断并有界等待全部在飞回合收尾（确保保存进度并写出 turn_end），再执行会话销毁/收尾；
+   * 3) 最后排空并关闭活动观测 Sink。
+   */
+  const runUnifiedExit = (
+    code: number,
+    options: { mode?: 'cleanup' | 'slash_exit' | 'summarize' } = {},
+  ): Promise<void> => {
+    if (exitPromise) return exitPromise;
+    const mode = options.mode ?? 'cleanup';
 
     const keepAliveTimer = setInterval(() => {}, 100);
-    const cleanup = async () => {
+    exitPromise = (async () => {
       try {
-        await session.cleanup();
-        await stopRuntimeCommandSupport();
-        Logger.info('已保存对话历史');
-        console.log(styles.text('再见！期待下次与你对话。\n'));
+        if (session.isBusy()) {
+          session.requestInterrupt();
+        }
+        if (activeTurns.size > 0) {
+          const deadline = Date.now() + 2000;
+          while (activeTurns.size > 0 && Date.now() < deadline) {
+            const remaining = Math.max(10, deadline - Date.now());
+            let waitTimer: ReturnType<typeof setTimeout> | undefined;
+            await Promise.race([
+              Promise.allSettled(Array.from(activeTurns)),
+              new Promise<void>(resolve => {
+                waitTimer = setTimeout(resolve, remaining);
+                waitTimer.unref?.();
+              }),
+            ]);
+            if (waitTimer) clearTimeout(waitTimer);
+          }
+        }
+
+        if (mode === 'slash_exit') {
+          const result = await session.handleCommand('exit', []).catch(() => undefined);
+          if (result?.reply) {
+            console.log('\n' + styles.text(result.reply) + '\n');
+          }
+        } else if (mode === 'summarize') {
+          await session.summarizeAndDestroy().catch(() => undefined);
+          console.log('\n' + styles.text('再见！期待下次与你对话。') + '\n');
+        } else {
+          console.log('\n');
+          await session.cleanup().catch(() => undefined);
+          Logger.info('已保存对话历史');
+          console.log(styles.text('再见！期待下次与你对话。\n'));
+        }
+        await stopRuntimeCommandSupport().catch(() => undefined);
       } finally {
+        await closeSharedEnvActivitySinksWithTimeout().catch(() => undefined);
         Logger.closeLogFile();
         clearInterval(keepAliveTimer);
         originalExit(code);
       }
-    };
-    cleanup();
+    })();
+
+    // Register exitPromise BEFORE closing readline so synchronous 'close' events see it.
+    rl?.close();
+    return exitPromise;
   };
 
-  // 覆盖 process.exit，确保在任何退出情况下都能保存记忆
-  (process.exit as any) = (code?: number) => gracefulExit(code ?? 0);
+  // 覆盖 process.exit，确保在任何退出情况下都能保存记忆与排空活动队列
+  (process.exit as any) = (code?: number) => {
+    void runUnifiedExit(code ?? 0);
+  };
 
   // 使用 prependListener 确保我们的处理器优先执行
-  process.prependListener('SIGINT', () => gracefulExit(0));
+  process.prependListener('SIGINT', () => { void runUnifiedExit(0); });
+  process.prependListener('SIGTERM', () => { void runUnifiedExit(0); });
 
   console.log(
     styles.text('开始对话吧！输入消息后按回车发送。\n输入 ') +
@@ -193,7 +339,7 @@ async function interactiveChat(session: AgentSession): Promise<void> {
   );
 
   // 创建 readline 接口
-  const rl = readline.createInterface({
+  rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
     prompt: styles.highlight('> '),
@@ -201,8 +347,9 @@ async function interactiveChat(session: AgentSession): Promise<void> {
 
   // 处理每一行输入
   rl.on('line', async (message: string) => {
+    if (exitPromise) return;
     if (!message.trim()) {
-      rl.prompt();
+      rl?.prompt();
       return;
     }
 
@@ -213,27 +360,19 @@ async function interactiveChat(session: AgentSession): Promise<void> {
       const args = parts.slice(1);
       const cmdName = command.toLowerCase();
 
-      // /exit：直接退出，不走 gracefulExit 避免双重告别
+      // /exit：先统一停收、中断等待在飞回合，再由统一退出流程执行 /exit 收尾
       if (cmdName === 'exit') {
-        const result = await session.handleCommand(command, args);
-        if (result.reply) {
-          console.log('\n' + styles.text(result.reply) + '\n');
-        }
-        isExiting = true;
-        rl.close();
-        await stopRuntimeCommandSupport();
-        Logger.closeLogFile();
-        originalExit(0);
+        await runUnifiedExit(0, { mode: 'slash_exit' });
         return;
       }
 
-      // 简单内置命令：不需要 spinner
+      // 简单内置命令：不需要 spinner，但也纳入退出等待（如 /clear --abandon）
       if (['clear', 'skills', 'history'].includes(cmdName)) {
-        const result = await session.handleCommand(command, args);
+        const result = await trackActiveTurn(session.handleCommand(command, args));
         if (result.handled && result.reply) {
           console.log('\n' + result.reply);
         }
-        rl.prompt();
+        if (!exitPromise) rl?.prompt();
         return;
       }
 
@@ -241,7 +380,7 @@ async function interactiveChat(session: AgentSession): Promise<void> {
       const spinner = ora({ text: styles.text('思考中...'), color: 'yellow' }).start();
       const { callbacks, didStream } = createStreamingCallbacks(spinner);
 
-      const result = await session.handleCommand(command, args, callbacks);
+      const result = await trackActiveTurn(session.handleCommand(command, args, callbacks));
       spinner.stop();
 
       if (result.handled) {
@@ -250,28 +389,27 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         } else if (result.reply) {
           console.log('\n' + result.reply);
         }
-        rl.prompt();
+        if (!exitPromise) rl?.prompt();
         return;
       }
+
+      // 未知斜杠命令回落到普通消息前复查退出状态，避免在退出流程启动后再开新回合。
+      if (exitPromise) return;
     }
 
     // 处理退出命令（向后兼容）
     if (message.toLowerCase() === 'exit' || message.toLowerCase() === 'quit') {
-      await session.summarizeAndDestroy();
-      await stopRuntimeCommandSupport();
-      console.log('\n' + styles.text('再见！期待下次与你对话。') + '\n');
-      isExiting = true;
-      rl.close();
-      Logger.closeLogFile();
-      originalExit(0);
+      await runUnifiedExit(0, { mode: 'summarize' });
       return;
     }
+
+    if (exitPromise) return;
 
     // 普通消息
     const spinner = ora({ text: styles.text('思考中...'), color: 'yellow' }).start();
     const { callbacks, didStream } = createStreamingCallbacks(spinner);
 
-    const result = await session.handleMessage(message, callbacks);
+    const result = await trackActiveTurn(session.handleMessage(message, callbacks));
 
     spinner.stop();
     if (didStream()) {
@@ -280,19 +418,21 @@ async function interactiveChat(session: AgentSession): Promise<void> {
       console.log('\n' + result.text + '\n');
     }
 
-    rl.prompt();
+    if (!exitPromise) {
+      rl?.prompt();
+    }
   });
 
   // 处理 Ctrl+C
   rl.on('SIGINT', () => {
-    rl.pause();
-    gracefulExit(0);
+    rl?.pause();
+    void runUnifiedExit(0);
   });
 
   // 处理 readline 关闭
   rl.on('close', () => {
-    if (!isExiting) {
-      process.exit(0);
+    if (!exitPromise) {
+      void runUnifiedExit(0);
     }
   });
 
