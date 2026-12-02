@@ -111,6 +111,9 @@ export class FeishuBot {
   private pendingAttachments = new Map<string, PendingAttachment[]>();
   /** 主会话忙时的消息队列，key = sessionKey */
   private messageQueue = new Map<string, QueuedMessage[]>();
+  /** 停机准入屏障与在飞任务追踪 */
+  private shuttingDown = false;
+  private readonly activeTasks = new Set<Promise<void>>();
 
   constructor(config: FeishuConfig) {
     const baseConfig = {
@@ -191,7 +194,7 @@ export class FeishuBot {
     if (this.bridgeConfig) {
       this.bridgeServer = new BridgeServer(this.bridgeConfig.port);
       this.bridgeServer.onGroupMessage(async (msg) => {
-        await this.onGroupBroadcast(msg);
+        await this.trackTask(() => this.onGroupBroadcast(msg));
       });
       await this.bridgeServer.start();
     }
@@ -199,7 +202,7 @@ export class FeishuBot {
     this.wsClient.start({
       eventDispatcher: new Lark.EventDispatcher({}).register({
         'im.message.receive_v1': async (data: any) => {
-          await this.onMessage(data);
+          await this.trackTask(() => this.onMessage(data));
         },
       }),
     });
@@ -256,6 +259,7 @@ export class FeishuBot {
    * 处理收到的消息事件
    */
   private async onMessage(data: any): Promise<void> {
+    if (this.shuttingDown) return;
     const msg = this.handler.parse(data);
     if (!msg) return;
 
@@ -499,6 +503,7 @@ export class FeishuBot {
    * 排空消息队列：将忙时积压的消息合并为一条，一次性处理
    */
   private async drainMessageQueue(sessionKey: string): Promise<void> {
+    if (this.shuttingDown) return;
     const queue = this.messageQueue.get(sessionKey);
     if (!queue || queue.length === 0) return;
 
@@ -576,7 +581,17 @@ export class FeishuBot {
    * 处理来自其他 bot 的群聊广播消息
    * P0 优化：被@直接触发推理；未被@时用轻量 LLM 判断"该不该插嘴"
    */
+  private trackTask(task: () => Promise<void>): Promise<void> {
+    if (this.shuttingDown) return Promise.resolve();
+    const p = task().finally(() => {
+      this.activeTasks.delete(p);
+    });
+    this.activeTasks.add(p);
+    return p;
+  }
+
   private async onGroupBroadcast(msg: GroupMessage): Promise<void> {
+    if (this.shuttingDown) return;
     if (this.bridgeConfig && msg.from === this.bridgeConfig.name) return;
 
     // C3: 校验 chat_id 是否属于已知群聊
@@ -666,8 +681,22 @@ export class FeishuBot {
    * 停止机器人
    */
   async destroy(): Promise<void> {
+    this.shuttingDown = true;
+    this.messageQueue.clear();
     if (this.bridgeServer) {
       this.bridgeServer.stop();
+    }
+    this.sessionManager.interruptAll('feishu shutdown');
+    if (this.activeTasks.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(Array.from(this.activeTasks)),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 2000);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
     }
     await this.sessionManager.destroy();
     for (const pendingId of Array.from(this.pendingAnswers.keys())) {

@@ -554,7 +554,9 @@ export class AgentTurnController {
         messages: nextMessages,
       };
     } catch (error) {
-      outcome = params.abortSignal?.aborted || !params.shouldContinue() || isActivityCancellationError(error)
+      // Never invoke params.shouldContinue() here: a stateful or throwing
+      // predicate must never shadow the original error.
+      outcome = params.abortSignal?.aborted || isActivityCancellationError(error)
         ? 'cancelled'
         : 'failed';
       errorName = error instanceof Error ? error.name : 'Error';
@@ -579,18 +581,22 @@ export class AgentTurnController {
         type: 'run_finished', status: outcome,
         ...(errorName && { error_name: errorName }),
       });
-      if (activityTurn) {
-        try {
-          activityTurn.finishTurn(outcome, Date.now() - turnStartedAt);
-        } catch {
-          // Best-effort observer: never disrupt turn teardown.
-        }
-      }
       if (turnSkills?.snapshotLease) {
         try {
           await turnSkills.snapshotLease.release();
         } catch (error: any) {
           Logger.warning(`[${this.options.sessionKey}] Turn Skill 快照租约释放失败: ${error.message}`);
+        }
+      }
+      if (activityTurn) {
+        try {
+          // Re-check abortSignal right before returning to AgentSession so a
+          // /stop or /clear arriving during snapshotLease.release() produces a
+          // turn_end outcome that matches AgentSession's final taskOutcome.
+          const finalOutcome = params.abortSignal?.aborted ? 'cancelled' : outcome;
+          activityTurn.finishTurn(finalOutcome, Date.now() - turnStartedAt);
+        } catch {
+          // Best-effort observer: never disrupt turn teardown.
         }
       }
     }

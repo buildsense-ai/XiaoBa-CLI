@@ -154,19 +154,28 @@ async function interactiveChat(session: AgentSession): Promise<void> {
   // 保存原始的 process.exit 函数
   const originalExit = process.exit.bind(process);
   let exitPromise: Promise<void> | null = null;
-  let activeTurnPromise: Promise<unknown> | null = null;
+  const activeTurns = new Set<Promise<unknown>>();
   let rl: readline.Interface | null = null;
 
-  /** 统一的退出清理逻辑：先停收新输入并中断在飞回合，再排空活动队列。 */
+  const trackActiveTurn = <T>(promise: Promise<T>): Promise<T> => {
+    activeTurns.add(promise);
+    return promise.finally(() => {
+      activeTurns.delete(promise);
+    });
+  };
+
+  /**
+   * 统一的退出清理逻辑：
+   * 1) 先同步登记唯一的 exitPromise 再关闭 readline，彻底防止 rl.on('close') 重入；
+   * 2) 先中断并有界等待全部在飞回合收尾（确保保存进度并写出 turn_end），再执行会话销毁/收尾；
+   * 3) 最后排空并关闭活动观测 Sink。
+   */
   const runUnifiedExit = (
     code: number,
-    options: { skipCleanup?: boolean; showFarewell?: boolean } = {},
+    options: { mode?: 'cleanup' | 'slash_exit' | 'summarize' } = {},
   ): Promise<void> => {
     if (exitPromise) return exitPromise;
-    rl?.close();
-    if (options.showFarewell !== false) {
-      console.log('\n');
-    }
+    const mode = options.mode ?? 'cleanup';
 
     const keepAliveTimer = setInterval(() => {}, 100);
     exitPromise = (async () => {
@@ -174,10 +183,10 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         if (session.isBusy()) {
           session.requestInterrupt();
         }
-        if (activeTurnPromise) {
+        if (activeTurns.size > 0) {
           let waitTimer: ReturnType<typeof setTimeout> | undefined;
           await Promise.race([
-            activeTurnPromise.catch(() => undefined),
+            Promise.allSettled(Array.from(activeTurns)),
             new Promise<void>(resolve => {
               waitTimer = setTimeout(resolve, 2000);
               waitTimer.unref?.();
@@ -185,14 +194,22 @@ async function interactiveChat(session: AgentSession): Promise<void> {
           ]);
           if (waitTimer) clearTimeout(waitTimer);
         }
-        if (!options.skipCleanup) {
+
+        if (mode === 'slash_exit') {
+          const result = await session.handleCommand('exit', []).catch(() => undefined);
+          if (result?.reply) {
+            console.log('\n' + styles.text(result.reply) + '\n');
+          }
+        } else if (mode === 'summarize') {
+          await session.summarizeAndDestroy().catch(() => undefined);
+          console.log('\n' + styles.text('再见！期待下次与你对话。') + '\n');
+        } else {
+          console.log('\n');
           await session.cleanup().catch(() => undefined);
-        }
-        await stopRuntimeCommandSupport().catch(() => undefined);
-        if (options.showFarewell !== false) {
           Logger.info('已保存对话历史');
           console.log(styles.text('再见！期待下次与你对话。\n'));
         }
+        await stopRuntimeCommandSupport().catch(() => undefined);
       } finally {
         await closeSharedEnvActivitySinksWithTimeout().catch(() => undefined);
         Logger.closeLogFile();
@@ -200,6 +217,9 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         originalExit(code);
       }
     })();
+
+    // Register exitPromise BEFORE closing readline so synchronous 'close' events see it.
+    rl?.close();
     return exitPromise;
   };
 
@@ -245,13 +265,9 @@ async function interactiveChat(session: AgentSession): Promise<void> {
       const args = parts.slice(1);
       const cmdName = command.toLowerCase();
 
-      // /exit：复用统一退出流程（跳过重复 cleanup 和双重告别）
+      // /exit：先统一停收、中断等待在飞回合，再由统一退出流程执行 /exit 收尾
       if (cmdName === 'exit') {
-        const result = await session.handleCommand(command, args);
-        if (result.reply) {
-          console.log('\n' + styles.text(result.reply) + '\n');
-        }
-        await runUnifiedExit(0, { skipCleanup: true, showFarewell: false });
+        await runUnifiedExit(0, { mode: 'slash_exit' });
         return;
       }
 
@@ -261,7 +277,7 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         if (result.handled && result.reply) {
           console.log('\n' + result.reply);
         }
-        rl?.prompt();
+        if (!exitPromise) rl?.prompt();
         return;
       }
 
@@ -269,11 +285,7 @@ async function interactiveChat(session: AgentSession): Promise<void> {
       const spinner = ora({ text: styles.text('思考中...'), color: 'yellow' }).start();
       const { callbacks, didStream } = createStreamingCallbacks(spinner);
 
-      const pendingCmd = session.handleCommand(command, args, callbacks);
-      activeTurnPromise = pendingCmd;
-      const result = await pendingCmd.finally(() => {
-        if (activeTurnPromise === pendingCmd) activeTurnPromise = null;
-      });
+      const result = await trackActiveTurn(session.handleCommand(command, args, callbacks));
       spinner.stop();
 
       if (result.handled) {
@@ -282,16 +294,14 @@ async function interactiveChat(session: AgentSession): Promise<void> {
         } else if (result.reply) {
           console.log('\n' + result.reply);
         }
-        rl?.prompt();
+        if (!exitPromise) rl?.prompt();
         return;
       }
     }
 
     // 处理退出命令（向后兼容）
     if (message.toLowerCase() === 'exit' || message.toLowerCase() === 'quit') {
-      await session.summarizeAndDestroy();
-      console.log('\n' + styles.text('再见！期待下次与你对话。') + '\n');
-      await runUnifiedExit(0, { skipCleanup: true, showFarewell: false });
+      await runUnifiedExit(0, { mode: 'summarize' });
       return;
     }
 
@@ -299,11 +309,7 @@ async function interactiveChat(session: AgentSession): Promise<void> {
     const spinner = ora({ text: styles.text('思考中...'), color: 'yellow' }).start();
     const { callbacks, didStream } = createStreamingCallbacks(spinner);
 
-    const pendingTurn = session.handleMessage(message, callbacks);
-    activeTurnPromise = pendingTurn;
-    const result = await pendingTurn.finally(() => {
-      if (activeTurnPromise === pendingTurn) activeTurnPromise = null;
-    });
+    const result = await trackActiveTurn(session.handleMessage(message, callbacks));
 
     spinner.stop();
     if (didStream()) {

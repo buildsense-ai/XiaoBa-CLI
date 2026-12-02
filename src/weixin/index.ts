@@ -49,6 +49,7 @@ export class WeixinBot {
   private contextTokens = new Map<string, string>();
   private messageQueue = new Map<string, QueuedMessage[]>();
   private isRunning = false;
+  private readonly activeTasks = new Set<Promise<void>>();
   private getUpdatesBuf = '';
   private stateDir: string;
 
@@ -187,7 +188,12 @@ export class WeixinBot {
         if (msgs.length > 0) {
           Logger.info(`[微信] 收到 ${msgs.length} 条消息`);
           for (const msg of msgs) {
-            await this.handleMessage(msg);
+            if (!this.isRunning) break;
+            const task = this.handleMessage(msg).finally(() => {
+              this.activeTasks.delete(task);
+            });
+            this.activeTasks.add(task);
+            await task;
           }
         }
 
@@ -209,6 +215,7 @@ export class WeixinBot {
   }
 
   private async handleMessage(msg: any): Promise<void> {
+    if (!this.isRunning) return;
     if (msg.message_type === 2) return;
     if (msg.message_type !== 0 && msg.message_type !== 1) return;
 
@@ -365,6 +372,7 @@ export class WeixinBot {
   }
 
   private async drainMessageQueue(sessionKey: string): Promise<void> {
+    if (!this.isRunning) return;
     const queue = this.messageQueue.get(sessionKey);
     if (!queue || queue.length === 0) return;
 
@@ -419,12 +427,26 @@ export class WeixinBot {
     });
   }
 
-  destroy(): void {
+  async destroy(): Promise<void> {
     this.isRunning = false;
     this.messageQueue.clear();
-    void this.sessionManager.destroy().catch(err => {
+    this.sessionManager.interruptAll('weixin shutdown');
+    if (this.activeTasks.size > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(Array.from(this.activeTasks)),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, 2000);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+    try {
+      await this.sessionManager.destroy();
+    } catch (err) {
       Logger.warning(`[微信] 清理会话管理器失败: ${err}`);
-    });
+    }
     Logger.info('[微信] 机器人已停止');
   }
 }

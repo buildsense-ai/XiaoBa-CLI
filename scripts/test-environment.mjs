@@ -24,7 +24,12 @@ export function buildIsolatedTestEnvironment(
   options = {},
 ) {
   const env = { ...source };
-  for (const key of RUNTIME_WRITE_PATH_ENV_KEYS) delete env[key];
+  const blockedUpper = new Set(RUNTIME_WRITE_PATH_ENV_KEYS.map(key => key.toUpperCase()));
+  for (const key of Object.keys(env)) {
+    if (blockedUpper.has(key.toUpperCase())) {
+      delete env[key];
+    }
+  }
 
   const homeDir = String(options.homeDir || '').trim();
   const tempDir = String(options.tempDir || '').trim();

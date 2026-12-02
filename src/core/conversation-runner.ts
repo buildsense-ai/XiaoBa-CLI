@@ -62,6 +62,7 @@ import {
   type SessionActivityToolOutcome,
   type TurnActivityObserver,
 } from '../observability/session-activity';
+import { resolveToolName } from '../tools/tool-manager';
 import { PathResolver } from '../utils/path-resolver';
 import {
   restoreProviderReplayToolCalls,
@@ -2291,19 +2292,24 @@ export class ConversationRunner {
     callbacks?.onToolStart?.(toolName, toolUseId, toolInput);
     Logger.info(`[${this.sessionLabel}Turn ${turns}] 执行工具: ${toolName} | 参数: ${ConversationRunner.truncateForLog(toolCall.function.arguments, 500)}`);
     const toolStart = Date.now();
-    // Only registered canonical tool names cross the activity boundary; model-
-    // hallucinated unknown names collapse to UNKNOWN_ACTIVITY_TOOL_NAME.
-    const registeredToolName = toolDefinitions.has(toolName)
-      ? toolName
+    // Resolve executor aliases (e.g. Bash -> execute_shell, Read -> read_file)
+    // before checking registered definitions so valid aliases are classified
+    // accurately while hallucinated names collapse to UNKNOWN_ACTIVITY_TOOL_NAME.
+    const resolvedToolName = resolveToolName(toolName);
+    const registeredToolName = toolDefinitions.has(resolvedToolName)
+      ? resolvedToolName
       : UNKNOWN_ACTIVITY_TOOL_NAME;
     const activityCallId = this.activityObserver
       ? this.emitActivityToolStart(registeredToolName)
       : '';
     let result: ToolResult;
+    let abortedByStop = false;
     try {
-      result = await this.executeToolWithRetry(
+      const execOutcome = await this.executeToolWithRetry(
         toolCall, messages, this.toolExecutionContext || {}, turns,
       );
+      result = execOutcome.result;
+      abortedByStop = execOutcome.abortedByStop === true;
     } catch (error) {
       if (this.activityObserver && activityCallId) {
         this.emitActivityToolEndFromError(activityCallId, registeredToolName, error, Date.now() - toolStart);
@@ -2312,7 +2318,13 @@ export class ConversationRunner {
     }
     const toolDuration = Date.now() - toolStart;
     if (this.activityObserver && activityCallId) {
-      this.emitActivityToolEndFromResult(activityCallId, registeredToolName, result, toolDuration);
+      this.emitActivityToolEndFromResult(
+        activityCallId,
+        registeredToolName,
+        result,
+        toolDuration,
+        abortedByStop,
+      );
     }
     if (this.onTranscript) this.runObservation(() => {
       const transcriptResult = sessionToolTranscriptContent(result.content);
@@ -2350,36 +2362,41 @@ export class ConversationRunner {
     messages: Message[],
     context: Partial<ToolExecutionContext>,
     turn: number,
-  ): Promise<ToolResult> {
+  ): Promise<{ result: ToolResult; abortedByStop?: boolean }> {
     context.abortSignal?.throwIfAborted();
     if (this.shouldContinue?.() === false) {
-      return { tool_call_id: toolCall.id, role: 'tool', name: toolCall.function.name,
-        ok: false, content: '任务已停止，操作未派发。', errorCode: 'TOOL_EXECUTION_ERROR', retryable: false };
+      return {
+        result: {
+          tool_call_id: toolCall.id, role: 'tool', name: toolCall.function.name,
+          ok: false, content: '任务已停止，操作未派发。', errorCode: 'TOOL_EXECUTION_ERROR', retryable: false,
+        },
+        abortedByStop: true,
+      };
     }
     let lastResult = await this.toolExecutor.executeTool(toolCall, messages, context);
 
     for (let attempt = 1; attempt <= ConversationRunner.MAX_RETRIES; attempt++) {
       if (!ConversationRunner.isRateLimitError(lastResult)) {
-        return lastResult;
+        return { result: lastResult };
       }
-      if (context.abortSignal?.aborted) return lastResult;
-      if (this.shouldContinue && !this.shouldContinue()) return lastResult;
-      if (this.stageTaskFollowup()) return lastResult;
+      if (context.abortSignal?.aborted) return { result: lastResult, abortedByStop: true };
+      if (this.shouldContinue && !this.shouldContinue()) return { result: lastResult, abortedByStop: true };
+      if (this.stageTaskFollowup()) return { result: lastResult };
       const delay = ConversationRunner.RETRY_BASE_DELAY_MS * attempt;
       Logger.warning(`[${this.sessionLabel}Turn ${turn}] ${toolCall.function.name} 触发限流 (429)，${delay}ms 后重试 (${attempt}/${ConversationRunner.MAX_RETRIES})`);
       try {
         await abortableDelay(delay, undefined, { signal: context.abortSignal });
       } catch (error) {
         if (!context.abortSignal?.aborted) throw error;
-        return lastResult;
+        return { result: lastResult, abortedByStop: true };
       }
-      if (context.abortSignal?.aborted) return lastResult;
-      if (this.shouldContinue && !this.shouldContinue()) return lastResult;
-      if (this.stageTaskFollowup()) return lastResult;
+      if (context.abortSignal?.aborted) return { result: lastResult, abortedByStop: true };
+      if (this.shouldContinue && !this.shouldContinue()) return { result: lastResult, abortedByStop: true };
+      if (this.stageTaskFollowup()) return { result: lastResult };
       lastResult = await this.toolExecutor.executeTool(toolCall, messages, context);
     }
 
-    return lastResult;
+    return { result: lastResult };
   }
 
   private emitActivityToolStart(toolName: string): string {
@@ -2402,18 +2419,16 @@ export class ConversationRunner {
     toolName: string,
     result: ToolResult,
     durationMs: number,
+    abortedByStop: boolean,
   ): void {
     if (!this.activityObserver) return;
     try {
       const isOk = result.ok === true && !result.errorCode;
-      let outcome: SessionActivityToolOutcome = 'ok';
-      if (!isOk) {
-        let stopped = Boolean(this.toolExecutionContext?.abortSignal?.aborted);
-        if (!stopped && this.shouldContinue) {
-          stopped = this.shouldContinue() === false;
-        }
-        outcome = stopped ? 'aborted' : 'error';
-      }
+      const outcome: SessionActivityToolOutcome = isOk
+        ? 'ok'
+        : (abortedByStop || Boolean(this.toolExecutionContext?.abortSignal?.aborted))
+          ? 'aborted'
+          : 'error';
       const res = this.activityObserver.onToolEnd(
         activityCallId,
         toolName,
@@ -2437,13 +2452,10 @@ export class ConversationRunner {
   ): void {
     if (!this.activityObserver) return;
     try {
-      let isAbort = Boolean(
+      const isAbort = Boolean(
         this.toolExecutionContext?.abortSignal?.aborted
         || isActivityCancellationError(error),
       );
-      if (!isAbort && this.shouldContinue) {
-        isAbort = this.shouldContinue() === false;
-      }
       const res = this.activityObserver.onToolEnd(
         activityCallId,
         toolName,
