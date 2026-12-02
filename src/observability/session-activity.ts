@@ -114,6 +114,12 @@ export interface BoundedJsonlActivitySinkOptions {
   maxRotatedFiles?: number;
   /** Optional cap on total per-process `activity.pid-*.jsonl` files in `dir`. */
   maxPerProcessFiles?: number;
+  /** Cooldown (ms) before retrying admission after transient directory quota exhaustion. */
+  quotaRetryMs?: number;
+  /** Age (ms) after which an empty/unparseable lock file is treated as abandoned. */
+  staleEmptyLockMs?: number;
+  /** Timeout (ms) when acquiring the cross-process directory coordination lock. */
+  lockTimeoutMs?: number;
   onError?: (error: unknown) => void | Promise<void>;
 }
 
@@ -127,10 +133,18 @@ export interface BoundedJsonlActivitySinkStats {
 }
 
 export class UnsafeActivityPathError extends Error {
-  readonly code = 'ERR_UNSAFE_ACTIVITY_PATH';
+  readonly code: string = 'ERR_UNSAFE_ACTIVITY_PATH';
   constructor(message: string) {
     super(message);
     this.name = 'UnsafeActivityPathError';
+  }
+}
+
+export class ActivityQuotaExhaustedError extends UnsafeActivityPathError {
+  override readonly code = 'ERR_ACTIVITY_QUOTA_EXHAUSTED';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ActivityQuotaExhaustedError';
   }
 }
 
@@ -142,6 +156,12 @@ const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_ALLOWED_FILE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_ROTATED_FILES = 4;
 const MAX_ALLOWED_ROTATED_FILES = 20;
+const DEFAULT_MAX_CONCURRENT_PROCESSES = 4;
+const MAX_ALLOWED_DIRECTORY_FILES = 200;
+const DEFAULT_QUOTA_RETRY_MS = 250;
+const DEFAULT_STALE_EMPTY_LOCK_MS = 1_000;
+const DEFAULT_LOCK_TIMEOUT_MS = 1_500;
+const MAX_LOCK_RECLAIM_GENERATIONS = 8;
 const TAIL_REPAIR_WINDOW_BYTES = 64 * 1024;
 const ERROR_LOG_THROTTLE_MS = 60_000;
 
@@ -561,9 +581,13 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private readonly maxFileBytes: number;
   private readonly maxRotatedFiles: number;
   private readonly maxPerProcessFiles?: number;
+  private readonly quotaRetryMs: number;
+  private readonly staleEmptyLockMs: number;
+  private readonly lockTimeoutMs: number;
   private readonly onError?: (error: unknown) => void | Promise<void>;
 
   private readonly fileClaimKeys: string[];
+  private readonly ownClaimSet: Set<string>;
   private readonly queue: string[] = [];
   private drainPromise: Promise<void> | null = null;
   private dirReady = false;
@@ -571,6 +595,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private dirDev: bigint | null = null;
   private dirIno: bigint | null = null;
   private leaseRegistered = false;
+  private quotaExhaustedUntil = 0;
   private disabledReason: string | null = null;
   private sizeInitialized = false;
   private currentBytes = 0;
@@ -609,11 +634,29 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     if (options.maxPerProcessFiles !== undefined) {
       this.maxPerProcessFiles = normalizeBoundedInt(
         options.maxPerProcessFiles,
-        this.maxRotatedFiles + 4,
+        (this.maxRotatedFiles + 1) * DEFAULT_MAX_CONCURRENT_PROCESSES,
         1,
-        100,
+        MAX_ALLOWED_DIRECTORY_FILES,
       );
     }
+    this.quotaRetryMs = normalizeBoundedInt(
+      options.quotaRetryMs,
+      DEFAULT_QUOTA_RETRY_MS,
+      10,
+      60_000,
+    );
+    this.staleEmptyLockMs = normalizeBoundedInt(
+      options.staleEmptyLockMs,
+      DEFAULT_STALE_EMPTY_LOCK_MS,
+      10,
+      60_000,
+    );
+    this.lockTimeoutMs = normalizeBoundedInt(
+      options.lockTimeoutMs,
+      DEFAULT_LOCK_TIMEOUT_MS,
+      100,
+      60_000,
+    );
 
     const canonDir = canonicalizeDirectoryKey(resolvedDir);
     const makeClaimKey = (name: string) =>
@@ -631,6 +674,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
       activeFileClaims.add(key);
     }
     this.fileClaimKeys = claimKeys;
+    this.ownClaimSet = new Set(claimKeys);
     this.dir = resolvedDir;
     this.fileName = safeFileName;
     this.filePath = path.join(this.dir, safeFileName);
@@ -654,7 +698,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
 
   emit(event: SessionActivityEventV1): void {
     try {
-      if (this.closed || this.disabledReason) {
+      if (this.closed || this.disabledReason || Date.now() < this.quotaExhaustedUntil) {
         this.droppedCount += 1;
         return;
       }
@@ -733,51 +777,198 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         this.sizeInitialized = false;
         this.writeErrorCount += 1;
         this.reportError(error);
+        if (error instanceof ActivityQuotaExhaustedError && this.queue.length > 0) {
+          this.droppedCount += this.queue.length;
+          this.queue.length = 0;
+          break;
+        }
       }
+    }
+  }
+
+  private async publishLockFileAtomically(
+    lockPath: string,
+    payload: string,
+  ): Promise<'acquired' | 'exists'> {
+    const tmpPath = `${lockPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    await fs.promises.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    try {
+      await fs.promises.link(tmpPath, lockPath);
+      return 'acquired';
+    } catch (error: any) {
+      if (error?.code === 'EEXIST') {
+        return 'exists';
+      }
+      if (
+        error?.code !== 'EXDEV'
+        && error?.code !== 'ENOTSUP'
+        && error?.code !== 'ENOSYS'
+        && error?.code !== 'EPERM'
+      ) {
+        throw error;
+      }
+      // Fallback for filesystems that do not support hard links.
+      let fh: fs.promises.FileHandle | null = null;
+      let shouldCleanupPartial = false;
+      try {
+        fh = await fs.promises.open(
+          lockPath,
+          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
+          0o600,
+        );
+        shouldCleanupPartial = true;
+        await fh.writeFile(payload, 'utf8');
+        shouldCleanupPartial = false;
+        return 'acquired';
+      } catch (openErr: any) {
+        if (openErr?.code === 'EEXIST') {
+          return 'exists';
+        }
+        throw openErr;
+      } finally {
+        if (fh) {
+          await fh.close().catch(() => undefined);
+        }
+        if (shouldCleanupPartial) {
+          await this.unlinkIfExists(lockPath).catch(() => undefined);
+        }
+      }
+    } finally {
+      await this.unlinkIfExists(tmpPath).catch(() => undefined);
+    }
+  }
+
+  private async inspectLockFile(
+    targetLockPath: string,
+  ): Promise<
+    | { state: 'missing' }
+    | { state: 'alive'; pid: number; lockId: string }
+    | { state: 'pending_write' }
+    | { state: 'stale'; lockId?: string; dev: bigint; ino: bigint }
+  > {
+    let st: fs.BigIntStats;
+    try {
+      st = await fs.promises.lstat(targetLockPath, { bigint: true });
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') return { state: 'missing' };
+      throw error;
+    }
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new UnsafeActivityPathError(`Unsafe non-regular directory lock: ${path.basename(targetLockPath)}`);
+    }
+    let raw = '';
+    try {
+      raw = await fs.promises.readFile(targetLockPath, 'utf8');
+    } catch (error: any) {
+      if (error?.code === 'ENOENT') return { state: 'missing' };
+      throw error;
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      const ownerPid = typeof parsed?.pid === 'number' ? parsed.pid : -1;
+      const lockId = typeof parsed?.lockId === 'string' && parsed.lockId ? parsed.lockId : undefined;
+      if (ownerPid > 0 && lockId) {
+        if (isProcessAliveSafe(ownerPid)) {
+          return { state: 'alive', pid: ownerPid, lockId };
+        }
+        return { state: 'stale', lockId, dev: st.dev, ino: st.ino };
+      }
+    } catch {
+      // Unparseable / torn / empty lock handled below by mtime age check.
+    }
+    if (Date.now() - Number(st.mtimeMs) >= this.staleEmptyLockMs) {
+      return { state: 'stale', dev: st.dev, ino: st.ino };
+    }
+    return { state: 'pending_write' };
+  }
+
+  private async releaseOwnedLock(targetLockPath: string, expectedLockId: string): Promise<void> {
+    try {
+      const raw = await fs.promises.readFile(targetLockPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed?.pid === process.pid && parsed?.lockId === expectedLockId) {
+        await this.unlinkIfExists(targetLockPath);
+      }
+    } catch {
+      // Lock vanished or is no longer owned by this lockId.
+    }
+  }
+
+  private async tryReclaimStaleLock(
+    realDir: string,
+    lockPath: string,
+    observed: { lockId?: string; dev: bigint; ino: bigint },
+  ): Promise<void> {
+    const reclaimPath = path.join(realDir, '.activity.lock.reclaim');
+    const reclaimId = randomUUID();
+    const payload = JSON.stringify({ pid: process.pid, lockId: reclaimId, ts: Date.now() });
+
+    let acquired = false;
+    for (let attempt = 0; attempt < MAX_LOCK_RECLAIM_GENERATIONS; attempt += 1) {
+      const status = await this.publishLockFileAtomically(reclaimPath, payload);
+      if (status === 'acquired') {
+        acquired = true;
+        break;
+      }
+      const reclaimInfo = await this.inspectLockFile(reclaimPath);
+      if (reclaimInfo.state === 'missing') {
+        continue;
+      }
+      if (reclaimInfo.state === 'stale') {
+        // Reclaim holder itself crashed or abandoned an empty reclaim lock.
+        await this.unlinkIfExists(reclaimPath).catch(() => undefined);
+        continue;
+      }
+      // Another live process is actively performing lock reclamation; let it finish.
+      return;
+    }
+
+    if (!acquired) return;
+    try {
+      const current = await this.inspectLockFile(lockPath);
+      if (current.state !== 'stale') return;
+      const sameObservedLock = observed.lockId
+        ? current.lockId === observed.lockId
+        : (current.dev === observed.dev && current.ino === observed.ino);
+      if (sameObservedLock) {
+        await this.unlinkIfExists(lockPath);
+      }
+    } finally {
+      await this.releaseOwnedLock(reclaimPath, reclaimId).catch(() => undefined);
     }
   }
 
   private async withDirectoryLock<T>(realDir: string, fn: () => Promise<T>): Promise<T> {
     const lockPath = path.join(realDir, '.activity.lock');
-    const deadline = Date.now() + 1500;
-    let lockHandle: fs.promises.FileHandle | null = null;
+    const lockId = randomUUID();
+    const deadline = Date.now() + this.lockTimeoutMs;
 
-    while (!lockHandle) {
-      try {
-        lockHandle = await fs.promises.open(
-          lockPath,
-          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-          0o600,
-        );
-        await lockHandle.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
-        await lockHandle.close();
+    while (true) {
+      const payload = JSON.stringify({ pid: process.pid, lockId, ts: Date.now() });
+      const status = await this.publishLockFileAtomically(lockPath, payload);
+      if (status === 'acquired') {
         break;
-      } catch (error: any) {
-        if (error?.code !== 'EEXIST') throw error;
-        // Reclaim stale lock only if its owner process is confirmed dead.
-        try {
-          const raw = await fs.promises.readFile(lockPath, 'utf8');
-          const parsed = JSON.parse(raw);
-          const ownerPid = typeof parsed?.pid === 'number' ? parsed.pid : -1;
-          const lockTs = typeof parsed?.ts === 'number' ? parsed.ts : 0;
-          if ((ownerPid > 0 && !isProcessAliveSafe(ownerPid)) || (Date.now() - lockTs > 15_000 && !isProcessAliveSafe(ownerPid))) {
-            await this.unlinkIfExists(lockPath);
-            continue;
-          }
-        } catch {
-          // Lock file mid-write or vanished; retry briefly.
-        }
-        if (Date.now() >= deadline) {
-          throw new UnsafeActivityPathError('Timed out acquiring activity directory coordination lock');
-        }
-        await new Promise(resolve => setTimeout(resolve, 15 + Math.floor(Math.random() * 20)));
       }
+
+      const inspected = await this.inspectLockFile(lockPath);
+      if (inspected.state === 'missing') {
+        continue;
+      }
+      if (inspected.state === 'stale') {
+        await this.tryReclaimStaleLock(realDir, lockPath, inspected);
+        continue;
+      }
+
+      if (Date.now() >= deadline) {
+        throw new UnsafeActivityPathError('Timed out acquiring activity directory coordination lock');
+      }
+      await new Promise(resolve => setTimeout(resolve, 15 + Math.floor(Math.random() * 20)));
     }
 
     try {
       return await fn();
     } finally {
-      await this.unlinkIfExists(lockPath).catch(() => undefined);
+      await this.releaseOwnedLock(lockPath, lockId);
     }
   }
 
@@ -851,6 +1042,9 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     if (this.disabledReason) {
       throw new UnsafeActivityPathError(`Activity sink permanently disabled: ${this.disabledReason}`);
     }
+    if (this.quotaExhaustedUntil > Date.now()) {
+      throw new ActivityQuotaExhaustedError('Activity directory quota cooldown active');
+    }
     if (this.dirReady && this.realDir) {
       // Re-verify target dir identity and type; any drift permanently disables this sink.
       const st = await fs.promises.lstat(this.dir, { bigint: true });
@@ -884,6 +1078,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
       if (error?.code !== 'ENOENT') throw error;
     }
 
+    let createdDir = false;
     if (existingStat) {
       if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
         this.disabledReason = 'UNSAFE_DIR';
@@ -891,6 +1086,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
       }
     } else {
       await fs.promises.mkdir(this.dir, { recursive: true, mode: 0o700 });
+      createdDir = true;
       existingStat = await fs.promises.lstat(this.dir, { bigint: true });
       if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
         this.disabledReason = 'UNSAFE_DIR';
@@ -903,18 +1099,27 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         this.disabledReason = 'UNSAFE_DIR_OWNER';
         throw new UnsafeActivityPathError(`Activity directory is not owned by current user: ${this.dir}`);
       }
-      if ((Number(existingStat.mode) & 0o077) !== 0) {
-        try {
-          await fs.promises.chmod(this.dir, 0o700);
-        } catch {
-          this.disabledReason = 'UNSAFE_DIR_MODE';
-          throw new UnsafeActivityPathError(`Unable to enforce private permissions on activity dir: ${this.dir}`);
+      if (createdDir) {
+        if ((Number(existingStat.mode) & 0o077) !== 0) {
+          try {
+            await fs.promises.chmod(this.dir, 0o700);
+          } catch {
+            this.disabledReason = 'UNSAFE_DIR_MODE';
+            throw new UnsafeActivityPathError(`Unable to enforce private permissions on activity dir: ${this.dir}`);
+          }
         }
+      } else if ((Number(existingStat.mode) & 0o027) !== 0) {
+        // Pre-existing directory: never rewrite permissions; reject group-write or world-accessible modes.
+        this.disabledReason = 'UNSAFE_DIR_MODE';
+        throw new UnsafeActivityPathError(
+          `Pre-existing activity directory has unsafe permissions (mode=${(Number(existingStat.mode) & 0o777).toString(8)}): ${this.dir}`,
+        );
       }
     }
 
     const realDir = await fs.promises.realpath(this.dir);
     await this.admitAndPruneDirectory(realDir);
+    this.quotaExhaustedUntil = 0;
     this.realDir = realDir;
     this.dirDev = existingStat.dev;
     this.dirIno = existingStat.ino;
@@ -1010,10 +1215,16 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         return;
       }
 
-      // 1. Prune archives for our own fileName exceeding maxRotatedFiles or maxFileBytes.
+      // 1. Prune archives for our own fileName exceeding maxRotatedFiles or maxFileBytes,
+      //    never unlinking a file currently owned by another active sink in this process.
+      const canonDir = canonicalizeDirectoryKey(this.dir);
       for (const name of entries) {
         const index = rotatedIndexFromName(this.fileName, name);
         if (index === null) continue;
+        const claimKey = path.join(canonDir, process.platform === 'win32' ? name.toLowerCase() : name);
+        if (activeFileClaims.has(claimKey) && !this.ownClaimSet.has(claimKey)) {
+          continue;
+        }
         const candidate = path.join(realDir, name);
         try {
           const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
@@ -1088,8 +1299,8 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
 
         if (otherLiveTotal + myBudget > this.maxPerProcessFiles) {
           await this.writeLeases(realDir, liveLeases).catch(() => undefined);
-          this.disabledReason = 'QUOTA_EXHAUSTED';
-          throw new UnsafeActivityPathError('Activity directory quota exhausted by active processes');
+          this.quotaExhaustedUntil = Date.now() + this.quotaRetryMs;
+          throw new ActivityQuotaExhaustedError('Activity directory quota exhausted by active processes');
         }
 
         liveLeases[this.fileName] = {
@@ -1277,6 +1488,7 @@ export function resolveEnvActivitySink(
 
   const shortToken = randomUUID().slice(0, 8);
   const perProcessFileName = `activity.pid-${process.pid}-${shortToken}.jsonl`;
+  const effectiveRotatedFiles = Math.min(MAX_ALLOWED_ROTATED_FILES, maxRotatedFiles ?? DEFAULT_MAX_ROTATED_FILES);
 
   const sink = new BoundedJsonlActivitySink({
     dir: resolvedDir,
@@ -1284,7 +1496,10 @@ export function resolveEnvActivitySink(
     maxQueueSize,
     maxFileBytes,
     maxRotatedFiles,
-    maxPerProcessFiles: (maxRotatedFiles ?? DEFAULT_MAX_ROTATED_FILES) + 4,
+    maxPerProcessFiles: Math.min(
+      MAX_ALLOWED_DIRECTORY_FILES,
+      (effectiveRotatedFiles + 1) * DEFAULT_MAX_CONCURRENT_PROCESSES,
+    ),
   });
   sharedEnvSinks.set(canonicalKey, { sink });
   return sink;

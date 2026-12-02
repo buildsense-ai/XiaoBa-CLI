@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { ConversationRunner } from '../src/core/conversation-runner';
+import { AgentSession } from '../src/core/agent-session';
 import { AgentTurnController } from '../src/core/agent-turn-controller';
 import { TurnContextBuilder } from '../src/core/turn-context-builder';
 import { PlanRuntime } from '../src/core/plan-runtime';
 import { SessionSkillRuntime } from '../src/skills/session-skill-runtime';
+import { runSingleMessageWithShutdown } from '../src/commands/chat';
 import {
+  ActivityQuotaExhaustedError,
   BoundedJsonlActivitySink,
   SESSION_ACTIVITY_SCHEMA,
   SessionActivityEventV1,
@@ -799,5 +802,289 @@ test('AgentTurnController auto-attaches env sink only for cli and catscompany su
     else process.env.XIAOBA_ACTIVITY_JSONL_DIR = prevDir;
     await closeSharedEnvActivitySinks();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AgentSession marks turn failed in both taskOutcome and activity stream when saveContext returns false', async () => {
+  const sink = new RawRecordingSink();
+  const session = new AgentSession('cc_group:grp_persist_fail', {
+    aiService: {
+      async chatStream() {
+        return { content: 'in-memory-answer', toolCalls: [] };
+      },
+    } as any,
+    toolManager: new MockToolExecutor(async () => { throw new Error('unused'); }) as any,
+    skillManager: makeMockSkillManager() as any,
+    activitySink: sink,
+  }, 'catscompany');
+  session.setSystemPromptProvider(() => 'system prompt');
+  (session as any).lifecycleManager.saveContext = () => false;
+
+  try {
+    const result = await session.handleMessage('compute summary');
+    assert.equal(result.text, 'in-memory-answer');
+    assert.equal(result.taskOutcome, 'failed');
+    assert.equal(
+      ((session as any).messages as Message[]).some(m => m.role === 'assistant' && m.content === 'in-memory-answer'),
+      true,
+      'in-memory turn result should still be retained when persistence returns false',
+    );
+    const lastEvent = sink.events.at(-1);
+    assert.equal(lastEvent?.kind, 'turn_end');
+    assert.equal(lastEvent?.turn_outcome, 'failed');
+  } finally {
+    await session.cleanup();
+  }
+});
+
+test('BoundedJsonlActivitySink allows default concurrent processes, recovers after quota release, handles stale locks, preserves existing dir modes, and spares sibling custom streams', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-round4-sink-'));
+  try {
+    // 1. Default resolveEnvActivitySink budget supports concurrent processes cleanly
+    const defaultDir = path.join(dir, 'default-concurrent');
+    const childScript = `
+      const { resolveEnvActivitySink, SessionActivityRecorder, closeSharedEnvActivitySinks } = require('./src/observability/session-activity.ts');
+      (async () => {
+        const sink = resolveEnvActivitySink(process.env);
+        const turn = new SessionActivityRecorder(sink, 'proc-' + process.pid).beginTurn({ sessionKey: 'cc_group:g1', turnId: 't-' + process.pid });
+        turn.finishTurn('completed', 5);
+        await closeSharedEnvActivitySinks();
+      })();
+    `;
+    const runChild = () => new Promise<number | null>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--import', 'tsx', '-e', childScript], {
+        cwd: path.resolve(__dirname, '..'),
+        env: { ...process.env, XIAOBA_ACTIVITY_JSONL_DIR: defaultDir },
+        stdio: 'pipe',
+      });
+      child.on('error', reject);
+      child.on('exit', code => resolve(code));
+    });
+    const [code1, code2] = await Promise.all([runChild(), runChild()]);
+    assert.equal(code1, 0);
+    assert.equal(code2, 0);
+    const defaultFiles = fs.readdirSync(defaultDir).filter(f => f.endsWith('.jsonl'));
+    assert.equal(defaultFiles.length, 2, 'two concurrent default processes should both write activity files');
+
+    // 2. Temporary quota exhaustion recovers once another stream closes
+    const quotaDir = path.join(dir, 'quota-recover');
+    const q1 = new BoundedJsonlActivitySink({ dir: quotaDir, fileName: 'q1.jsonl', maxRotatedFiles: 0, maxPerProcessFiles: 2 });
+    const q2 = new BoundedJsonlActivitySink({ dir: quotaDir, fileName: 'q2.jsonl', maxRotatedFiles: 0, maxPerProcessFiles: 2 });
+    const q3Errors: unknown[] = [];
+    const q3 = new BoundedJsonlActivitySink({
+      dir: quotaDir,
+      fileName: 'q3.jsonl',
+      maxRotatedFiles: 0,
+      maxPerProcessFiles: 2,
+      quotaRetryMs: 25,
+      onError: err => { q3Errors.push(err); },
+    });
+    new SessionActivityRecorder(q1, 'sq1').beginTurn({ sessionKey: 's1', turnId: 't1' }).finishTurn('completed', 1);
+    new SessionActivityRecorder(q2, 'sq2').beginTurn({ sessionKey: 's2', turnId: 't2' }).finishTurn('completed', 1);
+    await Promise.all([q1.flush(), q2.flush()]);
+
+    const q3Rec = new SessionActivityRecorder(q3, 'sq3');
+    q3Rec.beginTurn({ sessionKey: 's3', turnId: 't3-blocked' }).finishTurn('completed', 1);
+    await q3.flush();
+    assert.equal(fs.existsSync(q3.getFilePath()), false);
+    assert.ok(q3Errors.some(e => e instanceof ActivityQuotaExhaustedError));
+
+    await q1.close();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    q3Rec.beginTurn({ sessionKey: 's3', turnId: 't3-recovered' }).finishTurn('completed', 1);
+    await q3.flush();
+    assert.equal(fs.existsSync(q3.getFilePath()), true, 'sink should re-admit once quota is released');
+    await Promise.all([q2.close(), q3.close()]);
+
+    // 3. Reclaims empty stale lock and handles concurrent dead-lock reclamation without clobbering new locks
+    const lockDir = path.join(dir, 'lock-recovery');
+    fs.mkdirSync(lockDir, { recursive: true });
+    const lockPath = path.join(lockDir, '.activity.lock');
+    fs.writeFileSync(lockPath, '', 'utf8');
+    const past = new Date(Date.now() - 5000);
+    fs.utimesSync(lockPath, past, past);
+
+    const lEmpty = new BoundedJsonlActivitySink({
+      dir: lockDir,
+      fileName: 'empty-reclaim.jsonl',
+      maxRotatedFiles: 0,
+      maxPerProcessFiles: 10,
+      staleEmptyLockMs: 20,
+    });
+    new SessionActivityRecorder(lEmpty, 'se').beginTurn({ sessionKey: 'se', turnId: 'te' }).finishTurn('completed', 1);
+    await lEmpty.flush();
+    assert.equal(fs.existsSync(lEmpty.getFilePath()), true);
+    await lEmpty.close();
+
+    // Concurrent race over a dead-PID lock
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 99999999, lockId: 'dead-lock-id', ts: Date.now() - 5000 }), 'utf8');
+    const race1 = new BoundedJsonlActivitySink({ dir: lockDir, fileName: 'race-1.jsonl', maxRotatedFiles: 0, maxPerProcessFiles: 10 });
+    const race2 = new BoundedJsonlActivitySink({ dir: lockDir, fileName: 'race-2.jsonl', maxRotatedFiles: 0, maxPerProcessFiles: 10 });
+    new SessionActivityRecorder(race1, 'r1').beginTurn({ sessionKey: 'r1', turnId: 'tr1' }).finishTurn('completed', 1);
+    new SessionActivityRecorder(race2, 'r2').beginTurn({ sessionKey: 'r2', turnId: 'tr2' }).finishTurn('completed', 1);
+    await Promise.all([race1.flush(), race2.flush()]);
+    const leases = JSON.parse(fs.readFileSync(path.join(lockDir, '.activity.leases.json'), 'utf8'));
+    assert.ok(leases['race-1.jsonl'] && leases['race-2.jsonl'], 'concurrent dead-lock reclamation must not drop either lease update');
+    assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(fs.existsSync(path.join(lockDir, '.activity.lock.reclaim')), false);
+    await Promise.all([race1.close(), race2.close()]);
+
+    // 4. Sibling custom-named stream within another stream's rotated range is preserved
+    const siblingDir = path.join(dir, 'custom-sibling');
+    const siblingTwo = new BoundedJsonlActivitySink({ dir: siblingDir, fileName: 'sample.2.jsonl', maxRotatedFiles: 0 });
+    new SessionActivityRecorder(siblingTwo, 'sib2').beginTurn({ sessionKey: 'sib', turnId: 't-sib2' }).finishTurn('completed', 1);
+    await siblingTwo.flush();
+
+    const mainSample = new BoundedJsonlActivitySink({ dir: siblingDir, fileName: 'sample.jsonl', maxRotatedFiles: 1 });
+    new SessionActivityRecorder(mainSample, 'sibMain').beginTurn({ sessionKey: 'sib', turnId: 't-main' }).finishTurn('completed', 1);
+    await mainSample.flush();
+    assert.equal(fs.existsSync(siblingTwo.getFilePath()), true, 'active sibling sample.2.jsonl must not be deleted as stale archive');
+    await Promise.all([siblingTwo.close(), mainSample.close()]);
+
+    // 5. POSIX pre-existing directory permissions are preserved (and unsafe modes fail without chmod)
+    if (process.platform !== 'win32') {
+      const mode0750Dir = path.join(dir, 'preexisting-0750');
+      fs.mkdirSync(mode0750Dir, { mode: 0o750 });
+      fs.chmodSync(mode0750Dir, 0o750);
+      const s750 = new BoundedJsonlActivitySink({ dir: mode0750Dir, fileName: 'ok.jsonl' });
+      new SessionActivityRecorder(s750, 's750').beginTurn({ sessionKey: 's', turnId: 't750' }).finishTurn('completed', 1);
+      await s750.flush();
+      assert.equal(fs.statSync(mode0750Dir).mode & 0o777, 0o750);
+      await s750.close();
+
+      const mode0775Dir = path.join(dir, 'preexisting-0775');
+      fs.mkdirSync(mode0775Dir, { mode: 0o775 });
+      fs.chmodSync(mode0775Dir, 0o775);
+      const errs775: unknown[] = [];
+      const s775 = new BoundedJsonlActivitySink({ dir: mode0775Dir, fileName: 'bad.jsonl', onError: e => { errs775.push(e); } });
+      new SessionActivityRecorder(s775, 's775').beginTurn({ sessionKey: 's', turnId: 't775' }).finishTurn('completed', 1);
+      await s775.flush();
+      assert.ok(errs775.some(e => e instanceof UnsafeActivityPathError));
+      assert.equal(fs.statSync(mode0775Dir).mode & 0o777, 0o775);
+      await s775.close();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runSingleMessageWithShutdown flushes cancelled turn_end and closes shared env sink on signal exit', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-single-msg-sig-'));
+  const prevDir = process.env.XIAOBA_ACTIVITY_JSONL_DIR;
+  try {
+    process.env.XIAOBA_ACTIVITY_JSONL_DIR = dir;
+    let modelAbortObserved = false;
+    let notifyModelStarted!: () => void;
+    const modelStarted = new Promise<void>(resolve => { notifyModelStarted = resolve; });
+
+    const session = new AgentSession('cli', {
+      aiService: {
+        async chatStream(_msgs: any, _tools: any, _cb: any, opts: any = {}) {
+          notifyModelStarted();
+          return await new Promise((_resolve, reject) => {
+            opts.signal?.addEventListener('abort', () => {
+              modelAbortObserved = true;
+              const err: any = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            }, { once: true });
+          });
+        },
+      } as any,
+      toolManager: new MockToolExecutor(async () => { throw new Error('unused'); }) as any,
+      skillManager: makeMockSkillManager() as any,
+    }, 'cli');
+    session.setSystemPromptProvider(() => 'system prompt');
+
+    let exitedWith: number | undefined;
+    const runPromise = runSingleMessageWithShutdown(session, 'single-msg-interrupt', {
+      runMessage: async (s, msg) => {
+        await s.handleMessage(msg);
+      },
+      stopSupport: async () => undefined,
+      closeLogFile: () => undefined,
+      exit: (code) => { exitedWith = code; },
+    });
+
+    await modelStarted;
+    process.emit('SIGTERM', 'SIGTERM');
+    await runPromise;
+
+    assert.equal(modelAbortObserved, true);
+    assert.equal(exitedWith, 143);
+    const files = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl'));
+    assert.equal(files.length, 1);
+    const events = fs.readFileSync(path.join(dir, files[0]), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.equal(events[0]?.kind, 'turn_start');
+    assert.equal(events.at(-1)?.kind, 'turn_end');
+    assert.equal(events.at(-1)?.turn_outcome, 'cancelled');
+  } finally {
+    if (prevDir === undefined) delete process.env.XIAOBA_ACTIVITY_JSONL_DIR;
+    else process.env.XIAOBA_ACTIVITY_JSONL_DIR = prevDir;
+    await closeSharedEnvActivitySinks();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('CatsCompanyBot drainMessageQueue preserves compute_task_receipt source into SessionActivitySink', async () => {
+  const { CatsCompanyBot } = await import('../src/catscompany');
+  const sink = new RawRecordingSink();
+  const session = new AgentSession('cc_user:usr91', {
+    aiService: {
+      async chatStream() {
+        return { content: 'compute finished reply', toolCalls: [] };
+      },
+    } as any,
+    toolManager: new MockToolExecutor(async () => { throw new Error('unused'); }) as any,
+    skillManager: makeMockSkillManager() as any,
+    activitySink: sink,
+  }, 'catscompany');
+  session.setSystemPromptProvider(() => 'system prompt');
+
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr43';
+  bot.shuttingDown = false;
+  bot.messageQueue = new Map();
+  bot.sessionClearGenerations = new Map();
+  bot.sessionStopGenerations = new Map();
+  bot.activeConversationTasks = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.localDeviceGrant = undefined;
+  bot.getSessionClearGeneration = (k: string) => bot.sessionClearGenerations.get(k) ?? 0;
+  bot.getSessionStopGeneration = (k: string) => bot.sessionStopGenerations.get(k) ?? 0;
+  bot.sessionManager = { getOrCreate: () => session };
+  bot.buildSessionRoute = () => ({ platform: 'catscompany', chatType: 'p2p', topicId: 'p2p_91_43' });
+  bot.buildChannel = () => ({
+    sendMessage: async () => ({}),
+    sendFile: async () => undefined,
+  });
+  bot.buildSessionCallbacks = () => ({});
+  bot.startTypingHeartbeat = () => () => undefined;
+  bot.buildDeviceRpcTransport = () => undefined;
+  bot.maybeBuildThinToolRpcTransport = () => undefined;
+  bot.bot = {
+    sendStreamChunk: async () => undefined,
+    sendMessage: async () => undefined,
+  };
+  bot.sendTextWithReceipt = async () => undefined;
+
+  try {
+    bot.enqueueServiceRunReceiptTurn(
+      'cc_user:usr91',
+      'p2p_91_43',
+      'usr91',
+      '算力作业已完成：job-xyz',
+      'compute_task_receipt',
+    );
+    await bot.drainMessageQueue('cc_user:usr91');
+
+    assert.ok(sink.events.length >= 2);
+    assert.equal(sink.events[0]?.kind, 'turn_start');
+    assert.equal(sink.events[0]?.source, 'compute_task_receipt');
+    assert.equal(sink.events.at(-1)?.kind, 'turn_end');
+    assert.equal(sink.events.at(-1)?.source, 'compute_task_receipt');
+    assert.equal(sink.events.at(-1)?.turn_outcome, 'completed');
+  } finally {
+    await session.cleanup();
   }
 });

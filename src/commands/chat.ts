@@ -39,13 +39,7 @@ export async function chatCommand(options: CommandOptions): Promise<void> {
 
   // 单条消息模式
   if (options.message) {
-    try {
-      await sendSingleMessage(session, options.message);
-    } finally {
-      await stopRuntimeCommandSupport().catch(() => undefined);
-      await closeSharedEnvActivitySinksWithTimeout().catch(() => undefined);
-      Logger.closeLogFile();
-    }
+    await runSingleMessageWithShutdown(session, options.message);
     return;
   }
 
@@ -132,6 +126,95 @@ async function confirmCliToolExecution(
     : { approved: false, reason: `用户取消了 ${request.toolName}。` };
 }
 
+async function waitForActiveTurnsWithTimeout(
+  activeTurns: Iterable<Promise<unknown>>,
+  timeoutMs = 2000,
+): Promise<void> {
+  const pending = new Set<Promise<unknown>>(activeTurns);
+  if (pending.size === 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (pending.size > 0 && Date.now() < deadline) {
+    const remaining = Math.max(10, deadline - Date.now());
+    let waitTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.allSettled(Array.from(pending)),
+      new Promise<void>(resolve => {
+        waitTimer = setTimeout(resolve, remaining);
+        waitTimer.unref?.();
+      }),
+    ]);
+    if (waitTimer) clearTimeout(waitTimer);
+    break;
+  }
+}
+
+export async function runSingleMessageWithShutdown(
+  session: AgentSession,
+  message: string,
+  hooks?: {
+    runMessage?: (session: AgentSession, message: string) => Promise<void>;
+    exit?: (code: number) => void;
+    stopSupport?: () => Promise<void>;
+    closeActivitySinks?: () => Promise<void>;
+    closeLogFile?: () => void;
+  },
+): Promise<void> {
+  const runMessage = hooks?.runMessage ?? sendSingleMessage;
+  const exitFn = hooks?.exit ?? ((code: number) => process.exit(code));
+  const stopSupport = hooks?.stopSupport ?? stopRuntimeCommandSupport;
+  const closeActivitySinks = hooks?.closeActivitySinks ?? (() => closeSharedEnvActivitySinksWithTimeout());
+  const closeLogFile = hooks?.closeLogFile ?? (() => Logger.closeLogFile());
+
+  let shutdownPromise: Promise<void> | null = null;
+  let activeTurn: Promise<void> | null = null;
+
+  const cleanupListeners = () => {
+    process.off('SIGINT', onSigInt);
+    process.off('SIGTERM', onSigTerm);
+  };
+
+  const finalizeFromSignal = (exitCode: number): Promise<void> => {
+    if (shutdownPromise) return shutdownPromise;
+    const keepAliveTimer = setInterval(() => {}, 100);
+    shutdownPromise = (async () => {
+      try {
+        session.requestInterrupt();
+        if (activeTurn) {
+          await waitForActiveTurnsWithTimeout([activeTurn], 2000);
+        }
+        await session.cleanup().catch(() => undefined);
+        await stopSupport().catch(() => undefined);
+      } finally {
+        cleanupListeners();
+        await closeActivitySinks().catch(() => undefined);
+        closeLogFile();
+        clearInterval(keepAliveTimer);
+        exitFn(exitCode);
+      }
+    })();
+    return shutdownPromise;
+  };
+
+  const onSigInt = () => { void finalizeFromSignal(130); };
+  const onSigTerm = () => { void finalizeFromSignal(143); };
+  process.prependListener('SIGINT', onSigInt);
+  process.prependListener('SIGTERM', onSigTerm);
+
+  try {
+    activeTurn = runMessage(session, message);
+    await activeTurn;
+  } finally {
+    if (shutdownPromise) {
+      await shutdownPromise;
+    } else {
+      cleanupListeners();
+      await stopSupport().catch(() => undefined);
+      await closeActivitySinks().catch(() => undefined);
+      closeLogFile();
+    }
+  }
+}
+
 async function sendSingleMessage(
   session: AgentSession,
   message: string,
@@ -139,9 +222,13 @@ async function sendSingleMessage(
   const spinner = ora(styles.text('思考中...')).start();
 
   const { callbacks, didStream } = createStreamingCallbacks(spinner);
-  const result = await session.handleMessage(message, callbacks);
+  let result: Awaited<ReturnType<AgentSession['handleMessage']>>;
+  try {
+    result = await session.handleMessage(message, callbacks);
+  } finally {
+    spinner.stop();
+  }
 
-  spinner.stop();
   if (didStream()) {
     process.stdout.write('\n\n');
   } else {

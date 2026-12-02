@@ -1071,8 +1071,14 @@ export class AgentSession {
           }
           this.messages = result.messages;
           failurePhase = 'result_persistence';
-          this.lifecycleManager.saveContext(this.messages);
+          const contextSaved = this.lifecycleManager.saveContext(this.messages);
           const { finishActivityTurn: _ignoreFinish, ...publicResult } = result;
+          if (contextSaved === false) {
+            Logger.warning(`[会话 ${this.key}] 会话历史持久化失败，本次回合按 failed 记录`);
+            finishDeferredActivityTurn?.('failed');
+            finishDeferredActivityTurn = undefined;
+            return { ...publicResult, taskOutcome: 'failed' };
+          }
           finishDeferredActivityTurn?.('completed');
           finishDeferredActivityTurn = undefined;
           return { ...publicResult, taskOutcome: 'completed' };
