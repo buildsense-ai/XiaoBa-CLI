@@ -218,6 +218,8 @@ export interface RunAgentTurnParams {
   runtimeFeedback: string[];
   runtimeObservationSource?: string;
   suppressFinalResponse?: boolean;
+  /** Skip starting memory/wiki side-branches for this turn (e.g. external wakeups). */
+  skipMemoryBranch?: boolean;
   callbacks?: AgentTurnCallbacks;
   channel?: ChannelCallbacks;
   sessionRoute?: SessionRoute;
@@ -439,7 +441,7 @@ export class AgentTurnController {
         dispatchedAsTool: params.dispatchedAsTool,
       });
 
-      if (this.activeTurnMemory === turnMemory && !turnMemory.preserveOnStop) {
+      if (this.activeTurnMemory === turnMemory && !turnMemory.preserveOnStop && !params.skipMemoryBranch) {
         turnMemory.current = this.startEpisodeMemoryRuntime({
           turnNumber,
           input: params.input,

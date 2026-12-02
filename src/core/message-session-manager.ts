@@ -58,6 +58,12 @@ export class MessageSessionManager {
     return this.managers.get(sessionType) || null;
   }
 
+  /** 只读查询已存在的会话，不会新建会话也不会刷新 lastActiveAt */
+  peek(input: SessionKeyInput): AgentSession | undefined {
+    const { key } = this.normalizeSessionInput(input);
+    return this.sessions.get(key);
+  }
+
   /** 获取已存在的会话；不会因为查询而新建会话 */
   get(input: SessionKeyInput): AgentSession | null {
     const { key } = this.normalizeSessionInput(input);

@@ -1,0 +1,173 @@
+import type { WakeupInboxRecord, WakeupStore } from './wakeup-store';
+
+export type WakeupDispatchOutcome =
+  | { status: 'delivered' }
+  | { status: 'deferred'; retryDelayMs?: number; reason?: string }
+  | { status: 'dropped_revoked'; reason?: string }
+  | { status: 'failed'; error: string };
+
+export interface WakeupDispatcherOptions {
+  store: WakeupStore;
+  isOperational: () => boolean;
+  isSessionBlocked: (sessionKey: string) => boolean;
+  dispatchRecord: (record: WakeupInboxRecord) => Promise<WakeupDispatchOutcome>;
+  defaultDeferRetryMs?: number;
+  onError?: (error: unknown) => void;
+}
+
+const DEFAULT_DEFER_RETRY_MS = 5_000;
+
+/**
+ * Coordinates serialized, bounded external wakeup dispatch per sessionKey.
+ *
+ * Guarantees:
+ * - At most one active dispatch per sessionKey at any time.
+ * - Never dispatches while stopped or not operational.
+ * - Re-arms a single unref'd retry timer when records are deferred (e.g. session busy or paused).
+ * - Supports bounded idle drain on shutdown.
+ */
+export class WakeupDispatcher {
+  private readonly store: WakeupStore;
+  private readonly isOperational: () => boolean;
+  private readonly isSessionBlocked: (sessionKey: string) => boolean;
+  private readonly dispatchRecord: (record: WakeupInboxRecord) => Promise<WakeupDispatchOutcome>;
+  private readonly defaultDeferRetryMs: number;
+  private readonly onError?: (error: unknown) => void;
+
+  private stopped = false;
+  private readonly activeDrains = new Map<string, Promise<void>>();
+  private readonly pendingReschedule = new Set<string>();
+  private retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(options: WakeupDispatcherOptions) {
+    this.store = options.store;
+    this.isOperational = options.isOperational;
+    this.isSessionBlocked = options.isSessionBlocked;
+    this.dispatchRecord = options.dispatchRecord;
+    this.defaultDeferRetryMs = Math.max(50, options.defaultDeferRetryMs ?? DEFAULT_DEFER_RETRY_MS);
+    this.onError = options.onError;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.pendingReschedule.clear();
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  isActive(): boolean {
+    return this.activeDrains.size > 0;
+  }
+
+  scheduleSession(sessionKey: string): void {
+    const key = String(sessionKey || '').trim();
+    if (!key || this.stopped || !this.isOperational()) return;
+
+    if (this.activeDrains.has(key)) {
+      this.pendingReschedule.add(key);
+      return;
+    }
+
+    const drain = this.drainSession(key)
+      .catch(error => {
+        this.onError?.(error);
+      })
+      .finally(() => {
+        this.activeDrains.delete(key);
+        const shouldRetry = this.pendingReschedule.delete(key);
+        if (shouldRetry && !this.stopped && this.isOperational()) {
+          this.scheduleSession(key);
+        } else if (!this.stopped) {
+          this.armRetryTimer();
+        }
+      });
+
+    this.activeDrains.set(key, drain);
+  }
+
+  scheduleAllReady(): void {
+    if (this.stopped || !this.isOperational()) return;
+    const sessions = this.store.listSessionsWithReadyInbox();
+    for (const sessionKey of sessions) {
+      this.scheduleSession(sessionKey);
+    }
+    this.armRetryTimer();
+  }
+
+  async waitForIdle(timeoutMs = 2000): Promise<void> {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (this.activeDrains.size > 0 && Date.now() < deadline) {
+      const remaining = Math.max(10, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled(Array.from(this.activeDrains.values())),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, remaining);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private armRetryTimer(): void {
+    if (this.stopped) return;
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+    const nextRetryAt = this.store.getNextDeferredRetryAt();
+    if (nextRetryAt === null) return;
+    const delay = Math.max(25, nextRetryAt - Date.now());
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (!this.stopped) {
+        this.scheduleAllReady();
+      }
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+
+  private async drainSession(sessionKey: string): Promise<void> {
+    while (!this.stopped && this.isOperational()) {
+      if (this.isSessionBlocked(sessionKey)) {
+        break;
+      }
+      const record = await this.store.claimNextReadyForSession(sessionKey);
+      if (!record) {
+        break;
+      }
+
+      let outcome: WakeupDispatchOutcome;
+      try {
+        outcome = await this.dispatchRecord(record);
+      } catch (error: any) {
+        outcome = {
+          status: 'failed',
+          error: error?.message || String(error),
+        };
+      }
+
+      switch (outcome.status) {
+        case 'delivered':
+          await this.store.markDelivered(record.id);
+          continue;
+        case 'deferred':
+          await this.store.markDeferred(
+            record.id,
+            outcome.retryDelayMs ?? this.defaultDeferRetryMs,
+            outcome.reason,
+          );
+          return;
+        case 'dropped_revoked':
+          await this.store.markDroppedRevoked(record.id, outcome.reason);
+          continue;
+        case 'failed':
+          await this.store.markFailed(record.id, outcome.error);
+          continue;
+      }
+    }
+  }
+}
