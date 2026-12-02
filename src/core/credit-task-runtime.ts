@@ -29,8 +29,9 @@ export interface CreditTaskDecision {
   debt_units: number;
 }
 
-const scope = new AsyncLocalStorage<CreditTaskRuntime>();
+const scope = new AsyncLocalStorage<CreditTaskRuntime | undefined>();
 export const currentCreditTask = (): CreditTaskRuntime | undefined => scope.getStore();
+export const runWithoutCreditTask = <T>(fn: () => T): T => scope.run(undefined, fn);
 export const isCatsCoCreditProvider = (config: Partial<ChatConfig>): boolean =>
   config.catsCoRelay === true || isCatsRelayApiBase(config.apiUrl);
 

@@ -70,6 +70,17 @@ export interface CatsCompanyConfig {
   onEndpointReady?: (serverUrl: string) => void;
   /** 会话过期时间（毫秒），默认 30 分钟 */
   sessionTTL?: number;
+  /** 可选：本地回环唤醒控制面配置（默认关闭，需显式配置端口或环境变量 XIAOBA_LOCAL_CONTROL_PORT） */
+  localControl?: {
+    enabled?: boolean;
+    port?: number;
+    token?: string;
+    tokenFilePath?: string;
+    storeFilePath?: string;
+    deferRetryMs?: number;
+    maxDispatchAttempts?: number;
+    maxDeferrals?: number;
+  };
 }
 
 /**

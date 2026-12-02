@@ -1,4 +1,4 @@
-import { CREDIT_RESUME_INPUT_NOT_FOUND, CreditTaskRuntime, CreditTaskPausedError, currentCreditTask, findSavedCreditInput, isCatsCoCreditProvider, isManualCreditResume } from './credit-task-runtime';
+import { CREDIT_RESUME_INPUT_NOT_FOUND, CreditTaskRuntime, CreditTaskPausedError, currentCreditTask, findSavedCreditInput, isCatsCoCreditProvider, isManualCreditResume, runWithoutCreditTask } from './credit-task-runtime';
 import type { SessionInputMetadata } from '../utils/session-log-schema';
 import { Message } from '../types';
 import type {
@@ -225,7 +225,36 @@ export interface HandleMessageOptions {
   transcriptInputIds?: string[];
   /** Optional frozen attribution scope ID for structured activity telemetry. */
   activityScopeId?: string;
+  /** Optional opt-out for memory/wiki side-branches (used by external wakeups). */
+  skipMemoryBranch?: boolean;
+  /** Durable external wakeup inbox record ID for crash-idempotent recovery. */
+  wakeupRecordId?: string;
 }
+
+export interface HandleExternalWakeupOptions extends HandleMessageOptions {
+  /** External wakeup source tag (e.g. `cluster_watcher`). */
+  source?: string;
+  /** Suppress sending the final assistant text back to the channel. */
+  suppressFinalResponse?: boolean;
+}
+
+export interface ExternalWakeupReadiness {
+  busy: boolean;
+  hasActiveSubAgents: boolean;
+  checkpointBlocked: boolean;
+  creditTaskState?: string;
+  finishPending?: boolean;
+  manualResumeGuard?: string;
+  contextPersistencePending?: boolean;
+  admissible: boolean;
+  deferStatus?: 'deferred_busy' | 'deferred_paused';
+  deferReason?: string;
+}
+
+export type ExternalWakeupResult =
+  | { status: 'executed'; result: HandleMessageResult }
+  | { status: 'deferred_busy'; reason: string }
+  | { status: 'deferred_paused'; reason: string };
 
 export interface HandleRuntimeObservationOptions extends HandleMessageOptions {
   /** 内部 observation 来源，例如 subagent_result */
@@ -743,6 +772,152 @@ export class AgentSession {
     return this.handleInput(text, handleOptions, source, options.suppressFinalResponse === true);
   }
 
+  /**
+   * Checks whether a durable external wakeup record ID has already been persisted
+   * in this session's durable message history (preventing duplicate model/tool
+   * execution if the process crashed after `saveContext` but before inbox ack).
+   */
+  hasPersistedWakeupRecord(recordId: string): boolean {
+    const id = String(recordId || '').trim();
+    if (!id) return false;
+    const inMemory = this.messages.some(m => m.__wakeupRecordId === id);
+    if (inMemory) return true;
+    const persisted = this.lifecycleManager.loadContextForResume();
+    return persisted.some(m => m.__wakeupRecordId === id);
+  }
+
+  /**
+   * Read-only inspection of whether this session can currently accept an external wakeup turn.
+   * Never mutates `lastActiveAt` or credit task state.
+   */
+  getExternalWakeupReadiness(): ExternalWakeupReadiness {
+    const hasActiveSubAgents = SubAgentManager.getInstance().hasActiveForParent(this.key);
+    const busy = this.busy || this.creditTurnInFlight || this.manualCompactionInFlight;
+    const checkpointBlocked = Boolean(this.checkpointBlockedReason);
+    const snap = this.creditTask?.snapshot;
+    const creditTaskState = snap?.state;
+    const finishPending = snap?.finishPending;
+    const manualResumeGuard = snap?.manualResumeGuard;
+    const contextPersistencePending = snap?.contextPersistencePending;
+
+    if (busy || hasActiveSubAgents) {
+      return {
+        busy,
+        hasActiveSubAgents,
+        checkpointBlocked,
+        creditTaskState,
+        finishPending,
+        manualResumeGuard,
+        contextPersistencePending,
+        admissible: false,
+        deferStatus: 'deferred_busy',
+        deferReason: hasActiveSubAgents ? 'active_subagents' : 'session_busy',
+      };
+    }
+    if (checkpointBlocked) {
+      return {
+        busy,
+        hasActiveSubAgents,
+        checkpointBlocked,
+        creditTaskState,
+        finishPending,
+        manualResumeGuard,
+        contextPersistencePending,
+        admissible: false,
+        deferStatus: 'deferred_paused',
+        deferReason: 'checkpoint_blocked',
+      };
+    }
+    if (snap) {
+      if (snap.state === 'running') {
+        return {
+          busy,
+          hasActiveSubAgents,
+          checkpointBlocked,
+          creditTaskState,
+          finishPending,
+          manualResumeGuard,
+          contextPersistencePending,
+          admissible: false,
+          deferStatus: 'deferred_busy',
+          deferReason: 'credit_task_running',
+        };
+      }
+      if (
+        snap.state === 'paused'
+        || snap.finishPending
+        || snap.manualResumeGuard === 'review'
+        || snap.contextPersistencePending
+      ) {
+        return {
+          busy,
+          hasActiveSubAgents,
+          checkpointBlocked,
+          creditTaskState,
+          finishPending,
+          manualResumeGuard,
+          contextPersistencePending,
+          admissible: false,
+          deferStatus: 'deferred_paused',
+          deferReason: snap.finishPending
+            ? 'credit_task_finish_pending'
+            : snap.contextPersistencePending
+              ? 'credit_task_context_persistence_pending'
+              : 'credit_task_paused',
+        };
+      }
+    }
+    return {
+      busy,
+      hasActiveSubAgents,
+      checkpointBlocked,
+      creditTaskState,
+      finishPending,
+      manualResumeGuard,
+      contextPersistencePending,
+      admissible: true,
+    };
+  }
+
+  /**
+   * Idle-safe external wakeup entry point.
+   *
+   * Always detaches from any outer CreditTask AsyncLocalStorage scope, enforces
+   * strict 5-state pre-admission checks so paused/running tasks are never clobbered,
+   * allows opening a fresh root credit task when the previous task is `completed`,
+   * and disables unnecessary memory/wiki side-branches by default.
+   */
+  async handleExternalWakeup(
+    text: string,
+    options: HandleExternalWakeupOptions = {},
+  ): Promise<ExternalWakeupResult> {
+    return runWithoutCreditTask(async () => {
+      const readiness = this.getExternalWakeupReadiness();
+      if (!readiness.admissible) {
+        if (readiness.deferStatus === 'deferred_paused') {
+          return { status: 'deferred_paused', reason: readiness.deferReason || 'credit_task_paused' };
+        }
+        return { status: 'deferred_busy', reason: readiness.deferReason || 'session_busy' };
+      }
+      const {
+        source = 'external_wakeup',
+        suppressFinalResponse = false,
+        skipMemoryBranch = true,
+        ...handleOptions
+      } = options;
+      const normalizedSource = source.startsWith('external_wakeup:') ? source : `external_wakeup:${source}`;
+      const result = await this.handleInput(
+        text,
+        { ...handleOptions, skipMemoryBranch },
+        normalizedSource,
+        suppressFinalResponse === true,
+        undefined,
+        true,
+      );
+      return { status: 'executed', result };
+    });
+  }
+
   private createCreditTask(
     config: import('../types').ChatConfig,
     snapshot?: import('./credit-task-runtime').CreditTaskSnapshot,
@@ -756,6 +931,7 @@ export class AgentSession {
     runtimeObservationSource?: string,
     suppressFinalResponse = false,
     resumeTask?: CreditTaskRuntime,
+    allowNewRootCreditTask = false,
   ): Promise<HandleMessageResult> {
     const config = this.services.aiService.getConfig?.() ?? {};
     const creditProvider = isCatsCoCreditProvider(config);
@@ -782,7 +958,7 @@ export class AgentSession {
     if (!creditProvider) {
       return this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
     }
-    if (runtimeObservationSource && !resumeTask
+    if (runtimeObservationSource && !resumeTask && !allowNewRootCreditTask
       && (inherited?.snapshot.state === 'completed' || this.creditTask?.snapshot.state === 'completed')) {
       return { text: '', visibleToUser: false, taskOutcome: 'completed' };
     }
@@ -809,7 +985,15 @@ export class AgentSession {
           }
         }
         else {
-          if (!task.snapshot.startSent) task.snapshot.pendingInput = text;
+          if (allowNewRootCreditTask) {
+            // External wakeups own crash retries in WakeupInbox (deduplicated via
+            // `__wakeupRecordId`). Leave `pendingInput` unset so manual `/resume`
+            // after a quota/402 pause continues from saved progress without
+            // re-submitting `credit_resume_first_input`, and never deadlocks `/resume`.
+            task.snapshot.pendingInput = undefined;
+          } else if (!task.snapshot.startSent) {
+            task.snapshot.pendingInput = text;
+          }
           await task.start();
           await task.status();
         }
@@ -894,6 +1078,8 @@ export class AgentSession {
       let taskFollowupProvider: TaskFollowupProvider | undefined;
       let transcriptInputIds: string[] | undefined;
       let activityScopeId: string | undefined;
+      let skipMemoryBranch: boolean | undefined;
+      let wakeupRecordId: string | undefined;
 
       if (callbacksOrOptions) {
         if (
@@ -917,6 +1103,8 @@ export class AgentSession {
           || 'taskFollowupProvider' in callbacksOrOptions
           || 'transcriptInputIds' in callbacksOrOptions
           || 'activityScopeId' in callbacksOrOptions
+          || 'skipMemoryBranch' in callbacksOrOptions
+          || 'wakeupRecordId' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
           const opts = callbacksOrOptions as HandleMessageOptions;
@@ -943,6 +1131,8 @@ export class AgentSession {
           taskFollowupProvider = opts.taskFollowupProvider;
           transcriptInputIds = opts.transcriptInputIds;
           activityScopeId = opts.activityScopeId;
+          skipMemoryBranch = opts.skipMemoryBranch;
+          wakeupRecordId = opts.wakeupRecordId;
         } else {
           // 旧签名 SessionCallbacks
           callbacks = callbacksOrOptions as SessionCallbacks;
@@ -1082,6 +1272,8 @@ export class AgentSession {
             abortSignal: this.activeAbortController.signal,
             shouldContinue: () => !this.interruptRequested,
             activityScopeId,
+            skipMemoryBranch,
+            wakeupRecordId,
             deferActivityTurnEnd: true,
           });
           finishDeferredActivityTurn = result.finishActivityTurn;
