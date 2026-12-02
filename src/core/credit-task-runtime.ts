@@ -14,6 +14,7 @@ export interface CreditTaskSnapshot {
   pendingCommand?: 'compact' | 'resume';
   finishPending?: boolean;
   manualResumeGuard?: 'budget' | 'review';
+  contextPersistencePending?: boolean;
   subagentProgress?: Record<string, { taskDescription: string; messages: Message[]; outputFiles: string[] }>;
 }
 
@@ -156,8 +157,19 @@ export class CreditTaskRuntime {
     this.persist();
   }
 
+  markContextPersistenceFailed(): void {
+    this.revision++;
+    this.snapshot.state = 'paused';
+    this.snapshot.contextPersistencePending = true;
+    this.snapshot.manualResumeGuard = 'review';
+    this.snapshot.pendingInput = undefined;
+    this.snapshot.reason = '会话历史持久化失败，请先核验已完成的产物再继续，系统不会自动重放该请求。';
+    this.persist();
+  }
+
   get pauseMessage(): string {
     if (this.snapshot.finishPending) return '原任务已完成，结束状态尚未同步，请手动执行 /resume 重试。';
+    if (this.snapshot.contextPersistencePending) return '原任务模型回合已完成，但会话历史保存失败，需先核验产物，系统不会自动重放。';
     if (this.snapshot.manualResumeGuard === 'review') return '原任务的恢复结果尚未确认，需检查已保存的进度，系统不会重发。';
     switch (this.snapshot.reason) {
       case 'quota_exhausted':

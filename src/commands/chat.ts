@@ -165,7 +165,8 @@ export async function runSingleMessageWithShutdown(
   const closeActivitySinks = hooks?.closeActivitySinks ?? (() => closeSharedEnvActivitySinksWithTimeout());
   const closeLogFile = hooks?.closeLogFile ?? (() => Logger.closeLogFile());
 
-  let shutdownPromise: Promise<void> | null = null;
+  let finalizePromise: Promise<void> | null = null;
+  let signalExitCode: number | null = null;
   let activeTurn: Promise<void> | null = null;
 
   const cleanupListeners = () => {
@@ -173,30 +174,40 @@ export async function runSingleMessageWithShutdown(
     process.off('SIGTERM', onSigTerm);
   };
 
-  const finalizeFromSignal = (exitCode: number): Promise<void> => {
-    if (shutdownPromise) return shutdownPromise;
-    const keepAliveTimer = setInterval(() => {}, 100);
-    shutdownPromise = (async () => {
+  const beginFinalize = (reason: 'normal' | 'signal', code?: number): Promise<void> => {
+    if (reason === 'signal') {
+      if (signalExitCode === null && typeof code === 'number') {
+        signalExitCode = code;
+      }
+      session.requestInterrupt();
+    }
+    if (finalizePromise) return finalizePromise;
+
+    const keepAliveTimer = reason === 'signal' ? setInterval(() => {}, 100) : undefined;
+    finalizePromise = (async () => {
       try {
-        session.requestInterrupt();
-        if (activeTurn) {
-          await waitForActiveTurnsWithTimeout([activeTurn], 2000);
+        if (reason === 'signal') {
+          if (activeTurn) {
+            await waitForActiveTurnsWithTimeout([activeTurn], 2000);
+          }
+          await session.cleanup().catch(() => undefined);
         }
-        await session.cleanup().catch(() => undefined);
         await stopSupport().catch(() => undefined);
       } finally {
-        cleanupListeners();
         await closeActivitySinks().catch(() => undefined);
         closeLogFile();
-        clearInterval(keepAliveTimer);
-        exitFn(exitCode);
+        if (keepAliveTimer) clearInterval(keepAliveTimer);
+        cleanupListeners();
+        if (signalExitCode !== null) {
+          exitFn(signalExitCode);
+        }
       }
     })();
-    return shutdownPromise;
+    return finalizePromise;
   };
 
-  const onSigInt = () => { void finalizeFromSignal(130); };
-  const onSigTerm = () => { void finalizeFromSignal(143); };
+  const onSigInt = () => { void beginFinalize('signal', 130); };
+  const onSigTerm = () => { void beginFinalize('signal', 143); };
   process.prependListener('SIGINT', onSigInt);
   process.prependListener('SIGTERM', onSigTerm);
 
@@ -204,14 +215,7 @@ export async function runSingleMessageWithShutdown(
     activeTurn = runMessage(session, message);
     await activeTurn;
   } finally {
-    if (shutdownPromise) {
-      await shutdownPromise;
-    } else {
-      cleanupListeners();
-      await stopSupport().catch(() => undefined);
-      await closeActivitySinks().catch(() => undefined);
-      closeLogFile();
-    }
+    await beginFinalize('normal');
   }
 }
 

@@ -246,6 +246,8 @@ export interface HandleMessageResult {
   visibleToUser: boolean;
   /** Explicit lifecycle result for adapters that expose per-turn task state. */
   taskOutcome?: 'completed' | 'failed' | 'cancelled';
+  /** @internal True when the model turn itself completed but final context persistence failed. */
+  contextPersistenceFailed?: boolean;
   /** code mode 过程数据（thinking / tool_use / tool_result） */
   newMessages?: import('../types').Message[];
 }
@@ -778,7 +780,12 @@ export class AgentSession {
       this.creditResumeOptions = undefined;
     }
     if (!creditProvider) {
-      return this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
+      const res = await this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
+      if (res.contextPersistenceFailed) {
+        const { contextPersistenceFailed: _omitFlag, ...publicResult } = res;
+        return publicResult;
+      }
+      return res;
     }
     if (runtimeObservationSource && !resumeTask
       && (inherited?.snapshot.state === 'completed' || this.creditTask?.snapshot.state === 'completed')) {
@@ -816,6 +823,29 @@ export class AgentSession {
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         const result = await this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
+        if (result.contextPersistenceFailed) {
+          // Model/tools already executed: purge replayable pendingInput and lock manual
+          // resume against re-submitting `credit_resume_first_input` before settling.
+          task.snapshot.pendingInput = undefined;
+          task.snapshot.manualResumeGuard = 'review';
+          task.snapshot.contextPersistencePending = true;
+          task.persist();
+          if (!inherited || resumeTask) {
+            try {
+              await task.complete();
+              task.snapshot.contextPersistencePending = undefined;
+              task.snapshot.manualResumeGuard = undefined;
+              task.persist();
+            } catch {
+              Logger.warning('会话历史持久化失败后，任务结束确认待同步，已锁定防重放保护。');
+              task.markContextPersistenceFailed();
+            }
+          } else {
+            task.markContextPersistenceFailed();
+          }
+          const { contextPersistenceFailed: _omitFlag, ...publicResult } = result;
+          return publicResult;
+        }
         if (task.snapshot.state !== 'paused') {
           if (result.taskOutcome === 'completed' || result.taskOutcome === 'cancelled' || task.snapshot.enabled === false) {
             if (!inherited || resumeTask) {
@@ -1077,7 +1107,7 @@ export class AgentSession {
             Logger.warning(`[会话 ${this.key}] 会话历史持久化失败，本次回合按 failed 记录`);
             finishDeferredActivityTurn?.('failed');
             finishDeferredActivityTurn = undefined;
-            return { ...publicResult, taskOutcome: 'failed' };
+            return { ...publicResult, taskOutcome: 'failed', contextPersistenceFailed: true };
           }
           finishDeferredActivityTurn?.('completed');
           finishDeferredActivityTurn = undefined;
@@ -1347,7 +1377,9 @@ export class AgentSession {
           const pending = task.snapshot.pendingInput;
           const stored = this.messages.length ? this.messages : this.lifecycleManager.loadContextForResume();
           const submitted = findSavedCreditInput(stored, pending) >= 0;
-          if (task.snapshot.manualResumeGuard === 'review') return { handled: true, reply: task.pauseMessage };
+          if (task.snapshot.manualResumeGuard === 'review' || task.snapshot.contextPersistencePending) {
+            return { handled: true, reply: task.pauseMessage };
+          }
           if (!submitted && task.snapshot.manualResumeGuard === 'budget') {
             return { handled: true, reply: task.pause(CREDIT_RESUME_INPUT_NOT_FOUND).message };
           }

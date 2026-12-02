@@ -563,6 +563,26 @@ function isPathInsideDir(realDir: string, realTarget: string): boolean {
   return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
+interface ActiveLeaseRecord {
+  instanceId?: string;
+  pid: number;
+  reservedSlots: number;
+  updatedAt: number;
+}
+
+interface ClosedLeaseRecord {
+  instanceId?: string;
+  pid: number;
+  closedAt: number;
+}
+
+interface DirectoryLeaseRegistry {
+  active: Record<string, ActiveLeaseRecord>;
+  closed: Record<string, ClosedLeaseRecord>;
+}
+
+const MAX_CLOSED_LEASE_RECORDS = 200;
+
 /**
  * Bounded, rotating, single-writer local JSONL sink.
  *
@@ -577,6 +597,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private readonly dir: string;
   private readonly fileName: string;
   private readonly filePath: string;
+  private readonly instanceId: string = randomUUID();
   private readonly maxQueueSize: number;
   private readonly maxFileBytes: number;
   private readonly maxRotatedFiles: number;
@@ -590,6 +611,7 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
   private readonly ownClaimSet: Set<string>;
   private readonly queue: string[] = [];
   private drainPromise: Promise<void> | null = null;
+  private closePromise: Promise<void> | null = null;
   private dirReady = false;
   private realDir: string | null = null;
   private dirDev: bigint | null = null;
@@ -733,21 +755,25 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
     this.closed = true;
-    try {
-      await this.flush();
-      if (this.leaseRegistered && this.realDir) {
-        await this.releaseDirectoryLease(this.realDir).catch(() => undefined);
-      }
-    } finally {
-      if (!this.claimReleased) {
-        this.claimReleased = true;
-        for (const key of this.fileClaimKeys) {
-          activeFileClaims.delete(key);
+    this.closePromise = (async () => {
+      try {
+        await this.flush();
+        if (this.leaseRegistered && this.realDir) {
+          await this.releaseDirectoryLease(this.realDir).catch(() => undefined);
+        }
+      } finally {
+        if (!this.claimReleased) {
+          this.claimReleased = true;
+          for (const key of this.fileClaimKeys) {
+            activeFileClaims.delete(key);
+          }
         }
       }
-    }
+    })();
+    return this.closePromise;
   }
 
   private ensureDrain(): void {
@@ -894,47 +920,99 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     }
   }
 
+  private computeLockObservationKey(observed: { lockId?: string; dev: bigint; ino: bigint }): string {
+    if (observed.lockId) {
+      return `id_${createHash('sha256').update(observed.lockId).digest('hex').slice(0, 16)}`;
+    }
+    return `ino_${observed.dev.toString(16)}_${observed.ino.toString(16)}`;
+  }
+
+  private async cleanupStaleReclaimArtifacts(realDir: string): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await fs.promises.readdir(realDir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (!name.startsWith('.activity.lock.claim.')) continue;
+      const target = path.join(realDir, name);
+      try {
+        const info = await this.inspectLockFile(target);
+        if (info.state === 'stale') {
+          await this.unlinkIfExists(target).catch(() => undefined);
+        }
+      } catch {
+        // Ignore foreign/transient lock probe errors during best-effort GC.
+      }
+    }
+  }
+
+  /**
+   * Monotonic-generation stale lock reclamation:
+   * - Never unlinks another process's active claim file in place.
+   * - Uses `.activity.lock.claim.<obsKey>.<gen>` tied strictly to the observed
+   *   dead lock's identity (`lockId` or `dev_ino`), advancing generation only when
+   *   a previous generation's owner is confirmed dead/abandoned.
+   * - Re-verifies `.activity.lock` still holds the exact observed dead lock
+   *   before unlinking it, preventing delayed peers from deleting a newly
+   *   acquired lock.
+   */
   private async tryReclaimStaleLock(
     realDir: string,
     lockPath: string,
     observed: { lockId?: string; dev: bigint; ino: bigint },
-  ): Promise<void> {
-    const reclaimPath = path.join(realDir, '.activity.lock.reclaim');
+    deadline: number,
+  ): Promise<boolean> {
+    const obsKey = this.computeLockObservationKey(observed);
     const reclaimId = randomUUID();
     const payload = JSON.stringify({ pid: process.pid, lockId: reclaimId, ts: Date.now() });
 
-    let acquired = false;
-    for (let attempt = 0; attempt < MAX_LOCK_RECLAIM_GENERATIONS; attempt += 1) {
-      const status = await this.publishLockFileAtomically(reclaimPath, payload);
+    let acquiredPath: string | null = null;
+    const staleGenPaths: string[] = [];
+
+    for (let gen = 0; gen < MAX_LOCK_RECLAIM_GENERATIONS; gen += 1) {
+      if (Date.now() >= deadline) return false;
+      const claimPath = path.join(realDir, `.activity.lock.claim.${obsKey}.${gen}`);
+      const status = await this.publishLockFileAtomically(claimPath, payload);
       if (status === 'acquired') {
-        acquired = true;
+        acquiredPath = claimPath;
         break;
       }
-      const reclaimInfo = await this.inspectLockFile(reclaimPath);
-      if (reclaimInfo.state === 'missing') {
+      const claimInfo = await this.inspectLockFile(claimPath);
+      if (claimInfo.state === 'missing') {
+        // Check again on outer loop with deadline enforcement rather than bypassing backoff.
+        return false;
+      }
+      if (claimInfo.state === 'stale') {
+        // Never unlink the stale claim before winning the next generation;
+        // instead advance monotonically so two peers cannot clobber the same slot.
+        staleGenPaths.push(claimPath);
         continue;
       }
-      if (reclaimInfo.state === 'stale') {
-        // Reclaim holder itself crashed or abandoned an empty reclaim lock.
-        await this.unlinkIfExists(reclaimPath).catch(() => undefined);
-        continue;
-      }
-      // Another live process is actively performing lock reclamation; let it finish.
-      return;
+      // Another live reclaimer holds this generation (or is mid-write); back off.
+      return false;
     }
 
-    if (!acquired) return;
+    if (!acquiredPath) return false;
+    let reclaimed = false;
     try {
       const current = await this.inspectLockFile(lockPath);
-      if (current.state !== 'stale') return;
-      const sameObservedLock = observed.lockId
-        ? current.lockId === observed.lockId
-        : (current.dev === observed.dev && current.ino === observed.ino);
-      if (sameObservedLock) {
-        await this.unlinkIfExists(lockPath);
+      if (current.state === 'stale' && this.computeLockObservationKey(current) === obsKey) {
+        const sameObservedLock = observed.lockId
+          ? current.lockId === observed.lockId
+          : (current.dev === observed.dev && current.ino === observed.ino);
+        if (sameObservedLock) {
+          await this.unlinkIfExists(lockPath);
+          reclaimed = true;
+        }
       }
+      for (const deadGenPath of staleGenPaths) {
+        await this.unlinkIfExists(deadGenPath).catch(() => undefined);
+      }
+      return reclaimed;
     } finally {
-      await this.releaseOwnedLock(reclaimPath, reclaimId).catch(() => undefined);
+      await this.releaseOwnedLock(acquiredPath, reclaimId).catch(() => undefined);
     }
   }
 
@@ -944,51 +1022,75 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
     const deadline = Date.now() + this.lockTimeoutMs;
 
     while (true) {
+      if (Date.now() >= deadline) {
+        throw new UnsafeActivityPathError('Timed out acquiring activity directory coordination lock');
+      }
       const payload = JSON.stringify({ pid: process.pid, lockId, ts: Date.now() });
       const status = await this.publishLockFileAtomically(lockPath, payload);
       if (status === 'acquired') {
         break;
       }
 
+      let shouldSleep = true;
       const inspected = await this.inspectLockFile(lockPath);
       if (inspected.state === 'missing') {
-        continue;
-      }
-      if (inspected.state === 'stale') {
-        await this.tryReclaimStaleLock(realDir, lockPath, inspected);
-        continue;
+        shouldSleep = false;
+      } else if (inspected.state === 'stale') {
+        const reclaimed = await this.tryReclaimStaleLock(realDir, lockPath, inspected, deadline);
+        if (reclaimed) {
+          shouldSleep = false;
+        }
       }
 
       if (Date.now() >= deadline) {
         throw new UnsafeActivityPathError('Timed out acquiring activity directory coordination lock');
       }
-      await new Promise(resolve => setTimeout(resolve, 15 + Math.floor(Math.random() * 20)));
+      if (shouldSleep) {
+        const remaining = Math.max(1, deadline - Date.now());
+        await new Promise(resolve => setTimeout(resolve, Math.min(remaining, 15 + Math.floor(Math.random() * 20))));
+      }
     }
 
     try {
+      await this.cleanupStaleReclaimArtifacts(realDir).catch(() => undefined);
       return await fn();
     } finally {
       await this.releaseOwnedLock(lockPath, lockId);
     }
   }
 
-  private async readLeases(realDir: string): Promise<Record<string, { pid: number; reservedSlots: number; updatedAt: number }>> {
+  private async readLeases(realDir: string): Promise<DirectoryLeaseRegistry> {
     const leasePath = path.join(realDir, '.activity.leases.json');
     try {
       const lst = await this.assertSafeRegularFileIfExists(leasePath, realDir);
-      if (!lst) return {};
+      if (!lst) return { active: {}, closed: {} };
       const raw = await fs.promises.readFile(leasePath, 'utf8');
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { active: {}, closed: {} };
+      }
+      if (
+        ('active' in parsed || 'closed' in parsed)
+        && typeof parsed.active === 'object' && parsed.active && !Array.isArray(parsed.active)
+      ) {
+        return {
+          active: parsed.active as Record<string, ActiveLeaseRecord>,
+          closed: parsed.closed && typeof parsed.closed === 'object' && !Array.isArray(parsed.closed)
+            ? (parsed.closed as Record<string, ClosedLeaseRecord>)
+            : {},
+        };
+      }
+      // Backward compatibility for flat legacy lease maps.
+      return {
+        active: parsed as Record<string, ActiveLeaseRecord>,
+        closed: {},
+      };
     } catch {
-      return {};
+      return { active: {}, closed: {} };
     }
   }
 
-  private async writeLeases(
-    realDir: string,
-    leases: Record<string, { pid: number; reservedSlots: number; updatedAt: number }>,
-  ): Promise<void> {
+  private async writeLeases(realDir: string, leases: DirectoryLeaseRegistry): Promise<void> {
     const leasePath = path.join(realDir, '.activity.leases.json');
     const tmpPath = path.join(realDir, `.activity.leases.${process.pid}.${randomUUID().slice(0, 8)}.tmp`);
     await fs.promises.writeFile(tmpPath, JSON.stringify(leases), { encoding: 'utf8', mode: 0o600 });
@@ -997,10 +1099,24 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
 
   private async releaseDirectoryLease(realDir: string): Promise<void> {
     await this.withDirectoryLock(realDir, async () => {
-      const leases = await this.readLeases(realDir);
-      if (Object.prototype.hasOwnProperty.call(leases, this.fileName)) {
-        delete leases[this.fileName];
-        await this.writeLeases(realDir, leases);
+      const registry = await this.readLeases(realDir);
+      const current = registry.active[this.fileName];
+      const ownedByThisInstance = current && (
+        current.instanceId ? current.instanceId === this.instanceId : current.pid === process.pid
+      );
+      if (ownedByThisInstance) {
+        delete registry.active[this.fileName];
+        registry.closed[this.fileName] = {
+          instanceId: this.instanceId,
+          pid: process.pid,
+          closedAt: Date.now(),
+        };
+        const closedEntries = Object.entries(registry.closed);
+        if (closedEntries.length > MAX_CLOSED_LEASE_RECORDS) {
+          closedEntries.sort((a, b) => (a[1]?.closedAt ?? 0) - (b[1]?.closedAt ?? 0));
+          registry.closed = Object.fromEntries(closedEntries.slice(-MAX_CLOSED_LEASE_RECORDS));
+        }
+        await this.writeLeases(realDir, registry);
       }
       this.leaseRegistered = false;
     });
@@ -1085,8 +1201,18 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         throw new UnsafeActivityPathError(`Activity directory is symlink or non-directory: ${this.dir}`);
       }
     } else {
-      await fs.promises.mkdir(this.dir, { recursive: true, mode: 0o700 });
-      createdDir = true;
+      const parentDir = path.dirname(this.dir);
+      if (parentDir && parentDir !== this.dir) {
+        await fs.promises.mkdir(parentDir, { recursive: true, mode: 0o700 });
+      }
+      try {
+        await fs.promises.mkdir(this.dir, { mode: 0o700 });
+        createdDir = true;
+      } catch (mkdirErr: any) {
+        if (mkdirErr?.code !== 'EEXIST') throw mkdirErr;
+        // Another process created the final directory between lstat and mkdir.
+        createdDir = false;
+      }
       existingStat = await fs.promises.lstat(this.dir, { bigint: true });
       if (existingStat.isSymbolicLink() || !existingStat.isDirectory()) {
         this.disabledReason = 'UNSAFE_DIR';
@@ -1236,44 +1362,69 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
         }
       }
 
-      // 2. Cross-process directory quota reservation & dead-stream maintenance.
+      // 2. Cross-process directory quota reservation, closed-stream & dead-stream maintenance.
       if (this.maxPerProcessFiles !== undefined) {
-        const leases = await this.readLeases(realDir);
-        const liveLeases: Record<string, { pid: number; reservedSlots: number; updatedAt: number }> = {};
+        const registry = await this.readLeases(realDir);
+        const liveActive: Record<string, ActiveLeaseRecord> = {};
         let otherReservedSlots = 0;
         const leasedLiveStreams = new Set<string>();
-        for (const [streamName, info] of Object.entries(leases)) {
+        for (const [streamName, info] of Object.entries(registry.active)) {
           if (streamName === this.fileName) continue;
           if (info && typeof info.pid === 'number' && isProcessAliveSafe(info.pid)) {
             const slots = Math.max(1, Math.floor(Number(info.reservedSlots) || 1));
-            liveLeases[streamName] = { pid: info.pid, reservedSlots: slots, updatedAt: info.updatedAt || Date.now() };
+            liveActive[streamName] = {
+              ...(info.instanceId ? { instanceId: info.instanceId } : {}),
+              pid: info.pid,
+              reservedSlots: slots,
+              updatedAt: info.updatedAt || Date.now(),
+            };
             otherReservedSlots += slots;
             leasedLiveStreams.add(streamName);
           }
         }
 
-        const deadFiles: Array<{ path: string; mtimeMs: number; size: number }> = [];
+        const closedStreams: Record<string, ClosedLeaseRecord> = { ...registry.closed };
+        delete closedStreams[this.fileName];
+
+        const reclaimableFiles: Array<{ path: string; baseStream: string; mtimeMs: number; size: number }> = [];
+        const presentClosedStreams = new Set<string>();
         let unleasedLiveFiles = 0;
+
         for (const name of entries) {
-          const match = /^activity\.pid-(\d+)-[A-Za-z0-9_-]+(?:\.\d+)?\.jsonl$/.exec(name);
-          if (!match) continue;
           if (name === this.fileName || rotatedIndexFromName(this.fileName, name) !== null) continue;
-          const ownerPid = Number.parseInt(match[1], 10);
+          const envMatch = /^activity\.pid-(\d+)-[A-Za-z0-9_-]+(?:\.\d+)?\.jsonl$/.exec(name);
+          const baseMatch = /^(.+?)(?:\.\d+)?\.jsonl$/.exec(name);
+          const baseStream = baseMatch ? `${baseMatch[1]}.jsonl` : name;
+          const isExplicitClosed = Object.prototype.hasOwnProperty.call(closedStreams, baseStream);
+          if (!envMatch && !isExplicitClosed) continue;
+
+          const ownerPid = envMatch ? Number.parseInt(envMatch[1], 10) : (closedStreams[baseStream]?.pid ?? -1);
           const candidate = path.join(realDir, name);
           try {
             const lst = await this.assertSafeRegularFileIfExists(candidate, realDir);
             if (!lst) continue;
-            if (isProcessAliveSafe(ownerPid)) {
-              const baseMatch = /^(activity\.pid-\d+-[A-Za-z0-9_-]+)(?:\.\d+)?\.jsonl$/.exec(name);
-              const baseStream = baseMatch ? `${baseMatch[1]}.jsonl` : name;
-              if (!leasedLiveStreams.has(baseStream)) {
-                unleasedLiveFiles += 1;
+
+            if (leasedLiveStreams.has(baseStream)) {
+              // Actively leased stream: never count twice or prune.
+              continue;
+            }
+
+            if (isExplicitClosed || ownerPid <= 0 || !isProcessAliveSafe(ownerPid)) {
+              // Closed stream (even if host process remains alive) or dead process stream:
+              // eligible for archival pruning so it never blocks new active processes.
+              if (Number(lst.size) > this.maxFileBytes) {
+                await this.unlinkIfExists(candidate).catch(() => undefined);
+              } else {
+                reclaimableFiles.push({
+                  path: candidate,
+                  baseStream,
+                  mtimeMs: Number(lst.mtimeMs),
+                  size: Number(lst.size),
+                });
+                if (isExplicitClosed) presentClosedStreams.add(baseStream);
               }
-            } else if (Number(lst.size) > this.maxFileBytes) {
-              // Enforce lowered maxFileBytes on retained dead-process files too.
-              await this.unlinkIfExists(candidate).catch(() => undefined);
             } else {
-              deadFiles.push({ path: candidate, mtimeMs: Number(lst.mtimeMs), size: Number(lst.size) });
+              unleasedLiveFiles += 1;
             }
           } catch {
             // Skip unsafe entries.
@@ -1282,33 +1433,42 @@ export class BoundedJsonlActivitySink implements SessionActivitySink {
 
         const myBudget = this.maxRotatedFiles + 1;
         const otherLiveTotal = otherReservedSlots + unleasedLiveFiles;
-        const allowedDead = Math.max(0, this.maxPerProcessFiles - myBudget - otherLiveTotal);
-        if (deadFiles.length > allowedDead) {
-          deadFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
-          const toDelete = deadFiles.slice(0, deadFiles.length - allowedDead);
+        const allowedHistorical = Math.max(0, this.maxPerProcessFiles - myBudget - otherLiveTotal);
+        if (reclaimableFiles.length > allowedHistorical) {
+          reclaimableFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+          const toDelete = reclaimableFiles.slice(0, reclaimableFiles.length - allowedHistorical);
           for (const item of toDelete) {
             await this.unlinkIfExists(item.path).catch(() => undefined);
           }
-          deadFiles.splice(0, toDelete.length);
+          reclaimableFiles.splice(0, toDelete.length);
         }
 
-        // Repair any torn trailing line on dead-process files we choose to retain.
-        for (const kept of deadFiles) {
+        presentClosedStreams.clear();
+        for (const kept of reclaimableFiles) {
           await this.repairFileTailIfNeeded(kept.path, realDir).catch(() => undefined);
+          if (Object.prototype.hasOwnProperty.call(closedStreams, kept.baseStream)) {
+            presentClosedStreams.add(kept.baseStream);
+          }
+        }
+
+        const nextClosed: Record<string, ClosedLeaseRecord> = {};
+        for (const streamName of presentClosedStreams) {
+          nextClosed[streamName] = closedStreams[streamName];
         }
 
         if (otherLiveTotal + myBudget > this.maxPerProcessFiles) {
-          await this.writeLeases(realDir, liveLeases).catch(() => undefined);
+          await this.writeLeases(realDir, { active: liveActive, closed: nextClosed }).catch(() => undefined);
           this.quotaExhaustedUntil = Date.now() + this.quotaRetryMs;
           throw new ActivityQuotaExhaustedError('Activity directory quota exhausted by active processes');
         }
 
-        liveLeases[this.fileName] = {
+        liveActive[this.fileName] = {
+          instanceId: this.instanceId,
           pid: process.pid,
           reservedSlots: myBudget,
           updatedAt: Date.now(),
         };
-        await this.writeLeases(realDir, liveLeases);
+        await this.writeLeases(realDir, { active: liveActive, closed: nextClosed });
         this.leaseRegistered = true;
       }
     };
