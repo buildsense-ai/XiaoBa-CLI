@@ -93,6 +93,7 @@ import {
   resolveCheckpointSummaryThresholds,
 } from './checkpoint-candidate';
 import type { SessionRuntimeLogEvent, TurnErrorPayload } from '../utils/session-log-schema';
+import type { SessionActivitySink } from '../observability/session-activity';
 
 export type { RuntimeFeedbackInput, RuntimeFeedbackOptions } from './runtime-feedback-inbox';
 
@@ -147,6 +148,8 @@ export interface AgentServices {
   skillManager: SkillManager;
   /** Optional so tests and embedded legacy runtimes keep their existing path. */
   turnSkillSnapshotStore?: TurnSkillSnapshotStore;
+  /** Optional opt-in metadata-only activity sink (main turns only). */
+  activitySink?: SessionActivitySink;
 }
 
 export type SystemPromptProvider = () => Promise<string> | string;
@@ -217,6 +220,8 @@ export interface HandleMessageOptions {
   /** Pulls explicit supplemental text admitted into this run by its channel. */
   taskFollowupProvider?: TaskFollowupProvider;
   transcriptInputIds?: string[];
+  /** Optional frozen attribution scope ID for structured activity telemetry. */
+  activityScopeId?: string;
 }
 
 export interface HandleRuntimeObservationOptions extends HandleMessageOptions {
@@ -860,6 +865,7 @@ export class AgentSession {
       let pendingUserInputProvider: PendingUserInputProvider | undefined;
       let taskFollowupProvider: TaskFollowupProvider | undefined;
       let transcriptInputIds: string[] | undefined;
+      let activityScopeId: string | undefined;
 
       if (callbacksOrOptions) {
         if (
@@ -882,6 +888,7 @@ export class AgentSession {
           || 'pendingUserInputProvider' in callbacksOrOptions
           || 'taskFollowupProvider' in callbacksOrOptions
           || 'transcriptInputIds' in callbacksOrOptions
+          || 'activityScopeId' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
           const opts = callbacksOrOptions as HandleMessageOptions;
@@ -907,6 +914,7 @@ export class AgentSession {
           pendingUserInputProvider = this.creditTask?.snapshot.enabled === true ? undefined : opts.pendingUserInputProvider;
           taskFollowupProvider = opts.taskFollowupProvider;
           transcriptInputIds = opts.transcriptInputIds;
+          activityScopeId = opts.activityScopeId;
         } else {
           // 旧签名 SessionCallbacks
           callbacks = callbacksOrOptions as SessionCallbacks;
@@ -1043,6 +1051,7 @@ export class AgentSession {
           taskFollowupProvider,
           abortSignal: this.activeAbortController.signal,
           shouldContinue: () => !this.interruptRequested,
+          activityScopeId,
         });
         if (this.interruptRequested || this.activeAbortController.signal.aborted) {
           Logger.info(`[会话 ${this.key}] 当前请求已取消，忽略模型在中断后的返回`);

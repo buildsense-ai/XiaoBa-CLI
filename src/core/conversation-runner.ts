@@ -56,6 +56,10 @@ import { formatProviderErrorForLog } from '../utils/provider-error-log-sanitizer
 import { renderRequiredDefaultPromptFile } from '../utils/prompt-template';
 import { PromptTraceLogger } from '../utils/prompt-trace-logger';
 import { CacheTraceObserver, type CacheTraceSink } from '../observability/cache-trace';
+import type {
+  SessionActivityToolOutcome,
+  TurnActivityObserver,
+} from '../observability/session-activity';
 import { PathResolver } from '../utils/path-resolver';
 import {
   restoreProviderReplayToolCalls,
@@ -264,6 +268,12 @@ export interface RunnerOptions {
   /** Best-effort observer. Its result never participates in reply control flow. */
   cacheTraceSink?: CacheTraceSink;
   /**
+   * Main-Agent-only opt-in structured activity observer.
+   * Autonomous branch and subagent runners omit this so activity stays scoped
+   * to the primary turn.
+   */
+  activityObserver?: TurnActivityObserver;
+  /**
    * Execute multiple tool calls emitted in one assistant turn concurrently
    * instead of serially. Opt-in for autonomous branches whose tools are
    * read-only and independent; results are mapped back to their tool_use ids
@@ -340,6 +350,7 @@ export class ConversationRunner {
   private readonly onTranscript?: (event: SessionTranscriptEvent) => { event_id: string; timestamp: string } | void;
   private promptTraceLogger: PromptTraceLogger;
   private cacheTraceSink?: CacheTraceSink;
+  private readonly activityObserver?: TurnActivityObserver;
   private syntheticObservationProvider?: SyntheticObservationProvider;
   private runtimeTransientProvider?: RuntimeTransientProvider;
   private episodeId?: string;
@@ -394,6 +405,7 @@ export class ConversationRunner {
     this.suppressFinalResponse = options?.suppressFinalResponse === true;
     this.parallelToolExecution = options?.parallelToolExecution === true;
     this.metrics = options?.metrics ?? new MetricsCollector();
+    this.activityObserver = options?.activityObserver;
 
     this.maxPromptTokens = this.resolvePromptBudget(options?.maxContextTokens);
     this.sessionLabel = this.toolExecutionContext?.sessionId
@@ -2277,10 +2289,40 @@ export class ConversationRunner {
     callbacks?.onToolStart?.(toolName, toolUseId, toolInput);
     Logger.info(`[${this.sessionLabel}Turn ${turns}] 执行工具: ${toolName} | 参数: ${ConversationRunner.truncateForLog(toolCall.function.arguments, 500)}`);
     const toolStart = Date.now();
-    const result = await this.executeToolWithRetry(
-      toolCall, messages, this.toolExecutionContext || {}, turns,
-    );
+    const activityToolUseId = toolUseId || `call_${turns}_${toolStart}`;
+    this.emitActivityToolStart(activityToolUseId, toolName);
+    let result: ToolResult;
+    try {
+      result = await this.executeToolWithRetry(
+        toolCall, messages, this.toolExecutionContext || {}, turns,
+      );
+    } catch (error) {
+      const isAbort = Boolean(
+        this.toolExecutionContext?.abortSignal?.aborted
+        || this.shouldContinue?.() === false
+        || (error instanceof Error && error.name === 'AbortError'),
+      );
+      this.emitActivityToolEnd(
+        activityToolUseId,
+        toolName,
+        isAbort ? 'aborted' : 'error',
+        Date.now() - toolStart,
+      );
+      throw error;
+    }
     const toolDuration = Date.now() - toolStart;
+    const toolOutcome: SessionActivityToolOutcome = result.ok === true && !result.errorCode
+      ? 'ok'
+      : (this.toolExecutionContext?.abortSignal?.aborted || this.shouldContinue?.() === false)
+        ? 'aborted'
+        : 'error';
+    this.emitActivityToolEnd(
+      activityToolUseId,
+      toolName,
+      toolOutcome,
+      toolDuration,
+      toolOutcome === 'ok' ? undefined : result.errorCode,
+    );
     if (this.onTranscript) this.runObservation(() => {
       const transcriptResult = sessionToolTranscriptContent(result.content);
       this.observeTranscript({ type: 'tool_finished', call_id: toolUseId, name: toolName,
@@ -2347,5 +2389,29 @@ export class ConversationRunner {
     }
 
     return lastResult;
+  }
+
+  private emitActivityToolStart(toolUseId: string, toolName: string): void {
+    if (!this.activityObserver) return;
+    try {
+      this.activityObserver.onToolStart(toolUseId, toolName);
+    } catch {
+      // Best-effort observer: never alter tool execution control flow.
+    }
+  }
+
+  private emitActivityToolEnd(
+    toolUseId: string,
+    toolName: string,
+    outcome: SessionActivityToolOutcome,
+    durationMs: number,
+    errorCode?: string,
+  ): void {
+    if (!this.activityObserver) return;
+    try {
+      this.activityObserver.onToolEnd(toolUseId, toolName, outcome, durationMs, errorCode);
+    } catch {
+      // Best-effort observer: never alter tool execution control flow.
+    }
   }
 }

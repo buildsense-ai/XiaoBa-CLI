@@ -60,6 +60,13 @@ import type { CheckpointCompactionCoordinator } from './checkpoint-compaction';
 import type { MemoryBranchBudget } from './branch-budget';
 import type { MemoryBranchKind } from './branch-agent-config';
 import type { MemoryBranchActivationContext } from './sidecar-memory-branch';
+import {
+  getOrCreateActivityRecorder,
+  resolveEnvActivitySink,
+  type SessionActivitySink,
+  type TurnActivityHandle,
+  type TurnActivityObserver,
+} from '../observability/session-activity';
 
 export const DEFAULT_MEMORY_BRANCH_REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 const MEMORY_BRANCH_FINISH_GRACE_MS = 2 * 60_000;
@@ -177,6 +184,8 @@ export interface AgentTurnServices {
   toolManager: ToolManager;
   skillManager: SkillManager;
   turnSkillSnapshotStore?: TurnSkillSnapshotStore;
+  /** Optional opt-in structured activity sink (main turn only). */
+  activitySink?: SessionActivitySink;
 }
 
 export interface MemoryBranchRuntime {
@@ -233,6 +242,8 @@ export interface RunAgentTurnParams {
   taskFollowupProvider?: TaskFollowupProvider;
   abortSignal?: AbortSignal;
   shouldContinue: () => boolean;
+  /** Optional frozen attribution scope ID for structured activity telemetry. */
+  activityScopeId?: string;
 }
 
 export interface RunAgentTurnResult {
@@ -340,6 +351,20 @@ export class AgentTurnController {
       turnStartedAt,
     });
     const episodeId = this.createEpisodeId(turnNumber);
+    const activitySink = this.options.services.activitySink ?? resolveEnvActivitySink();
+    let activityTurn: TurnActivityHandle | undefined;
+    if (activitySink) {
+      try {
+        activityTurn = getOrCreateActivityRecorder(activitySink).beginTurn({
+          sessionKey: this.options.sessionKey,
+          turnId: episodeId,
+          runtimeObservationSource: params.runtimeObservationSource,
+          scopeId: params.activityScopeId,
+        });
+      } catch {
+        activityTurn = undefined;
+      }
+    }
     let turnSkills: Awaited<ReturnType<AgentTurnController['prepareTurnSkills']>> | undefined;
     const turnMemory: TurnMemory = { carryover: null, current: null, preserveOnStop: false };
     this.activeTurnMemory = turnMemory;
@@ -451,6 +476,7 @@ export class AgentTurnController {
         skillManager: turnSkills.skillManager,
         turnSkillSnapshot: turnSkills.snapshotLease,
         onTranscript: event => this.options.turnLogRecorder.recordEvent(episodeId, event),
+        activityObserver: activityTurn?.observer,
       });
 
       let result;
@@ -550,6 +576,13 @@ export class AgentTurnController {
         type: 'run_finished', status: outcome,
         ...(errorName && { error_name: errorName }),
       });
+      if (activityTurn) {
+        try {
+          activityTurn.finishTurn(outcome, Date.now() - turnStartedAt);
+        } catch {
+          // Best-effort observer: never disrupt turn teardown.
+        }
+      }
       if (turnSkills?.snapshotLease) {
         try {
           await turnSkills.snapshotLease.release();
@@ -644,6 +677,7 @@ export class AgentTurnController {
     skillManager: SkillManager;
     turnSkillSnapshot?: TurnSkillSnapshotLease;
     onTranscript?: (event: SessionTranscriptEvent) => void;
+    activityObserver?: TurnActivityObserver;
   }): ConversationRunner {
     const surface = resolveSessionSurface(this.options.sessionKey, this.options.sessionType);
     return new ConversationRunner(
@@ -654,6 +688,7 @@ export class AgentTurnController {
         pendingUserInputProvider: options.pendingUserInputProvider,
         taskFollowupProvider: options.taskFollowupProvider,
         onTranscript: options.onTranscript,
+        activityObserver: options.activityObserver,
         syntheticObservationProvider: options.syntheticObservationProvider,
         episodeId: options.episodeId,
         maxContextTokens: this.options.maxPromptTokens,
