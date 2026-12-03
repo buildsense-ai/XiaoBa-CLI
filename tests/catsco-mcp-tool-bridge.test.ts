@@ -772,6 +772,42 @@ describe('CatsCo MCP 工具桥', () => {
     assert.deepStrictEqual(executedArgs, [{ run_id: 'r1' }]);
   });
 
+  // 算力工具是系统工具（不产生 run），但回执要靠 bot_uid 投给发起报价的 bot，
+  // 否则平台只能推给用户账号的网页连接，bot 永远收不到任务结束。
+  test('算力工具：随参数上报 bot_uid（回执投给发起报价的 bot）', async () => {
+    const executed: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const { bridge, manager } = createHarness({
+      listTools: () => [toolInfo('catsco_compute')],
+      resolveBotUid: () => 982,
+      callTool: (name, args) => {
+        executed.push({ name, args });
+        return { isError: false, contentText: 'ok', structured: { skus: [] } };
+      },
+    });
+    await bridge.refresh();
+    const tool = manager.getTool('catsco_compute');
+    assert.ok(tool);
+    await tool.execute({ action: 'catalog' }, context);
+    assert.deepStrictEqual(executed, [{ name: 'catsco_compute', args: { action: 'catalog', bot_uid: 982 } }]);
+  });
+
+  test('算力工具：拿不到 bot 身份时保持账号级调用（不带字段）', async () => {
+    const executed: Array<Record<string, unknown>> = [];
+    const { bridge, manager } = createHarness({
+      listTools: () => [toolInfo('catsco_compute')],
+      resolveBotUid: () => undefined,
+      callTool: (_name, args) => {
+        executed.push(args);
+        return { isError: false, contentText: 'ok', structured: { skus: [] } };
+      },
+    });
+    await bridge.refresh();
+    const tool = manager.getTool('catsco_compute');
+    assert.ok(tool);
+    await tool.execute({ action: 'catalog' }, context);
+    assert.deepStrictEqual(executed, [{ action: 'catalog' }]);
+  });
+
   test('bot 身份：显式传入的 bot_uid 不被覆盖', async () => {
     const executedArgs: Array<Record<string, unknown>> = [];
     const { bridge, manager } = createHarness({
@@ -1163,7 +1199,8 @@ describe('CatsCo 回复归属（群会话）', () => {
         resolveBotUid: () => 1619,
         callTool: (toolName, input) => {
           assert.equal(toolName, name);
-          assert.deepEqual(input, args);
+          // 算力工具额外带上 bot_uid：任务结束回执要投给发起报价的 bot。
+          assert.deepEqual(input, { ...args, bot_uid: 1619 });
           return { isError: false, contentText: text };
         },
       });

@@ -439,6 +439,28 @@ export class CatsCoMcpToolBridge {
   }
 
   /**
+   * 给平台算力工具补上 bot_uid。
+   *
+   * 算力工具是「系统工具」，不走 Agent 调用那条注入路径；但任务结束回执要投给
+   * **发起报价的 bot**，而 MCP 调用用的是用户账号的 token——不显式上报 bot
+   * 身份，平台只能把回执推给用户的网页连接，bot 进程永远收不到，用户就得自己
+   * 跑去问「任务怎么样了」。所以只对 COMPUTE_TOOLS 补这一个字段。
+   */
+  private withComputeBotUid(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+    if (!COMPUTE_TOOLS.has(toolName)) return args;
+    if (!this.resolveBotUid) return args;
+    if (args.bot_uid !== undefined) return args;
+    let botUid: number | undefined;
+    try {
+      botUid = this.resolveBotUid();
+    } catch {
+      return args;
+    }
+    if (typeof botUid !== 'number' || !Number.isFinite(botUid) || botUid <= 0) return args;
+    return { ...args, bot_uid: botUid };
+  }
+
+  /**
    * 给远端 Agent 工具补上 bot_uid（设计 P1b）：
    * 只对本桥接前缀的「调用类」工具注入（run_status 查询不需要，也不该多传字段）；
    * 调用方显式带了 bot_uid 则不覆盖；拿不到 bot 身份则保持账号级调用（兼容旧服务端）。
@@ -502,7 +524,11 @@ export class CatsCoMcpToolBridge {
       // 返问续聊：上一轮以 awaiting_input 收尾、用户又刚补充了一句时，模型这一轮很可能
       // 忘了带 session_id —— 由桥补上（模型没有感知也没关系），而不是靠提示词求它记住。
       const resumeKey = this.resumeKey(toolName, route);
-      const callArgs = this.withResumeSession(toolName, this.withBotIdentity(toolName, args), resumeKey);
+      const callArgs = this.withResumeSession(
+        toolName,
+        this.withComputeBotUid(toolName, this.withBotIdentity(toolName, args)),
+        resumeKey,
+      );
       const first = await client.callTool(toolName, callArgs);
       if (first.isError) {
         // 服务端 isError 文本有两种形态：裸码（如 unauthorized）或「码: 说明」
