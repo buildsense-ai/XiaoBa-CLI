@@ -25,7 +25,9 @@ const {
 } = require('../src/core/watch-branch-session') as typeof import('../src/core/watch-branch-session');
 const {
   WatchBranchManager,
+  computeWatchPathsFingerprintAsync,
 } = require('../src/core/watch-branch-manager') as typeof import('../src/core/watch-branch-manager');
+const { classifyLocalToolRisk } = require('../src/tools/local-tool-risk') as typeof import('../src/tools/local-tool-risk');
 const { WakeupStore, validateCatsCoWakeupRoute } = require('../src/catscompany/wakeup-store') as typeof import('../src/catscompany/wakeup-store');
 const { WakeupDispatcher } = require('../src/catscompany/wakeup-dispatcher') as typeof import('../src/catscompany/wakeup-dispatcher');
 const { CatsCompanyBot } = require('../src/catscompany') as typeof import('../src/catscompany');
@@ -980,4 +982,269 @@ test('CatsCompanyBot initializes WatchBranchManager without HTTP port, handles o
   assert.equal(bot.getWatchBranchManager().getStore().get('wb-bot-clear')?.status, 'stopped');
   assert.equal(bot.getWatchBranchManager().getStore().get('wb-bot-clear')?.stopReason, 'clear_session');
   assert.equal(bot.getWakeupStore().isBindingRevoked('wb:wb-bot-clear'), true);
+});
+
+test('PR #688 review regressions: concurrency semaphore & same-branch exclusion (Important 1) + non-blocking async IO (Important 2)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-m-imp12-');
+  const dataDir = path.join(dir, 'hpc-output');
+  fs.mkdirSync(dataDir, { recursive: true });
+  // Create 40 files x 64KB so watch_grep and fingerprint scan perform real multi-file async IO.
+  const payload = 'normal line\n'.repeat(5000);
+  for (let i = 0; i < 40; i += 1) {
+    fs.writeFileSync(path.join(dataDir, `chunk-${String(i).padStart(2, '0')}.log`), i === 39 ? `${payload}\nTARGET_HIT_TOKEN\n` : payload, 'utf-8');
+  }
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+
+  let activePasses = 0;
+  let peakConcurrentPasses = 0;
+  let totalPassesStarted = 0;
+  const activePerBranch = new Map<string, number>();
+  let peakConcurrentSameBranch = 0;
+
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    maxConcurrentPasses: 2,
+    logEnabled: false,
+    passExecutor: async (rec) => {
+      totalPassesStarted += 1;
+      activePasses += 1;
+      peakConcurrentPasses = Math.max(peakConcurrentPasses, activePasses);
+      const curSame = (activePerBranch.get(rec.branchId) ?? 0) + 1;
+      activePerBranch.set(rec.branchId, curSame);
+      peakConcurrentSameBranch = Math.max(peakConcurrentSameBranch, curSame);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      activePasses -= 1;
+      activePerBranch.set(rec.branchId, (activePerBranch.get(rec.branchId) ?? 1) - 1);
+      return { kind: 'sleep', nextCheckMs: 60_000, memo: 'ok', statusSummary: 'ok' };
+    },
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  // Create 5 branches with watchPaths so executeBranchCheck runs async fingerprint + store.mutate before passExecutor.
+  for (let i = 1; i <= 5; i += 1) {
+    const res = await manager.startOrUpdateBranch(
+      { sessionKey: 'cc_group:grp_conc', topic: 'grp_conc', workingDirectory: dir },
+      { branchId: `wb-c-${i}`, goal: `watch ${i}`, watchPaths: [dataDir] },
+    );
+    assert.equal(res.ok, true);
+  }
+
+  // Enqueue all 5 branches in the same tick (plus duplicate enqueue for wb-c-1).
+  const mgrAny = manager as any;
+  for (let i = 1; i <= 5; i += 1) {
+    mgrAny.enqueueBranchForExecution(`wb-c-${i}`);
+  }
+  mgrAny.enqueueBranchForExecution('wb-c-1');
+  mgrAny.enqueueBranchForExecution('wb-c-1');
+
+  await waitUntil(() => totalPassesStarted === 5 && activePasses === 0, 5000);
+  assert.equal(peakConcurrentPasses <= 2, true, `expected peakConcurrentPasses <= 2, got ${peakConcurrentPasses}`);
+  assert.equal(peakConcurrentSameBranch, 1, `expected peakConcurrentSameBranch === 1, got ${peakConcurrentSameBranch}`);
+  assert.equal(wbStore.get('wb-c-1')?.checkCount, 1);
+
+  // Concurrent runCheckNow calls on the same branch also deduplicate without overlapping.
+  // Modify dataDir first so zero-token fingerprint skip does not bypass the check pass.
+  fs.writeFileSync(path.join(dataDir, 'trigger-check2.log'), 'updated\n', 'utf-8');
+  const beforeCalls = totalPassesStarted;
+  await Promise.all([manager.runCheckNow('wb-c-2'), manager.runCheckNow('wb-c-2')]);
+  assert.equal(totalPassesStarted - beforeCalls, 1);
+  assert.equal(peakConcurrentSameBranch, 1);
+
+  // Important 2: verify async fingerprint & watch_grep yield to event loop (non-blocking).
+  let fpTicks = 0;
+  let fpDone = false;
+  const countFpTicks = () => {
+    if (fpDone) return;
+    fpTicks += 1;
+    setImmediate(countFpTicks);
+  };
+  setImmediate(countFpTicks);
+  const fp = await computeWatchPathsFingerprintAsync(dir, [dataDir]);
+  fpDone = true;
+  assert.ok(fp);
+  assert.ok(fpTicks > 0, `expected event loop ticks > 0 during async fingerprint, got ${fpTicks}`);
+
+  let grepTicks = 0;
+  let grepDone = false;
+  const countGrepTicks = () => {
+    if (grepDone) return;
+    grepTicks += 1;
+    setImmediate(countGrepTicks);
+  };
+  let grepResultText = '';
+  const grepAi = createScriptedAiService([
+    () => ({
+      content: '',
+      toolCalls: [tc('g1', 'watch_grep', { path: dataDir, query: 'TARGET_HIT_TOKEN' })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      const toolMsg = messages.find((m: any) => m.role === 'tool' && m.name === 'watch_grep');
+      grepResultText = String(toolMsg?.content || '');
+      return {
+        content: '',
+        toolCalls: [tc('g2', 'branch_sleep', { memo: 'found', status_summary: 'ok' })],
+        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+      };
+    },
+  ]);
+  const grepSession = new WatchBranchSession({
+    record: wbStore.get('wb-c-1')!,
+    aiService: grepAi,
+    logEnabled: false,
+  });
+  setImmediate(countGrepTicks);
+  const grepDecision = await grepSession.runPass();
+  grepDone = true;
+  assert.ok(grepDecision && grepDecision.kind === 'sleep');
+  assert.ok(grepResultText.includes('chunk-39.log') && grepResultText.includes('TARGET_HIT_TOKEN'));
+  assert.ok(grepTicks > 0, `expected event loop ticks > 0 during async watch_grep, got ${grepTicks}`);
+});
+
+test('PR #688 review regressions: watch_paths CLI risk parity (Important 3), path diagnostics (Minor 1), max_checks update semantics (Minor 2), and self-healing cancel outbox (Minor 3)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-m-imp3-');
+  const workDir = path.join(dir, 'workspace');
+  const outsideDir = path.join(dir, 'outside-private');
+  fs.mkdirSync(workDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // Important 3: start_watch_branch watch_paths risk classification matches read_file on CLI/strict,
+  // while remaining frictionless on CatsCo surface.
+  const cliCtx: import('../src/types/tool').ToolExecutionContext = {
+    workingDirectory: workDir,
+    workspaceRoot: workDir,
+    conversationHistory: [],
+    surface: 'cli',
+    permissionProfile: 'strict',
+  };
+  assert.deepEqual(
+    { ...classifyLocalToolRisk('start_watch_branch', { goal: 'watch local' }, cliCtx), reason: '' },
+    { requiresConfirmation: false, risk: 'low', reason: '' },
+  );
+  assert.deepEqual(
+    { ...classifyLocalToolRisk('start_watch_branch', { goal: 'watch sub', watch_paths: ['.'] }, cliCtx), reason: '' },
+    { requiresConfirmation: false, risk: 'low', reason: '' },
+  );
+  const outsideDecision = classifyLocalToolRisk('start_watch_branch', { goal: 'watch out', watch_paths: [outsideDir] }, cliCtx);
+  assert.equal(outsideDecision.requiresConfirmation, true);
+  assert.equal(outsideDecision.risk, 'medium');
+  const sensitiveDecision = classifyLocalToolRisk('start_watch_branch', { goal: 'watch env', watch_paths: [path.join(workDir, '.env')] }, cliCtx);
+  assert.equal(sensitiveDecision.requiresConfirmation, true);
+  assert.equal(sensitiveDecision.risk, 'high');
+  const catscoDecision = classifyLocalToolRisk(
+    'start_watch_branch',
+    { goal: 'watch out on catsco', watch_paths: [outsideDir] },
+    { ...cliCtx, surface: 'catscompany' },
+  );
+  assert.equal(catscoDecision.requiresConfirmation, false);
+  assert.equal(catscoDecision.risk, 'low');
+
+  // Minor 1 & Minor 2: diagnostics for missing/excluded watch_paths & max_checks update behavior.
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+    passExecutor: async (rec) => {
+      if (rec.branchId === 'wb-cancel-heal') {
+        return {
+          kind: 'notify',
+          urgency: 'urgent',
+          summary: 'urgent during non-stop abort',
+          keepWatching: false,
+          nextCheckMs: 60_000,
+          memo: 'urgent',
+        };
+      }
+      return { kind: 'sleep', nextCheckMs: 60_000, memo: 'tick', statusSummary: 'tick' };
+    },
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  const sessionKey = 'cc_group:grp_m123';
+  const toolManager = new ToolManager(workDir, {
+    sessionId: sessionKey,
+    surface: 'catscompany',
+    watchBranchRuntime: {
+      startOrUpdate: (input, wd) => manager.startOrUpdateBranch(
+        { sessionKey, topic: 'grp_m123', workingDirectory: wd || workDir },
+        input,
+      ),
+      list: (inc) => manager.listBranches(sessionKey, inc),
+      stop: (id, reason) => manager.stopBranch(sessionKey, id, reason),
+      stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
+      beginParentTurn: () => manager.beginParentTurn(sessionKey),
+      endParentTurn: () => manager.endParentTurn(sessionKey),
+      drainObservations: () => manager.drainSessionObservations(sessionKey),
+      acknowledgeObservations: (ids) => manager.acknowledgeDeliveredObservations(sessionKey, ids),
+      flushUnconsumedObservations: (opts) => manager.flushUnconsumedObservationsForSession(sessionKey, opts),
+    },
+  });
+
+  const missingPath = path.join(dir, 'does-not-exist-yet');
+  const excludedPath = path.join(workDir, 'tmp', 'downloads');
+  const createRes = await toolManager.executeTool(
+    tc('m1', 'start_watch_branch', {
+      branch_id: 'wb-diag',
+      goal: 'check diagnostics',
+      max_checks: 50,
+      watch_paths: [outsideDir, missingPath, excludedPath],
+    }),
+  );
+  assert.equal(createRes.ok, true);
+  assert.ok(String(createRes.content).includes('监控路径（已就绪）'));
+  assert.ok(String(createRes.content).includes('当前在宿主机不存在') && String(createRes.content).includes('does-not-exist-yet'));
+  assert.ok(String(createRes.content).includes('命中安全/附件缓存排除规则'));
+  assert.equal(wbStore.get('wb-diag')?.maxChecks, 50);
+
+  // Minor 2a: updating without max_checks preserves existing maxChecks=50 (does NOT reset to 120).
+  const keepMaxRes = await toolManager.executeTool(
+    tc('m2a', 'start_watch_branch', { branch_id: 'wb-diag', goal: 'refined goal' }),
+  );
+  assert.equal(keepMaxRes.ok, true);
+  assert.equal(wbStore.get('wb-diag')?.maxChecks, 50);
+
+  // Minor 2b: lowering max_checks above checkCount succeeds cleanly (50 -> 10).
+  const lowerMaxRes = await toolManager.executeTool(
+    tc('m2b', 'start_watch_branch', { branch_id: 'wb-diag', goal: 'lowered cap', max_checks: 10 }),
+  );
+  assert.equal(lowerMaxRes.ok, true);
+  assert.equal(wbStore.get('wb-diag')?.maxChecks, 10);
+
+  // Minor 2c: lowering max_checks below checkCount clamps to checkCount+1 AND explains in tool output.
+  await manager.runCheckNow('wb-diag');
+  fs.writeFileSync(path.join(outsideDir, 'bump-fp.txt'), 'v2\n', 'utf-8');
+  await manager.runCheckNow('wb-diag');
+  assert.equal(wbStore.get('wb-diag')?.checkCount, 2);
+  const clampMaxRes = await toolManager.executeTool(
+    tc('m2c', 'start_watch_branch', { branch_id: 'wb-diag', goal: 'below count', max_checks: 1 }),
+  );
+  assert.equal(clampMaxRes.ok, true);
+  assert.equal(wbStore.get('wb-diag')?.maxChecks, 3);
+  assert.ok(String(clampMaxRes.content).includes('已自动调整为 3'));
+
+  // Minor 3: non-/stop turn cancel (stoppedOrCleared=true without revoking branch) self-heals outbox delivery!
+  manager.beginParentTurn(sessionKey);
+  await manager.startOrUpdateBranch(
+    { sessionKey, topic: 'grp_m123', workingDirectory: workDir },
+    { branchId: 'wb-cancel-heal', goal: 'self-heal urgent outbox' },
+  );
+  await manager.runCheckNow('wb-cancel-heal');
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-cancel-heal').pending, 0);
+  manager.endParentTurn(sessionKey);
+  await manager.flushUnconsumedObservationsForSession(sessionKey, { stoppedOrCleared: true });
+  // Self-healing retry timer delivers the pending notification to WakeupStore without requiring restart!
+  await waitUntil(() => wakeupStore.getBindingCounts('wb:wb-cancel-heal').pending === 1, 3000);
+  assert.equal(wbStore.get('wb-cancel-heal')?.status, 'completed');
+  assert.equal(wbStore.get('wb-cancel-heal')?.pendingNotification, undefined);
 });

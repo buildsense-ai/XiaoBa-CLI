@@ -18,7 +18,13 @@ import {
   WatchBranchStore,
   WatchBranchUrgency,
 } from './watch-branch-store';
-import { WatchBranchPassDecision, WatchBranchSession, WatchReadScope } from './watch-branch-session';
+import {
+  inspectWatchPaths,
+  WatchBranchPassDecision,
+  WatchBranchSession,
+  WatchPathDiagnostics,
+  WatchReadScope,
+} from './watch-branch-session';
 
 export interface WatchBranchWakeupBindingResult {
   ok: boolean;
@@ -118,24 +124,36 @@ const BASE_QUEUE_FULL_RETRY_MS = 5_000;
 const MAX_QUEUE_FULL_RETRY_MS = 60_000;
 const FINGERPRINT_MAX_DEPTH = 3;
 const FINGERPRINT_MAX_ENTRIES = 500;
+const FINGERPRINT_DEFAULT_DEADLINE_MS = 10_000;
 
-function computeWatchPathsFingerprint(workingDirectory: string, watchPaths: readonly string[]): string | null {
+export async function computeWatchPathsFingerprintAsync(
+  workingDirectory: string,
+  watchPaths: readonly string[],
+  options?: { signal?: AbortSignal; deadlineMs?: number },
+): Promise<string | null> {
   if (watchPaths.length === 0) return null;
   const scope = new WatchReadScope(workingDirectory, watchPaths);
+  const signal = options?.signal;
+  const deadlineAt = Date.now() + (options?.deadlineMs ?? FINGERPRINT_DEFAULT_DEADLINE_MS);
   const lines: string[] = [];
   let count = 0;
+  let abortedOrTimedOut = false;
 
-  const visit = (target: string, rootLabel: string, depth: number) => {
-    if (count >= FINGERPRINT_MAX_ENTRIES || depth > FINGERPRINT_MAX_DEPTH) return;
+  const visit = async (target: string, rootLabel: string, depth: number): Promise<void> => {
+    if (abortedOrTimedOut || count >= FINGERPRINT_MAX_ENTRIES || depth > FINGERPRINT_MAX_DEPTH) return;
+    if (signal?.aborted || Date.now() > deadlineAt) {
+      abortedOrTimedOut = true;
+      return;
+    }
     let stat: fs.Stats;
     try {
-      stat = fs.lstatSync(target);
+      stat = await fs.promises.lstat(target);
     } catch {
       lines.push(`${rootLabel}:missing`);
       count += 1;
       return;
     }
-    if (scope.isExcluded(target)) {
+    if (await scope.isExcludedAsync(target)) {
       return;
     }
     if (stat.isSymbolicLink()) {
@@ -154,24 +172,30 @@ function computeWatchPathsFingerprint(workingDirectory: string, watchPaths: read
       if (depth >= FINGERPRINT_MAX_DEPTH) return;
       let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(target, { withFileTypes: true });
+        entries = await fs.promises.readdir(target, { withFileTypes: true });
       } catch {
         return;
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
-        if (count >= FINGERPRINT_MAX_ENTRIES) break;
+        if (abortedOrTimedOut || count >= FINGERPRINT_MAX_ENTRIES) break;
+        if (signal?.aborted || Date.now() > deadlineAt) {
+          abortedOrTimedOut = true;
+          break;
+        }
         if (entry.name === 'node_modules' || entry.name === '.git') continue;
-        visit(path.join(target, entry.name), `${rootLabel}/${entry.name}`, depth + 1);
+        await visit(path.join(target, entry.name), `${rootLabel}/${entry.name}`, depth + 1);
       }
     }
   };
 
   for (const raw of watchPaths) {
+    if (abortedOrTimedOut) break;
     const abs = path.isAbsolute(raw) ? raw : path.resolve(workingDirectory, raw);
-    if (scope.isExcluded(abs)) continue;
-    visit(abs, raw, 0);
+    if (await scope.isExcludedAsync(abs)) continue;
+    await visit(abs, raw, 0);
   }
+  if (abortedOrTimedOut) return null;
   return crypto.createHash('sha256').update(lines.join('\n')).digest('hex');
 }
 
@@ -262,6 +286,7 @@ export class WatchBranchManager {
   private readonly now: () => number;
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly inFlightBranches = new Set<string>();
   private readonly runningAbortControllers = new Map<string, AbortController>();
   private readonly activePassPromises = new Map<string, Promise<void>>();
   private readonly pendingQueue: string[] = [];
@@ -397,7 +422,16 @@ export class WatchBranchManager {
   async startOrUpdateBranch(
     ctx: WatchBranchSessionContext,
     input: StartWatchBranchInput,
-  ): Promise<{ ok: true; record: WatchBranchRecord; updated: boolean } | { ok: false; code: string; error: string }> {
+  ): Promise<
+    | {
+        ok: true;
+        record: WatchBranchRecord;
+        updated: boolean;
+        watchPathDiagnostics: WatchPathDiagnostics;
+        maxChecksAdjustedFrom?: number;
+      }
+    | { ok: false; code: string; error: string }
+  > {
     if (this.shuttingDown) {
       return { ok: false, code: 'SHUTTING_DOWN', error: 'Agent 正在关闭，无法创建新的长周期巡检分支' };
     }
@@ -454,20 +488,29 @@ export class WatchBranchManager {
       if (input.replaceExisting) {
         await this.stopOtherBranchesForSession(ctx.sessionKey, branchId, 'replaced_by_new_watch_branch');
       }
+      const hasExplicitMaxChecks = typeof input.maxChecks === 'number' && Number.isFinite(input.maxChecks) && input.maxChecks > 0;
+      const requestedMaxChecks = hasExplicitMaxChecks ? clampWatchMaxChecks(input.maxChecks) : existing.maxChecks;
+      const nextWatchPaths = Array.isArray(input.watchPaths) ? watchPaths : existing.watchPaths;
+      const watchPathDiagnostics = inspectWatchPaths(ctx.workingDirectory, nextWatchPaths);
+      let maxChecksAdjustedFrom: number | undefined;
       const updatedRec = await this.store.mutate((draft) => {
         const cur = draft.branches[branchId];
         if (!cur || cur.status !== 'active') {
           return { result: null as WatchBranchRecord | null, persist: false };
         }
+        const effectiveMaxChecks = Math.max(cur.checkCount + 1, requestedMaxChecks);
+        if (hasExplicitMaxChecks && effectiveMaxChecks !== requestedMaxChecks) {
+          maxChecksAdjustedFrom = requestedMaxChecks;
+        }
         cur.configVersion = (cur.configVersion || 1) + 1;
         cur.goal = goal;
-        cur.wakeCondition = wakeCondition;
-        cur.intervalMs = intervalMs;
-        cur.expiresAt = nowMs + durationMs;
-        cur.maxChecks = Math.max(cur.checkCount + 1, maxChecks);
-        cur.watchPaths = watchPaths;
+        cur.wakeCondition = input.wakeCondition !== undefined ? wakeCondition : cur.wakeCondition;
+        cur.intervalMs = typeof input.intervalSec === 'number' ? intervalMs : cur.intervalMs;
+        cur.expiresAt = typeof input.maxDurationHours === 'number' ? (nowMs + durationMs) : cur.expiresAt;
+        cur.maxChecks = effectiveMaxChecks;
+        cur.watchPaths = nextWatchPaths;
         cur.workingDirectory = ctx.workingDirectory;
-        cur.nextCheckAt = nowMs + intervalMs;
+        cur.nextCheckAt = nowMs + cur.intervalMs;
         cur.updatedAt = nowMs;
         return { result: { ...cur, watchPaths: [...cur.watchPaths] }, persist: true };
       });
@@ -478,7 +521,13 @@ export class WatchBranchManager {
       // transient store write failure never cancels an otherwise healthy pass (P1-3).
       this.runningAbortControllers.get(branchId)?.abort();
       this.armCheckTimer(branchId, updatedRec.nextCheckAt);
-      return { ok: true, record: updatedRec, updated: true };
+      return {
+        ok: true,
+        record: updatedRec,
+        updated: true,
+        watchPathDiagnostics,
+        ...(maxChecksAdjustedFrom !== undefined ? { maxChecksAdjustedFrom } : {}),
+      };
     }
 
     if (input.replaceExisting) {
@@ -523,7 +572,8 @@ export class WatchBranchManager {
       };
     }
 
-    const initialFingerprint = computeWatchPathsFingerprint(ctx.workingDirectory, watchPaths) ?? undefined;
+    const watchPathDiagnostics = inspectWatchPaths(ctx.workingDirectory, watchPaths);
+    const initialFingerprint = (await computeWatchPathsFingerprintAsync(ctx.workingDirectory, watchPaths)) ?? undefined;
     const record: WatchBranchRecord = {
       version: 1,
       configVersion: 1,
@@ -563,7 +613,7 @@ export class WatchBranchManager {
 
     this.armCheckTimer(branchId, record.nextCheckAt);
     Logger.info(`[${ctx.sessionKey}] 已启动长周期 Watch Branch ${branchId} (interval=${Math.round(intervalMs / 1000)}s, maxChecks=${maxChecks})`);
-    return { ok: true, record, updated: false };
+    return { ok: true, record, updated: false, watchPathDiagnostics };
   }
 
   listBranches(sessionKey: string, includeRecent = false): WatchBranchRecord[] {
@@ -748,8 +798,6 @@ export class WatchBranchManager {
     const inFlightMap = this.inFlightObservationsBySession.get(sessionKey);
     this.inFlightObservationsBySession.delete(sessionKey);
 
-    if (options?.stoppedOrCleared) return;
-
     const leftover: QueuedWatchObservation[] = [
       ...queued,
       ...(inFlightMap ? Array.from(inFlightMap.values()) : []),
@@ -765,13 +813,37 @@ export class WatchBranchManager {
       ) {
         continue;
       }
+      if (options?.stoppedOrCleared) {
+        // Defer briefly so an accompanying /stop or /clear revoke clears the timer and
+        // drops the branch without spurious WakeupStore writes, while a non-/stop turn
+        // cancellation still self-heals delivery without stranding the outbox until restart.
+        this.armPendingRetryTimer(item.branchId, this.now() + 250);
+        continue;
+      }
       await this.deliverPendingNotification(item.branchId, { forceWakeupStore: true });
     }
   }
 
   /** Trigger a branch check immediately (primarily for deterministic testing). */
   async runCheckNow(branchId: string): Promise<void> {
-    await this.executeBranchCheck(branchId);
+    if (this.shuttingDown) return;
+    const existingPromise = this.activePassPromises.get(branchId);
+    if (this.inFlightBranches.has(branchId) && existingPromise) {
+      await existingPromise;
+      return;
+    }
+    this.removeFromPendingQueue(branchId);
+    this.inFlightBranches.add(branchId);
+    const promise = this.executeBranchCheck(branchId)
+      .finally(() => {
+        this.inFlightBranches.delete(branchId);
+        if (this.activePassPromises.get(branchId) === promise) {
+          this.activePassPromises.delete(branchId);
+        }
+        this.pumpExecutionQueue();
+      });
+    this.activePassPromises.set(branchId, promise);
+    await promise;
   }
 
   async destroy(waitTimeoutMs = 5_000): Promise<void> {
@@ -867,7 +939,7 @@ export class WatchBranchManager {
 
   private enqueueBranchForExecution(branchId: string): void {
     if (this.shuttingDown) return;
-    if (this.runningAbortControllers.has(branchId)) return;
+    if (this.inFlightBranches.has(branchId)) return;
     if (!this.pendingQueue.includes(branchId)) {
       this.pendingQueue.push(branchId);
     }
@@ -877,17 +949,23 @@ export class WatchBranchManager {
   private pumpExecutionQueue(): void {
     if (this.shuttingDown) return;
     while (
-      this.runningAbortControllers.size < this.maxConcurrentPasses
+      this.inFlightBranches.size < this.maxConcurrentPasses
       && this.pendingQueue.length > 0
     ) {
       const nextId = this.pendingQueue.shift()!;
-      if (this.runningAbortControllers.has(nextId)) continue;
+      if (this.inFlightBranches.has(nextId)) continue;
+      // Reserve slot synchronously before any async work in executeBranchCheck so
+      // concurrent ticks never bypass maxConcurrentPasses or overlap the same branch.
+      this.inFlightBranches.add(nextId);
       const promise = this.executeBranchCheck(nextId)
         .catch((err: any) => {
           Logger.warning(`[WatchBranch ${nextId}] 巡检执行异常: ${err?.message || err}`);
         })
         .finally(() => {
-          this.activePassPromises.delete(nextId);
+          this.inFlightBranches.delete(nextId);
+          if (this.activePassPromises.get(nextId) === promise) {
+            this.activePassPromises.delete(nextId);
+          }
           this.pumpExecutionQueue();
         });
       this.activePassPromises.set(nextId, promise);
@@ -925,51 +1003,6 @@ export class WatchBranchManager {
       return;
     }
 
-    // Optional zero-token watchPaths fingerprint precheck.
-    let changeHint: string | undefined;
-    if (record.watchPaths.length > 0) {
-      const currentFp = computeWatchPathsFingerprint(record.workingDirectory, record.watchPaths);
-      if (
-        currentFp
-        && record.checkCount > 0
-        && record.lastFingerprint === currentFp
-        && record.skippedCount < this.forceAiEveryNSkips
-      ) {
-        const nextCheckAt = nowMs + record.intervalMs;
-        await this.store.mutate((draft) => {
-          const cur = draft.branches[branchId];
-          if (!cur || cur.status !== 'active') return { result: false, persist: false };
-          cur.skippedCount += 1;
-          cur.lastCheckAt = nowMs;
-          cur.nextCheckAt = nextCheckAt;
-          cur.updatedAt = nowMs;
-          return { result: true, persist: true };
-        });
-        this.armCheckTimer(branchId, nextCheckAt);
-        return;
-      }
-      if (currentFp && record.lastFingerprint && currentFp !== record.lastFingerprint) {
-        changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
-      } else if (record.skippedCount >= this.forceAiEveryNSkips) {
-        changeHint = `连续 ${record.skippedCount} 轮监控路径指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
-      }
-      if (currentFp) {
-        await this.store.mutate((draft) => {
-          const cur = draft.branches[branchId];
-          if (!cur || cur.status !== 'active') return { result: false, persist: false };
-          cur.lastFingerprint = currentFp;
-          cur.skippedCount = 0;
-          return { result: true, persist: true };
-        });
-      }
-    }
-
-    const aiService = this.passExecutor ? undefined : this.resolveAiService();
-    if (!this.passExecutor && !aiService) {
-      await this.recordPassFailure(branchId, '未找到可用的分支模型服务');
-      return;
-    }
-
     const abortController = new AbortController();
     this.runningAbortControllers.set(branchId, abortController);
     let decision: WatchBranchPassDecision | null = null;
@@ -977,9 +1010,65 @@ export class WatchBranchManager {
     let passConfigVersion = record.configVersion || 1;
 
     try {
+      // Optional zero-token async watchPaths fingerprint precheck (abortable, non-blocking).
+      let changeHint: string | undefined;
+      if (record.watchPaths.length > 0) {
+        const currentFp = await computeWatchPathsFingerprintAsync(record.workingDirectory, record.watchPaths, {
+          signal: abortController.signal,
+        });
+        if (abortController.signal.aborted || this.shuttingDown) return;
+        const postFpRecord = this.store.get(branchId);
+        if (!postFpRecord || postFpRecord.status !== 'active' || (postFpRecord.configVersion || 1) !== passConfigVersion) {
+          return;
+        }
+        if (
+          currentFp
+          && postFpRecord.checkCount > 0
+          && postFpRecord.lastFingerprint === currentFp
+          && postFpRecord.skippedCount < this.forceAiEveryNSkips
+        ) {
+          const nextCheckAt = nowMs + postFpRecord.intervalMs;
+          await this.store.mutate((draft) => {
+            const cur = draft.branches[branchId];
+            if (!cur || cur.status !== 'active' || (cur.configVersion || 1) !== passConfigVersion) {
+              return { result: false, persist: false };
+            }
+            cur.skippedCount += 1;
+            cur.lastCheckAt = nowMs;
+            cur.nextCheckAt = nextCheckAt;
+            cur.updatedAt = nowMs;
+            return { result: true, persist: true };
+          });
+          this.armCheckTimer(branchId, nextCheckAt);
+          return;
+        }
+        if (currentFp && postFpRecord.lastFingerprint && currentFp !== postFpRecord.lastFingerprint) {
+          changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
+        } else if (postFpRecord.skippedCount >= this.forceAiEveryNSkips) {
+          changeHint = `连续 ${postFpRecord.skippedCount} 轮监控路径指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
+        }
+        if (currentFp) {
+          await this.store.mutate((draft) => {
+            const cur = draft.branches[branchId];
+            if (!cur || cur.status !== 'active' || (cur.configVersion || 1) !== passConfigVersion) {
+              return { result: false, persist: false };
+            }
+            cur.lastFingerprint = currentFp;
+            cur.skippedCount = 0;
+            return { result: true, persist: true };
+          });
+        }
+      }
+
+      const aiService = this.passExecutor ? undefined : this.resolveAiService();
+      if (!this.passExecutor && !aiService) {
+        await this.recordPassFailure(branchId, '未找到可用的分支模型服务');
+        return;
+      }
+
       const freshRecord = this.store.get(branchId);
       if (!freshRecord || freshRecord.status !== 'active') return;
-      passConfigVersion = freshRecord.configVersion || 1;
+      if ((freshRecord.configVersion || 1) !== passConfigVersion) return;
       if (this.passExecutor) {
         decision = await this.passExecutor(freshRecord, {
           signal: abortController.signal,
@@ -1001,7 +1090,9 @@ export class WatchBranchManager {
       }
       passError = err?.message || String(err);
     } finally {
-      this.runningAbortControllers.delete(branchId);
+      if (this.runningAbortControllers.get(branchId) === abortController) {
+        this.runningAbortControllers.delete(branchId);
+      }
     }
 
     if (abortController.signal.aborted || this.shuttingDown) return;

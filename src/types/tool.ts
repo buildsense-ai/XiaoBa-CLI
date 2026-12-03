@@ -251,7 +251,13 @@ export interface WatchBranchToolRuntime {
     input: import('../core/watch-branch-manager').StartWatchBranchInput,
     workingDirectory?: string,
   ): Promise<
-    | { ok: true; record: import('../core/watch-branch-store').WatchBranchRecord; updated: boolean }
+    | {
+        ok: true;
+        record: import('../core/watch-branch-store').WatchBranchRecord;
+        updated: boolean;
+        watchPathDiagnostics?: import('../core/watch-branch-session').WatchPathDiagnostics;
+        maxChecksAdjustedFrom?: number;
+      }
     | { ok: false; code: string; error: string }
   >;
   list(includeRecent?: boolean): import('../core/watch-branch-store').WatchBranchRecord[];

@@ -43,6 +43,7 @@ export interface WatchBranchSessionOptions {
 
 const DEFAULT_PASS_MAX_TURNS = 8;
 const DEFAULT_PASS_DEADLINE_MS = 90_000;
+const TOOL_SCAN_DEADLINE_MS = 15_000;
 const MAX_READ_BYTES = 32 * 1024;
 const MAX_READ_LINES = 400;
 const MAX_GLOB_RESULTS = 200;
@@ -85,6 +86,14 @@ function normalizeForCompare(p: string): string {
 function safeRealpath(targetPath: string): string | null {
   try {
     return fs.realpathSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
+async function safeRealpathAsync(targetPath: string): Promise<string | null> {
+  try {
+    return await fs.promises.realpath(targetPath);
   } catch {
     return null;
   }
@@ -168,6 +177,13 @@ export class WatchReadScope {
     return false;
   }
 
+  async isExcludedAsync(targetPath: string): Promise<boolean> {
+    if (isWatchPathExcluded(targetPath, this.excludedDirs)) return true;
+    const real = await safeRealpathAsync(targetPath);
+    if (real && real !== targetPath && isWatchPathExcluded(real, this.excludedDirs)) return true;
+    return false;
+  }
+
   resolveAuthorizedPath(inputPath: string): { ok: true; realPath: string } | { ok: false; error: string } {
     const raw = String(inputPath || '').trim();
     if (!raw) {
@@ -189,6 +205,66 @@ export class WatchReadScope {
     }
     return { ok: true, realPath: real };
   }
+
+  async resolveAuthorizedPathAsync(inputPath: string): Promise<{ ok: true; realPath: string } | { ok: false; error: string }> {
+    const raw = String(inputPath || '').trim();
+    if (!raw) {
+      return { ok: false, error: '路径不能为空' };
+    }
+    if (URL_SCHEME_PATTERN.test(raw)) {
+      return { ok: false, error: 'Watch Branch 严禁读取或下载 URL' };
+    }
+    const candidate = path.isAbsolute(raw) ? raw : path.resolve(this.workingDirectory, raw);
+    const real = await safeRealpathAsync(candidate);
+    if (!real) {
+      return { ok: false, error: `路径不存在或无法解析: ${raw}` };
+    }
+    if (await this.isExcludedAsync(candidate) || await this.isExcludedAsync(real)) {
+      return { ok: false, error: `拒绝访问受管附件缓存、凭据或内部状态路径: ${raw}` };
+    }
+    if (!this.roots.some(root => isPathInsideRoot(real, root))) {
+      return { ok: false, error: `路径越出 Watch Branch 已授权只读范围: ${raw}` };
+    }
+    return { ok: true, realPath: real };
+  }
+}
+
+export interface WatchPathDiagnostics {
+  resolved: string[];
+  unresolved: string[];
+  excluded: string[];
+}
+
+export function inspectWatchPaths(workingDirectory: string, watchPaths: readonly string[]): WatchPathDiagnostics {
+  const scope = new WatchReadScope(workingDirectory, watchPaths);
+  const resolved: string[] = [];
+  const unresolved: string[] = [];
+  const excluded: string[] = [];
+
+  for (const raw of watchPaths) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    if (URL_SCHEME_PATTERN.test(trimmed)) {
+      excluded.push(trimmed);
+      continue;
+    }
+    const candidate = path.isAbsolute(trimmed) ? trimmed : path.resolve(workingDirectory, trimmed);
+    if (scope.isExcluded(candidate)) {
+      excluded.push(trimmed);
+      continue;
+    }
+    const real = safeRealpath(candidate);
+    if (!real) {
+      unresolved.push(trimmed);
+      continue;
+    }
+    if (scope.isExcluded(real)) {
+      excluded.push(trimmed);
+      continue;
+    }
+    resolved.push(real);
+  }
+  return { resolved, unresolved, excluded };
 }
 
 function globPatternToRegex(pattern: string): RegExp {
@@ -220,49 +296,74 @@ function globPatternToRegex(pattern: string): RegExp {
   return new RegExp(regexStr);
 }
 
-function walkAuthorizedFiles(
+async function walkAuthorizedFilesAsync(
   baseDir: string,
   scope: WatchReadScope,
   maxFiles: number,
-  maxDepth = 6,
-): Array<{ realPath: string; relPath: string; size: number; mtimeMs: number }> {
+  options?: { maxDepth?: number; signal?: AbortSignal; deadlineAt?: number },
+): Promise<{
+  files: Array<{ realPath: string; relPath: string; size: number; mtimeMs: number }>;
+  aborted: boolean;
+  timedOut: boolean;
+}> {
+  const maxDepth = options?.maxDepth ?? 6;
+  const signal = options?.signal;
+  const deadlineAt = options?.deadlineAt ?? (Date.now() + TOOL_SCAN_DEADLINE_MS);
   const results: Array<{ realPath: string; relPath: string; size: number; mtimeMs: number }> = [];
   const visitedDirs = new Set<string>();
+  let aborted = false;
+  let timedOut = false;
 
-  const visit = (dir: string, depth: number) => {
-    if (depth > maxDepth || results.length >= maxFiles) return;
-    const realDir = safeRealpath(dir);
+  const visit = async (dir: string, depth: number): Promise<void> => {
+    if (depth > maxDepth || results.length >= maxFiles || aborted || timedOut) return;
+    if (signal?.aborted) {
+      aborted = true;
+      return;
+    }
+    if (Date.now() > deadlineAt) {
+      timedOut = true;
+      return;
+    }
+    const realDir = await safeRealpathAsync(dir);
     if (!realDir) return;
     const dirKey = normalizeForCompare(realDir);
     if (visitedDirs.has(dirKey)) return;
-    if (scope.isExcluded(realDir)) return;
+    if (await scope.isExcludedAsync(realDir)) return;
     if (!scope.roots.some(root => isPathInsideRoot(realDir, root))) return;
     visitedDirs.add(dirKey);
 
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(realDir, { withFileTypes: true });
+      entries = await fs.promises.readdir(realDir, { withFileTypes: true });
     } catch {
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (results.length >= maxFiles) break;
+      if (results.length >= maxFiles || aborted || timedOut) break;
+      if (signal?.aborted) {
+        aborted = true;
+        break;
+      }
+      if (Date.now() > deadlineAt) {
+        timedOut = true;
+        break;
+      }
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
       const fullPath = path.join(realDir, entry.name);
-      if (scope.isExcluded(fullPath)) continue;
-      const realEntry = safeRealpath(fullPath);
+      if (await scope.isExcludedAsync(fullPath)) continue;
+      const realEntry = await safeRealpathAsync(fullPath);
       if (!realEntry) continue;
-      if (scope.isExcluded(realEntry)) continue;
+      if (await scope.isExcludedAsync(realEntry)) continue;
       if (!scope.roots.some(root => isPathInsideRoot(realEntry, root))) continue;
       let stat: fs.Stats;
       try {
-        stat = fs.statSync(realEntry);
+        stat = await fs.promises.stat(realEntry);
       } catch {
         continue;
       }
       if (stat.isDirectory()) {
-        visit(realEntry, depth + 1);
+        await visit(realEntry, depth + 1);
       } else if (stat.isFile()) {
         results.push({
           realPath: realEntry,
@@ -274,8 +375,8 @@ function walkAuthorizedFiles(
     }
   };
 
-  visit(baseDir, 0);
-  return results;
+  await visit(baseDir, 0);
+  return { files: results, aborted, timedOut };
 }
 
 function buildWatchSystemPrompt(record: WatchBranchRecord, scope: WatchReadScope): string {
@@ -325,6 +426,7 @@ export class WatchBranchSession extends BranchSession {
   private readonly record: WatchBranchRecord;
   private readonly readScope: WatchReadScope;
   private readonly changeHint?: string;
+  private readonly abortSignal?: AbortSignal;
   private decision: WatchBranchPassDecision | null = null;
   private tailPassOnly = false;
 
@@ -346,6 +448,7 @@ export class WatchBranchSession extends BranchSession {
     this.record = options.record;
     this.readScope = new WatchReadScope(options.record.workingDirectory, options.record.watchPaths);
     this.changeHint = options.changeHint;
+    this.abortSignal = options.signal;
   }
 
   protected override reservedTailPasses(): number {
@@ -426,20 +529,23 @@ export class WatchBranchSession extends BranchSession {
         },
       },
       execute: async (args: any): Promise<ToolExecutionResult> => {
-        const resolved = this.readScope.resolveAuthorizedPath(args?.path);
+        if (this.abortSignal?.aborted || !this.shouldContinue()) {
+          return { ok: false, errorCode: 'EXECUTION_TIMEOUT', message: '巡检已取消或超时' };
+        }
+        const resolved = await this.readScope.resolveAuthorizedPathAsync(args?.path);
         if (!resolved.ok) {
           return { ok: false, errorCode: 'PERMISSION_DENIED', message: resolved.error };
         }
         let stat: fs.Stats;
         try {
-          stat = fs.statSync(resolved.realPath);
+          stat = await fs.promises.stat(resolved.realPath);
         } catch (err: any) {
           return { ok: false, errorCode: 'FILE_NOT_FOUND', message: `无法读取文件: ${err?.message || err}` };
         }
         if (!stat.isFile()) {
           return { ok: false, errorCode: 'INVALID_TOOL_ARGUMENTS', message: `目标不是普通文件: ${args?.path}` };
         }
-        const fd = fs.openSync(resolved.realPath, 'r');
+        const handle = await fs.promises.open(resolved.realPath, 'r');
         try {
           const tailLines = typeof args?.tail_lines === 'number' && Number.isFinite(args.tail_lines) && args.tail_lines > 0
             ? Math.min(MAX_READ_LINES, Math.floor(args.tail_lines))
@@ -447,7 +553,7 @@ export class WatchBranchSession extends BranchSession {
           let text: string;
           if (tailLines > 0 && stat.size > MAX_READ_BYTES) {
             const buf = Buffer.alloc(MAX_READ_BYTES);
-            const bytesRead = fs.readSync(fd, buf, 0, MAX_READ_BYTES, Math.max(0, stat.size - MAX_READ_BYTES));
+            const { bytesRead } = await handle.read(buf, 0, MAX_READ_BYTES, Math.max(0, stat.size - MAX_READ_BYTES));
             text = buf.toString('utf-8', 0, bytesRead);
             const lines = text.split(/\r?\n/);
             const slice = lines.slice(-tailLines);
@@ -458,7 +564,7 @@ export class WatchBranchSession extends BranchSession {
           }
           const readLen = Math.min(stat.size, MAX_READ_BYTES * 4);
           const buf = Buffer.alloc(readLen);
-          const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
+          const { bytesRead } = await handle.read(buf, 0, readLen, 0);
           text = buf.toString('utf-8', 0, bytesRead);
           const lines = text.split(/\r?\n/);
           if (tailLines > 0) {
@@ -480,7 +586,7 @@ export class WatchBranchSession extends BranchSession {
             content: `文件: ${resolved.realPath} (行 ${startLine}-${endLine}/${lines.length}, ${stat.size} bytes)\n${truncated}`,
           };
         } finally {
-          fs.closeSync(fd);
+          await handle.close();
         }
       },
     };
@@ -501,24 +607,35 @@ export class WatchBranchSession extends BranchSession {
         },
       },
       execute: async (args: any): Promise<ToolExecutionResult> => {
+        if (this.abortSignal?.aborted || !this.shouldContinue()) {
+          return { ok: false, errorCode: 'EXECUTION_TIMEOUT', message: '巡检已取消或超时' };
+        }
         const baseArg = String(args?.path || this.readScope.workingDirectory);
-        const resolved = this.readScope.resolveAuthorizedPath(baseArg);
+        const resolved = await this.readScope.resolveAuthorizedPathAsync(baseArg);
         if (!resolved.ok) {
           return { ok: false, errorCode: 'PERMISSION_DENIED', message: resolved.error };
         }
         const pattern = String(args?.pattern || '**/*').trim();
         const regex = globPatternToRegex(pattern);
-        const allFiles = walkAuthorizedFiles(resolved.realPath, this.readScope, MAX_GLOB_RESULTS * 3);
-        const matched = allFiles
+        const walk = await walkAuthorizedFilesAsync(resolved.realPath, this.readScope, MAX_GLOB_RESULTS * 3, {
+          signal: this.abortSignal,
+          deadlineAt: Date.now() + TOOL_SCAN_DEADLINE_MS,
+        });
+        if (walk.aborted) {
+          return { ok: false, errorCode: 'EXECUTION_TIMEOUT', message: '巡检已取消' };
+        }
+        const matched = walk.files
           .filter(item => regex.test(item.relPath) || regex.test(path.basename(item.relPath)))
           .slice(0, MAX_GLOB_RESULTS);
         if (matched.length === 0) {
-          return { ok: true, content: `未在 ${resolved.realPath} 中找到匹配 "${pattern}" 的文件。` };
+          const suffix = walk.timedOut ? '（目录扫描超时，已提前截断）' : '';
+          return { ok: true, content: `未在 ${resolved.realPath} 中找到匹配 "${pattern}" 的文件。${suffix}` };
         }
         const lines = matched.map(item => `${item.relPath} (${item.size}B, mtime=${new Date(item.mtimeMs).toISOString()})`);
+        const suffix = walk.timedOut ? '\n[提示：目录扫描达到时间上限，仅返回部分结果]' : '';
         return {
           ok: true,
-          content: `在 ${resolved.realPath} 命中 ${matched.length} 个文件：\n${lines.join('\n')}`,
+          content: `在 ${resolved.realPath} 命中 ${matched.length} 个文件：\n${lines.join('\n')}${suffix}`,
         };
       },
     };
@@ -540,12 +657,15 @@ export class WatchBranchSession extends BranchSession {
         },
       },
       execute: async (args: any): Promise<ToolExecutionResult> => {
+        if (this.abortSignal?.aborted || !this.shouldContinue()) {
+          return { ok: false, errorCode: 'EXECUTION_TIMEOUT', message: '巡检已取消或超时' };
+        }
         const query = String(args?.query || '').trim();
         if (!query) {
           return { ok: false, errorCode: 'INVALID_TOOL_ARGUMENTS', message: 'query 不能为空' };
         }
         const baseArg = String(args?.path || this.readScope.workingDirectory);
-        const resolved = this.readScope.resolveAuthorizedPath(baseArg);
+        const resolved = await this.readScope.resolveAuthorizedPathAsync(baseArg);
         if (!resolved.ok) {
           return { ok: false, errorCode: 'PERMISSION_DENIED', message: resolved.error };
         }
@@ -556,18 +676,43 @@ export class WatchBranchSession extends BranchSession {
           const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
           regex = new RegExp(escaped, args?.case_insensitive === false ? '' : 'i');
         }
-        const stat = fs.statSync(resolved.realPath);
-        const files = stat.isFile()
-          ? [{ realPath: resolved.realPath, relPath: path.basename(resolved.realPath), size: stat.size, mtimeMs: stat.mtimeMs }]
-          : walkAuthorizedFiles(resolved.realPath, this.readScope, MAX_GREP_FILES);
+        const deadlineAt = Date.now() + TOOL_SCAN_DEADLINE_MS;
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(resolved.realPath);
+        } catch (err: any) {
+          return { ok: false, errorCode: 'FILE_NOT_FOUND', message: `无法访问路径: ${err?.message || err}` };
+        }
+        let timedOut = false;
+        let files: Array<{ realPath: string; relPath: string; size: number; mtimeMs: number }>;
+        if (stat.isFile()) {
+          files = [{ realPath: resolved.realPath, relPath: path.basename(resolved.realPath), size: stat.size, mtimeMs: stat.mtimeMs }];
+        } else {
+          const walk = await walkAuthorizedFilesAsync(resolved.realPath, this.readScope, MAX_GREP_FILES, {
+            signal: this.abortSignal,
+            deadlineAt,
+          });
+          if (walk.aborted) {
+            return { ok: false, errorCode: 'EXECUTION_TIMEOUT', message: '巡检已取消' };
+          }
+          files = walk.files;
+          timedOut = walk.timedOut;
+        }
 
         const matches: string[] = [];
         for (const f of files) {
           if (matches.length >= MAX_GREP_MATCHES) break;
+          if (this.abortSignal?.aborted || !this.shouldContinue()) {
+            return { ok: false, errorCode: 'EXECUTION_TIMEOUT', message: '巡检已取消' };
+          }
+          if (Date.now() > deadlineAt) {
+            timedOut = true;
+            break;
+          }
           if (f.size > 512 * 1024) continue;
           let content: string;
           try {
-            content = fs.readFileSync(f.realPath, 'utf-8');
+            content = await fs.promises.readFile(f.realPath, 'utf-8');
           } catch {
             continue;
           }
@@ -580,11 +725,13 @@ export class WatchBranchSession extends BranchSession {
           }
         }
         if (matches.length === 0) {
-          return { ok: true, content: `未在 ${resolved.realPath} 中找到匹配 "${query}" 的行。` };
+          const suffix = timedOut ? '（搜索达到时间上限，已提前结束）' : '';
+          return { ok: true, content: `未在 ${resolved.realPath} 中找到匹配 "${query}" 的行。${suffix}` };
         }
+        const suffix = timedOut ? '\n[提示：搜索达到时间上限，仅返回部分结果]' : '';
         return {
           ok: true,
-          content: `命中 ${matches.length} 处：\n${matches.join('\n')}`,
+          content: `命中 ${matches.length} 处：\n${matches.join('\n')}${suffix}`,
         };
       },
     };

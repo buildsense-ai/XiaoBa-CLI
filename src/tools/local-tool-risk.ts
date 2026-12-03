@@ -44,8 +44,8 @@ const LOW_RISK_TOOLS = new Set([
   // side effect.
   'finish_memory_search',
   'finish_wiki_search',
-  // Watch Branch management tools (session-scoped, read-only background watch).
-  'start_watch_branch',
+  // Watch Branch read/stop management tools (start_watch_branch is classified below
+  // so out-of-workspace watch_paths match read_file's confirmation boundary on CLI/strict).
   'list_watch_branches',
   'stop_watch_branch',
   // Watch Branch internal sandboxed tools (only registered inside WatchBranchSession;
@@ -153,6 +153,21 @@ export function classifyLocalToolRisk(
     };
   }
 
+  if (toolName === 'start_watch_branch') {
+    const watchPaths = stringArrayField(args, 'watch_paths');
+    if (watchPaths.length === 0) {
+      return { requiresConfirmation: false, risk: 'low', reason: '在当前工作区内启动只读后台巡检分支。' };
+    }
+    const pathRisk = classifyReadTargetsRisk(watchPaths, context);
+    if (pathRisk === 'low') {
+      return { requiresConfirmation: false, risk: 'low', reason: '在当前工作区内启动只读后台巡检分支。' };
+    }
+    if (pathRisk === 'high') {
+      return { requiresConfirmation: true, risk: 'high', reason: 'watch_paths 包含敏感路径、系统目录或密钥路径，需要用户确认。' };
+    }
+    return { requiresConfirmation: true, risk: 'medium', reason: 'start_watch_branch 的 watch_paths 会授权后台分支只读访问当前工作区外的本机路径，需要用户确认。' };
+  }
+
   if (toolName === 'read_file' || toolName === 'glob' || toolName === 'grep') {
     const pathRisk = classifyReadTargetsRisk(readonlyToolTargets(toolName, args), context);
     if (pathRisk === 'low') {
@@ -219,6 +234,13 @@ function stringField(value: unknown, key: string): string {
   if (!value || typeof value !== 'object') return '';
   const raw = (value as Record<string, unknown>)[key];
   return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function stringArrayField(value: unknown, key: string): string[] {
+  if (!value || typeof value !== 'object') return [];
+  const raw = (value as Record<string, unknown>)[key];
+  if (!Array.isArray(raw)) return [];
+  return raw.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean);
 }
 
 function looksSensitivePath(value: string): boolean {

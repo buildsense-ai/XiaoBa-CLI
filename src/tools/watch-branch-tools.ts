@@ -96,16 +96,31 @@ export class StartWatchBranchTool implements Tool {
     }
 
     const rec = res.record;
+    const diag = res.watchPathDiagnostics;
+    const lines = [
+      res.updated ? `已更新长周期 Watch Branch：${rec.branchId}` : `已启动长周期 Watch Branch：${rec.branchId}`,
+      `巡检间隔：${Math.round(rec.intervalMs / 1000)} 秒（下次预计巡检：${new Date(rec.nextCheckAt).toISOString()}）`,
+      `预算上限：最多 ${rec.maxChecks} 次 AI 巡检，截止时间 ${new Date(rec.expiresAt).toISOString()}`,
+      res.maxChecksAdjustedFrom !== undefined
+        ? `提示：请求的 max_checks=${res.maxChecksAdjustedFrom} 小于已完成巡检次数 (${rec.checkCount})，已自动调整为 ${rec.maxChecks} 以避免立即到期。`
+        : '',
+      '权限模式：严格只读文件沙箱 (watch_read_file/watch_glob/watch_grep)',
+    ];
+    if (diag && diag.resolved.length > 0) {
+      lines.push(`监控路径（已就绪）：${diag.resolved.join(', ')}`);
+    } else if (!diag && rec.watchPaths.length > 0) {
+      lines.push(`监控路径：${rec.watchPaths.join(', ')}`);
+    }
+    if (diag && diag.unresolved.length > 0) {
+      lines.push(`警告：以下 watch_paths 当前在宿主机不存在（可能是尚未生成的输出目录，也可能是路径拼写或跨平台路径错误；当前暂未生效，目录出现后后续巡检会自动生效）：${diag.unresolved.join(', ')}`);
+    }
+    if (diag && diag.excluded.length > 0) {
+      lines.push(`警告：以下 watch_paths 命中安全/附件缓存排除规则，不会被读取或监控：${diag.excluded.join(', ')}`);
+    }
+    lines.push('说明：分支将在后台低成本值守，重启自动恢复；用户发送 /stop 或 /clear 会自动终止全部值守分支。');
     return {
       ok: true,
-      content: [
-        res.updated ? `已更新长周期 Watch Branch：${rec.branchId}` : `已启动长周期 Watch Branch：${rec.branchId}`,
-        `巡检间隔：${Math.round(rec.intervalMs / 1000)} 秒（下次预计巡检：${new Date(rec.nextCheckAt).toISOString()}）`,
-        `预算上限：最多 ${rec.maxChecks} 次 AI 巡检，截止时间 ${new Date(rec.expiresAt).toISOString()}`,
-        '权限模式：严格只读文件沙箱 (watch_read_file/watch_glob/watch_grep)',
-        rec.watchPaths.length > 0 ? `监控路径：${rec.watchPaths.join(', ')}` : '',
-        '说明：分支将在后台低成本值守，重启自动恢复；用户发送 /stop 或 /clear 会自动终止全部值守分支。',
-      ].filter(Boolean).join('\n'),
+      content: lines.filter(Boolean).join('\n'),
     };
   }
 }
