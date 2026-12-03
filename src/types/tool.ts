@@ -242,6 +242,30 @@ export interface CurrentUserApprovalInput {
 }
 
 /**
+ * Session-scoped runtime handle injected by the host (e.g. CatsCompanyBot) for
+ * main-agent Watch Branch management tools and mid-turn urgent observations.
+ * Never sourced from model arguments or persisted conversation history.
+ */
+export interface WatchBranchToolRuntime {
+  startOrUpdate(
+    input: import('../core/watch-branch-manager').StartWatchBranchInput,
+    workingDirectory?: string,
+  ): Promise<
+    | { ok: true; record: import('../core/watch-branch-store').WatchBranchRecord; updated: boolean }
+    | { ok: false; code: string; error: string }
+  >;
+  list(includeRecent?: boolean): import('../core/watch-branch-store').WatchBranchRecord[];
+  stop(branchId: string, reason?: string): Promise<
+    | { ok: true; stopped: boolean; record?: import('../core/watch-branch-store').WatchBranchRecord }
+    | { ok: false; code: string; error: string }
+  >;
+  stopAll(reason?: string): Promise<number>;
+  drainObservations(): import('../core/synthetic-observation').SyntheticObservation[];
+  acknowledgeObservations(observationIds: readonly string[]): Promise<void>;
+  flushUnconsumedObservations(options?: { stoppedOrCleared?: boolean }): Promise<void>;
+}
+
+/**
  * 工具执行上下文
  */
 export interface ToolExecutionContext {
@@ -327,6 +351,8 @@ export interface ToolExecutionContext {
   artifactContextRef?: string;
   /** 当前 turn 的短期 Artifact task ref；只供本机工具子进程临时读取。 */
   artifactTaskRef?: string;
+  /** 受信任的会话级 Watch Branch 管理与紧急观察运行时（绝不从模型参数读取）。 */
+  watchBranchRuntime?: WatchBranchToolRuntime;
 }
 
 /**

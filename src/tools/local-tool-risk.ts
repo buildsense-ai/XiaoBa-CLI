@@ -44,6 +44,18 @@ const LOW_RISK_TOOLS = new Set([
   // side effect.
   'finish_memory_search',
   'finish_wiki_search',
+  // Watch Branch management tools (session-scoped, read-only background watch).
+  'start_watch_branch',
+  'list_watch_branches',
+  'stop_watch_branch',
+  // Watch Branch internal sandboxed tools (only registered inside WatchBranchSession;
+  // enforce realpath root boundary, secret denylist, and read-only shell guards).
+  'watch_read_file',
+  'watch_glob',
+  'watch_grep',
+  'watch_shell',
+  'branch_sleep',
+  'branch_notify_parent',
 ]);
 
 const CONFIRM_TOOLS = new Set([

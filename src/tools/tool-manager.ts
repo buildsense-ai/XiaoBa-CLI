@@ -17,6 +17,11 @@ import { CheckSubagentTool } from './check-subagent-tool';
 import { WaitSubagentsTool } from './wait-subagents-tool';
 import { StopSubagentTool } from './stop-subagent-tool';
 import { ResumeSubagentTool } from './resume-subagent-tool';
+import {
+  StartWatchBranchTool,
+  ListWatchBranchesTool,
+  StopWatchBranchTool,
+} from './watch-branch-tools';
 import { UpdatePlanTool } from './update-plan-tool';
 import { RecordDecisionTool } from './record-decision-tool';
 import { ShareSkillHubSkillTool } from './share-skillhub-skill-tool';
@@ -89,6 +94,9 @@ export class ToolManager implements ToolExecutor {
       new WaitSubagentsTool(),
       new StopSubagentTool(),
       new ResumeSubagentTool(),
+      new StartWatchBranchTool(),
+      new ListWatchBranchesTool(),
+      new StopWatchBranchTool(),
       new UpdatePlanTool(),
       new RecordDecisionTool(),
       new ShareSkillHubSkillTool(),

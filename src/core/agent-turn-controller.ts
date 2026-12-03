@@ -20,6 +20,7 @@ import {
   ToolExecutionConfirmationRequest,
   ToolExecutionConfirmationResult,
   ToolDefinition,
+  WatchBranchToolRuntime,
 } from '../types/tool';
 import type { StreamRetryInfo } from '../providers/provider';
 import { AIService } from '../utils/ai-service';
@@ -250,6 +251,8 @@ export interface RunAgentTurnParams {
   shouldContinue: () => boolean;
   /** Optional frozen attribution scope ID for structured activity telemetry. */
   activityScopeId?: string;
+  /** Session-scoped persistent Watch Branch runtime & urgent observation bridge. */
+  watchBranchRuntime?: WatchBranchToolRuntime;
   /**
    * When true, successful returns defer emitting `turn_end` to the caller via
    * `RunAgentTurnResult.finishActivityTurn` so AgentSession can align the final
@@ -479,11 +482,15 @@ export class AgentTurnController {
         confirmToolExecution: params.callbacks?.confirmToolExecution,
         episodeId,
         syntheticObservationProvider: progressMessages => {
-          const drained = this.drainMemoryObservations(
+          const memoryDrained = this.drainMemoryObservations(
             turnMemory.carryover,
             turnMemory.current,
             progressMessages,
           );
+          const watchDrained = params.watchBranchRuntime?.drainObservations() ?? [];
+          const drained = watchDrained.length > 0
+            ? [...memoryDrained, ...watchDrained]
+            : memoryDrained;
           if (drained.length > 0) {
             consumedObservations.push(...drained);
             injectionTiming.recordConsumed(drained);
@@ -497,11 +504,15 @@ export class AgentTurnController {
         turnSkillSnapshot: turnSkills.snapshotLease,
         onTranscript: event => this.options.turnLogRecorder.recordEvent(episodeId, event),
         activityObserver: activityTurn?.observer,
+        watchBranchRuntime: params.watchBranchRuntime,
       });
 
       let result;
       try {
-        result = await runner.run(turnContext.messages, this.toRunnerCallbacks(params.callbacks, injectionTiming));
+        result = await runner.run(
+          turnContext.messages,
+          this.toRunnerCallbacks(params.callbacks, injectionTiming, params.watchBranchRuntime),
+        );
         this.markEpisodeMessages(result.newMessages, episodeId);
         // Text-only first action: the runner resolves when the final
         // assistant text is complete. When any tool dispatched earlier, the
@@ -619,6 +630,14 @@ export class AgentTurnController {
           Logger.warning(`[${this.options.sessionKey}] Turn Skill 快照租约释放失败: ${error.message}`);
         }
       }
+      if (params.watchBranchRuntime) {
+        try {
+          const stoppedOrCleared = Boolean(params.abortSignal?.aborted) || outcome === 'cancelled';
+          await params.watchBranchRuntime.flushUnconsumedObservations({ stoppedOrCleared });
+        } catch (error: any) {
+          Logger.warning(`[${this.options.sessionKey}] 刷出未消费 Watch Branch 紧急观察失败: ${error?.message || error}`);
+        }
+      }
       if (activityTurn && !(returnedNormally && deferredActivityCloser)) {
         try {
           // Re-check abortSignal right before returning to AgentSession so a
@@ -718,6 +737,7 @@ export class AgentTurnController {
     turnSkillSnapshot?: TurnSkillSnapshotLease;
     onTranscript?: (event: SessionTranscriptEvent) => void;
     activityObserver?: TurnActivityObserver;
+    watchBranchRuntime?: WatchBranchToolRuntime;
   }): ConversationRunner {
     const surface = resolveSessionSurface(this.options.sessionKey, this.options.sessionType);
     return new ConversationRunner(
@@ -770,6 +790,7 @@ export class AgentTurnController {
           currentUserApprovalInputs: options.currentUserApprovalInputs,
           localFileGrants: options.localFileGrants,
           confirmToolExecution: options.confirmToolExecution,
+          watchBranchRuntime: options.watchBranchRuntime,
         },
       },
     );
@@ -1094,9 +1115,16 @@ export class AgentTurnController {
     }
   }
 
-  private toRunnerCallbacks(callbacks?: AgentTurnCallbacks, injectionTiming?: TurnInjectionTiming): RunnerCallbacks {
+  private toRunnerCallbacks(
+    callbacks?: AgentTurnCallbacks,
+    injectionTiming?: TurnInjectionTiming,
+    watchBranchRuntime?: WatchBranchToolRuntime,
+  ): RunnerCallbacks {
     const wrapped: RunnerCallbacks = {
       onWikiInjection: callbacks?.onWikiInjection,
+      onSyntheticObservationsDelivered: watchBranchRuntime
+        ? (observationIds) => watchBranchRuntime.acknowledgeObservations(observationIds)
+        : undefined,
       onText: callbacks?.onText,
       onAssistantText: callbacks?.onAssistantText,
       onThinking: callbacks?.onThinking,

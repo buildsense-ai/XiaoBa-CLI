@@ -17,6 +17,7 @@ export const RUNTIME_WRITE_PATH_ENV_KEYS = Object.freeze([
   'XIAOBA_ACTIVITY_MAX_QUEUE_SIZE',
   'XIAOBA_ACTIVITY_MAX_FILE_BYTES',
   'XIAOBA_ACTIVITY_MAX_ROTATED_FILES',
+  'XIAOBA_WATCH_BRANCH_STORE_PATH',
 ]);
 
 export function buildIsolatedTestEnvironment(

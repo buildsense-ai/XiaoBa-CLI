@@ -13,6 +13,8 @@ export interface WakeupDispatcherOptions {
   dispatchRecord: (record: WakeupInboxRecord) => Promise<WakeupDispatchOutcome>;
   defaultDeferRetryMs?: number;
   onError?: (error: unknown) => void;
+  /** Called after an inbox record settles to a terminal status (delivered / failed / dropped_revoked). */
+  onRecordSettled?: (record: WakeupInboxRecord) => void | Promise<void>;
 }
 
 const DEFAULT_DEFER_RETRY_MS = 5_000;
@@ -33,6 +35,7 @@ export class WakeupDispatcher {
   private readonly dispatchRecord: (record: WakeupInboxRecord) => Promise<WakeupDispatchOutcome>;
   private readonly defaultDeferRetryMs: number;
   private readonly onError?: (error: unknown) => void;
+  private readonly onRecordSettled?: (record: WakeupInboxRecord) => void | Promise<void>;
 
   private stopped = false;
   private readonly activeDrains = new Map<string, Promise<void>>();
@@ -47,6 +50,7 @@ export class WakeupDispatcher {
     this.dispatchRecord = options.dispatchRecord;
     this.defaultDeferRetryMs = Math.max(50, options.defaultDeferRetryMs ?? DEFAULT_DEFER_RETRY_MS);
     this.onError = options.onError;
+    this.onRecordSettled = options.onRecordSettled;
   }
 
   stop(): void {
@@ -167,24 +171,41 @@ export class WakeupDispatcher {
         };
       }
 
+      let settled: WakeupInboxRecord | undefined;
       switch (outcome.status) {
         case 'delivered':
-          await this.store.markDelivered(record.id);
+          settled = await this.store.markDelivered(record.id);
+          await this.notifyIfSettled(settled);
           continue;
         case 'deferred':
-          await this.store.markDeferred(
+          settled = await this.store.markDeferred(
             record.id,
             outcome.retryDelayMs ?? this.defaultDeferRetryMs,
             outcome.reason,
           );
+          await this.notifyIfSettled(settled);
           return;
         case 'dropped_revoked':
-          await this.store.markDroppedRevoked(record.id, outcome.reason);
+          settled = await this.store.markDroppedRevoked(record.id, outcome.reason);
+          await this.notifyIfSettled(settled);
           continue;
         case 'failed':
-          await this.store.markFailed(record.id, outcome.error);
+          settled = await this.store.markFailed(record.id, outcome.error);
+          await this.notifyIfSettled(settled);
           continue;
       }
+    }
+  }
+
+  private async notifyIfSettled(record: WakeupInboxRecord | undefined): Promise<void> {
+    if (!record || !this.onRecordSettled) return;
+    if (record.status !== 'delivered' && record.status !== 'failed' && record.status !== 'dropped_revoked') {
+      return;
+    }
+    try {
+      await this.onRecordSettled(record);
+    } catch (error) {
+      this.onError?.(error);
     }
   }
 }
