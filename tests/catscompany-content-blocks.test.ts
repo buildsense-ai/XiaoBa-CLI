@@ -176,6 +176,7 @@ describe('CatsCo content blocks', () => {
   test('human turns publish partial replies before completion and correlate the final reply', async () => {
     const { bot } = createProcessHarness();
     const runtime = bot as any;
+    runtime.bot = { supportsReplyPreview: false };
     const topic = 'p2p_1_43';
     const sessionKey = 'reply-preview-test';
     const sent: Array<{ streamId: string; runId: string; text: string }> = [];
@@ -185,7 +186,10 @@ describe('CatsCo content blocks', () => {
     };
     const task = runtime.beginConversationTask(sessionKey, topic);
     task.originatingSenderId = '1';
-    const preview = runtime.buildSessionCallbacks(topic, { sessionKey }).openReplyPreview();
+    const callbacks = runtime.buildSessionCallbacks(topic, { sessionKey });
+    assert.equal(callbacks.openReplyPreview(), undefined);
+    runtime.bot.supportsReplyPreview = true;
+    const preview = callbacks.openReplyPreview();
     assert.ok(preview);
     preview.append(' ');
     assert.equal(sent.length, 0);

@@ -2088,6 +2088,7 @@ export class CatsCompanyBot {
     );
     return {
       openReplyPreview: opts?.sessionKey && !opts.channelSource ? () => {
+        if (!this.bot.supportsReplyPreview) return undefined;
         const task = this.activeConversationTasks?.get(opts.sessionKey!);
         if (!task || task.topic !== topic || task.finished || task.dispatchedAsTool || !task.originatingSenderId || isStaleCallback()) return undefined;
         task.replyPreview?.discard();
@@ -2098,7 +2099,9 @@ export class CatsCompanyBot {
         let written = 0;
         let timer: ReturnType<typeof setTimeout> | undefined;
         const publish = (text: string) => {
-          void this.sender.sendReplyPreview(topic, streamId, task.runID, text).catch(() => undefined);
+          if (this.bot.supportsReplyPreview) {
+            void this.sender.sendReplyPreview(topic, streamId, task.runID, text).catch(() => undefined);
+          }
         };
         const flush = () => {
           clearTimeout(timer);
