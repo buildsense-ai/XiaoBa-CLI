@@ -319,3 +319,24 @@ describe('buildComputeTaskReceiptBusySummary', () => {
     assert.doesNotMatch(text, /请把最终结果和实际扣费简要告知用户/);
   });
 });
+
+describe('buildComputeTaskReceiptPrompt 的扣费口径', () => {
+  test('把 charged_units 换算成积分，并明确不要原样当积分数报给用户', () => {
+    const text = buildComputeTaskReceiptPrompt({
+      receipt: { quote_id: 'hpc_units', status: 'completed', charged_units: 65_866_667 },
+      task: { quoteId: 'hpc_units', toolName: 'catsco_compute', trackedAt: 0 },
+    });
+    assert.match(text, /实际扣费 65\.87 积分/);
+    assert.match(text, /charged_units=65866667 是平台单位/);
+    assert.match(text, /1 积分 = 1,000,000 units/);
+    assert.match(text, /不要把 charged_units 原样当成积分数报给用户/);
+  });
+
+  test('回执没带 charged_units 时明说没有数额，不留空口', () => {
+    const text = buildComputeTaskReceiptPrompt({
+      receipt: { quote_id: 'hpc_none', status: 'failed', error: 'boom' },
+      task: { quoteId: 'hpc_none', toolName: 'catsco_compute', trackedAt: 0 },
+    });
+    assert.match(text, /平台没有给出实际扣费数额/);
+  });
+});

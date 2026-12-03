@@ -11,6 +11,7 @@
  * 刷新策略：fire-and-forget 后台同步（绝不阻塞对话轮次），按 diff 注册/注销远端工具。
  */
 import { defaultBotCallWindow, type BotCallWindow } from './bot-call-window';
+import { getMachineResourceSnapshot, isMachineResourcesDisabled } from '../utils/machine-resources';
 import { Logger } from '../utils/logger';
 import type { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolParameter } from '../types/tool';
 
@@ -155,11 +156,13 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   // 说明里更精确的字段级信息由 mapToolErrorMessage 追加。
   invalid_compute_task: '报价参数不合法：先用 action=catalog 查规格和 max_nodes_per_task，wall_seconds 必须是 60 的整数倍；workload.command 不能为空，image 只能取 catalog.images 里的引用或共享盘上预置的 .sif。',
   invalid_compute_arguments: '算力工具参数不合法：action 只能是 catalog / preview / quote / status / confirm，task 按工具 schema 填写。',
-  invalid_compute_requirements: '资源需求写法不合法：logical_cpus 与 memory_mib 必须大于 0，topology 只能是 independent_shards 或 distributed。',
+  compute_quote_mismatch: '确认参数与报价不一致：confirm 必须回传 quote 结果里的 max_units，同一笔报价只能确认一次。',
   no_priced_compute_shape: '当前 catalog 里没有能满足这个需求的规格：先 action=catalog 看可用规格的 CPU/内存上限，再按规格重新报价。',
   compute_quote_unavailable: '暂时无法生成报价（平台侧写入失败）。稍等重试；连续失败就告诉用户暂不可用。',
   compute_quote_expired: '报价已过期（有效期约 5 分钟）：重新 action=quote 生成新报价，不要拿旧 quote_id 去 confirm。',
-  compute_quote_mismatch: '确认参数与报价不一致：confirm 必须回传 quote 结果里的 max_units，同一笔报价只能确认一次。',
+  // 平台对 preview 的参数校验只回裸码，说不出是哪一项；所以这里给的是**清单**，
+  // 不假装知道具体原因（早先写成「logical_cpus 必须大于 0」时，真正的原因是漏了 topology）。
+  invalid_compute_requirements: 'preview 的资源需求写法不合法：topology 只能是 independent_shards 或 distributed（independent_shards 用 shards，distributed 用 nodes），logical_cpus / memory_mib 必须大于 0。',
   compute_task_not_found: '找不到这个报价或任务：确认 quote_id 是否正确、是否属于当前账号；过期报价请重新报价。',
   compute_task_unavailable: '算力服务当前不可用（平台侧未就绪或未配置）。告诉用户稍后再试，不要反复重试。',
   compute_credit_insufficient: '积分不足，预占不了这笔上限：告诉用户余额不够，可以减小节点数或时限后重新报价。',
@@ -474,6 +477,40 @@ export class CatsCoMcpToolBridge {
     if (typeof botUid !== 'number' || !Number.isFinite(botUid) || botUid <= 0) return args;
     return { ...args, bot_uid: botUid };
   }
+  /**
+   * 给 `catsco_compute action=preview` 补上本机采样（agent_runtime）。
+   *
+   * preview 的价值就是「本机 vs 云算力」的比较，但平台侧只能看到调用方传进来的
+   * 采样结果。之前的链路要求模型先调 `local_compute_resources`、再把结果塞进
+   * `agent_runtime` —— 模型漏一步，preview 就退化成只看 catalog 的静态比较，
+   * 而用户拿到的是一份「看起来比过了」的结论。本机采样在这里是现成的，桥自己补。
+   *
+   * 不覆盖调用方显式给的值；`XIAOBA_MACHINE_RESOURCES=off` 时不注入（尊重关闭开关）。
+   */
+  private withComputeAgentRuntime(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+    if (toolName !== 'catsco_compute') return args;
+    if (String(args.action || '').trim() !== 'preview') return args;
+    if (args.agent_runtime !== undefined) return args;
+    if (isMachineResourcesDisabled()) return args;
+    try {
+      const snapshot = getMachineResourceSnapshot();
+      return {
+        ...args,
+        agent_runtime: {
+          scope: 'agent_runtime',
+          platform: snapshot.platform,
+          cpuLogicalCount: snapshot.cpuCount,
+          ...(typeof snapshot.totalMemoryBytes === 'number' ? { totalMemoryBytes: snapshot.totalMemoryBytes } : {}),
+          ...(typeof snapshot.availableMemoryBytes === 'number' ? { availableMemoryBytes: snapshot.availableMemoryBytes } : {}),
+          sampledAt: new Date(snapshot.sampledAt).toISOString(),
+        },
+      };
+    } catch (error: any) {
+      Logger.warning(`算力 preview 注入本机采样失败，按未采样处理: ${error?.message ?? error}`);
+      return args;
+    }
+  }
+
 
   /**
    * 给远端 Agent 工具补上 bot_uid（设计 P1b）：
@@ -541,7 +578,10 @@ export class CatsCoMcpToolBridge {
       const resumeKey = this.resumeKey(toolName, route);
       const callArgs = this.withResumeSession(
         toolName,
-        this.withComputeBotUid(toolName, this.withBotIdentity(toolName, args)),
+        this.withComputeAgentRuntime(
+          toolName,
+          this.withComputeBotUid(toolName, this.withBotIdentity(toolName, args)),
+        ),
         resumeKey,
       );
       const first = await client.callTool(toolName, callArgs);

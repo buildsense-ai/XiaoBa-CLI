@@ -251,8 +251,15 @@ export function buildComputeTaskReceiptPrompt(consumed: ConsumedComputeTaskRecei
     progress: receipt.progress,
     error: receipt.error,
   });
+  // charged_units 是平台单位（1 积分 = 1,000,000 units）。模型只看到这个整数时
+  // 很容易把 1000000 units 说成「扣了 100 万积分」，所以换算和口径要写进提示词。
+  const units = Number(receipt.charged_units);
+  const charge = Number.isFinite(units) && units >= 0
+    ? `实际扣费 ${(units / 1_000_000).toFixed(2)} 积分（回执里的 charged_units=${units} 是平台单位，` +
+      '1 积分 = 1,000,000 units；不要把 charged_units 原样当成积分数报给用户）。'
+    : '平台没有给出实际扣费数额。';
   return `（算力后台任务回执：工具 ${task.toolName}，quote_id ${task.quoteId}，状态 ${status}）\n` +
-    `平台已经根据 Slurm 终态、资源释放证据和实际占用完成结算。完整回执：${evidence}\n` +
+    `平台已经根据 Slurm 终态、资源释放证据和实际占用完成结算。${charge}\n完整回执：${evidence}\n` +
     (status === 'completed'
       ? '请把最终结果和实际扣费简要告知用户，然后结束当前回合。不要重复提交同一算力任务。'
       : '请把失败原因、资源回收状态和实际扣费简要告知用户，然后结束当前回合。不要重复提交同一算力任务。');
