@@ -6,6 +6,18 @@ import { PathResolver } from '../utils/path-resolver';
 
 export type WatchBranchStatus = 'active' | 'completed' | 'stopped' | 'expired' | 'failed';
 export type WatchBranchUrgency = 'normal' | 'urgent';
+export type WatchBranchBoardAttention = 'none' | 'info' | 'warning' | 'error';
+
+export interface WatchBranchBoardStatus {
+  phase?: string;
+  headline: string;
+  currentStep?: string;
+  parentState?: string;
+  attention?: WatchBranchBoardAttention;
+  details?: string[];
+  targetRef?: string;
+  updatedAt: number;
+}
 
 export interface WatchBranchPendingNotification {
   eventId: string;
@@ -31,6 +43,8 @@ export interface WatchBranchRecord {
   wakeCondition: string;
   memo: string;
   lastStatusSummary: string;
+  targetRef?: string;
+  boardStatus?: WatchBranchBoardStatus;
   intervalMs: number;
   nextCheckAt: number;
   createdAt: number;
@@ -75,6 +89,8 @@ export interface WatchBranchLiveSummaryItem {
   expiresAt: number;
   hasPendingNotification: boolean;
   lastStatusSummary: string;
+  targetRef?: string;
+  boardStatus?: WatchBranchBoardStatus;
   updatedAt: number;
 }
 
@@ -103,6 +119,11 @@ const MAX_WAKE_CONDITION_CHARS = 2000;
 const MAX_MEMO_CHARS = 4000;
 const MAX_STATUS_SUMMARY_CHARS = 500;
 const MAX_ERROR_CHARS = 512;
+const MAX_TARGET_REF_CHARS = 128;
+const MAX_BOARD_HEADLINE_CHARS = 240;
+const MAX_BOARD_LABEL_CHARS = 64;
+const MAX_BOARD_DETAILS = 6;
+const MAX_BOARD_DETAIL_CHARS = 200;
 
 function createEmptyState(): WatchBranchStoreStateV1 {
   return {
@@ -111,10 +132,18 @@ function createEmptyState(): WatchBranchStoreStateV1 {
   };
 }
 
+function cloneBoardStatus(status: WatchBranchBoardStatus): WatchBranchBoardStatus {
+  return {
+    ...status,
+    ...(status.details ? { details: [...status.details] } : {}),
+  };
+}
+
 function cloneRecord(record: WatchBranchRecord): WatchBranchRecord {
   return {
     ...record,
     watchPaths: [...record.watchPaths],
+    ...(record.boardStatus ? { boardStatus: cloneBoardStatus(record.boardStatus) } : {}),
     ...(record.pendingNotification
       ? { pendingNotification: { ...record.pendingNotification } }
       : {}),
@@ -228,6 +257,63 @@ export function hashSessionKeyForSummary(sessionKey: string): string {
   return `sha256:${crypto.createHash('sha256').update(sessionKey).digest('hex').slice(0, 16)}`;
 }
 
+export function normalizeTargetRef(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = normalizeBoundedText(value, MAX_TARGET_REF_CHARS);
+  return trimmed || undefined;
+}
+
+export function normalizeWatchBranchBoardStatus(
+  raw: unknown,
+  fallbackUpdatedAt: number = Date.now(),
+  fallbackHeadline?: string,
+): WatchBranchBoardStatus | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const headline = normalizeBoundedText(obj.headline ?? fallbackHeadline ?? '', MAX_BOARD_HEADLINE_CHARS);
+  if (!headline) return undefined;
+  const phase = typeof obj.phase === 'string' && obj.phase.trim()
+    ? normalizeBoundedText(obj.phase, MAX_BOARD_LABEL_CHARS)
+    : undefined;
+  const currentStep = typeof (obj.currentStep ?? obj.current_step) === 'string'
+    && String(obj.currentStep ?? obj.current_step).trim()
+    ? normalizeBoundedText(obj.currentStep ?? obj.current_step, MAX_BOARD_LABEL_CHARS)
+    : undefined;
+  const parentState = typeof (obj.parentState ?? obj.parent_state) === 'string'
+    && String(obj.parentState ?? obj.parent_state).trim()
+    ? normalizeBoundedText(obj.parentState ?? obj.parent_state, MAX_BOARD_LABEL_CHARS)
+    : undefined;
+  const rawAttention = obj.attention;
+  const attention: WatchBranchBoardAttention | undefined =
+    rawAttention === 'none'
+    || rawAttention === 'info'
+    || rawAttention === 'warning'
+    || rawAttention === 'error'
+      ? rawAttention
+      : undefined;
+  const details = Array.isArray(obj.details)
+    ? obj.details
+      .map(item => normalizeBoundedText(item, MAX_BOARD_DETAIL_CHARS))
+      .filter(Boolean)
+      .slice(0, MAX_BOARD_DETAILS)
+    : undefined;
+  const targetRef = normalizeTargetRef(obj.targetRef ?? obj.target_ref);
+  const updatedAt = typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+    ? obj.updatedAt
+    : fallbackUpdatedAt;
+
+  return {
+    ...(phase ? { phase } : {}),
+    headline,
+    ...(currentStep ? { currentStep } : {}),
+    ...(parentState ? { parentState } : {}),
+    ...(attention ? { attention } : {}),
+    ...(details && details.length > 0 ? { details } : {}),
+    ...(targetRef ? { targetRef } : {}),
+    updatedAt,
+  };
+}
+
 function isValidStatus(value: unknown): value is WatchBranchStatus {
   return value === 'active'
     || value === 'completed'
@@ -286,6 +372,8 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
     ? obj.watchPaths.map(item => String(item || '').trim()).filter(Boolean).slice(0, MAX_WATCH_PATHS)
     : [];
   const pendingNotification = normalizePendingNotification(obj.pendingNotification);
+  const targetRef = normalizeTargetRef(obj.targetRef);
+  const boardStatus = normalizeWatchBranchBoardStatus(obj.boardStatus, updatedAt);
 
   return {
     version: 1,
@@ -300,6 +388,8 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
     wakeCondition: normalizeBoundedText(obj.wakeCondition, MAX_WAKE_CONDITION_CHARS),
     memo: normalizeBoundedText(obj.memo, MAX_MEMO_CHARS),
     lastStatusSummary: normalizeBoundedText(obj.lastStatusSummary, MAX_STATUS_SUMMARY_CHARS),
+    ...(targetRef ? { targetRef } : {}),
+    ...(boardStatus ? { boardStatus } : {}),
     intervalMs,
     nextCheckAt,
     createdAt,
@@ -479,6 +569,8 @@ export class WatchBranchStore {
         expiresAt: rec.expiresAt,
         hasPendingNotification: Boolean(rec.pendingNotification),
         lastStatusSummary: rec.lastStatusSummary,
+        ...(rec.targetRef ? { targetRef: rec.targetRef } : {}),
+        ...(rec.boardStatus ? { boardStatus: cloneBoardStatus(rec.boardStatus) } : {}),
         updatedAt: rec.updatedAt,
       }));
     const activeCount = Object.values(state.branches).filter(r => r.status === 'active').length;

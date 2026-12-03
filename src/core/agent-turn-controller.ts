@@ -62,9 +62,14 @@ import type { MemoryBranchBudget } from './branch-budget';
 import type { MemoryBranchKind } from './branch-agent-config';
 import type { MemoryBranchActivationContext } from './sidecar-memory-branch';
 import {
+  classifyActivityToolCategory,
   getOrCreateActivityRecorder,
   isActivityCancellationError,
+  normalizeActivitySource,
   resolveEnvActivitySink,
+  sanitizeActivityErrorCode,
+  sanitizeActivityToolName,
+  UNKNOWN_ACTIVITY_TOOL_NAME,
   type SessionActivitySink,
   type SessionActivityTurnOutcome,
   type TurnActivityHandle,
@@ -461,6 +466,62 @@ export class AgentTurnController {
       // delivery:context payloads this turn consumed (injection seam).
       const consumedObservations: SyntheticObservation[] = [];
 
+      const watchRuntime = params.watchBranchRuntime;
+      const baseActivityObserver = activityTurn?.observer;
+      let watchToolSeq = 0;
+      const watchToolMap = new Map<string, { watchCallId: string; innerCallId?: string; toolName: string; toolCategory: string }>();
+      const composedActivityObserver: TurnActivityObserver | undefined = watchRuntime?.recordParentToolEvent
+        ? {
+            onToolStart: (toolName: string): string => {
+              const rawInner = baseActivityObserver?.onToolStart(toolName);
+              const innerCallId = typeof rawInner === 'string' && rawInner ? rawInner : undefined;
+              const watchCallId = `wb_call_${++watchToolSeq}`;
+              const safeName = sanitizeActivityToolName(toolName) ?? UNKNOWN_ACTIVITY_TOOL_NAME;
+              const category = classifyActivityToolCategory(safeName);
+              const handleId = innerCallId || watchCallId;
+              watchToolMap.set(handleId, { watchCallId, innerCallId, toolName: safeName, toolCategory: category });
+              try {
+                watchRuntime.recordParentToolEvent?.({
+                  callId: watchCallId,
+                  kind: 'tool_start',
+                  toolName: safeName,
+                  toolCategory: category,
+                });
+              } catch {
+                // Best-effort observer: never disrupt turn control flow.
+              }
+              return handleId;
+            },
+            onToolEnd: (activityCallId, toolName, toolOutcome, durationMs, errorCode) => {
+              const tracked = watchToolMap.get(activityCallId);
+              if (tracked) {
+                watchToolMap.delete(activityCallId);
+              }
+              if (tracked?.innerCallId) {
+                baseActivityObserver?.onToolEnd(tracked.innerCallId, toolName, toolOutcome, durationMs, errorCode);
+              } else if (!tracked && baseActivityObserver) {
+                baseActivityObserver.onToolEnd(activityCallId, toolName, toolOutcome, durationMs, errorCode);
+              }
+              const safeName = sanitizeActivityToolName(toolName) ?? tracked?.toolName ?? UNKNOWN_ACTIVITY_TOOL_NAME;
+              const category = tracked?.toolCategory ?? classifyActivityToolCategory(safeName);
+              const safeErrorCode = toolOutcome === 'ok' ? undefined : sanitizeActivityErrorCode(errorCode);
+              try {
+                watchRuntime.recordParentToolEvent?.({
+                  callId: tracked?.watchCallId || activityCallId,
+                  kind: 'tool_end',
+                  toolName: safeName,
+                  toolCategory: category,
+                  toolOutcome,
+                  errorCode: safeErrorCode,
+                  durationMs,
+                });
+              } catch {
+                // Best-effort observer.
+              }
+            },
+          }
+        : baseActivityObserver;
+
       const runner = this.createRunner({
         channel: params.channel,
         executionScope: params.executionScope,
@@ -503,21 +564,25 @@ export class AgentTurnController {
         skillManager: turnSkills.skillManager,
         turnSkillSnapshot: turnSkills.snapshotLease,
         onTranscript: event => this.options.turnLogRecorder.recordEvent(episodeId, event),
-        activityObserver: activityTurn?.observer,
+        activityObserver: composedActivityObserver,
         watchBranchRuntime: params.watchBranchRuntime,
       });
 
       let result;
       let watchTurnWindowOpen = false;
+      let watchTurnOutcome: 'completed' | 'failed' | 'cancelled' = 'failed';
       try {
         if (params.watchBranchRuntime) {
-          params.watchBranchRuntime.beginParentTurn();
+          params.watchBranchRuntime.beginParentTurn({
+            source: normalizeActivitySource(params.runtimeObservationSource),
+          });
           watchTurnWindowOpen = true;
         }
         result = await runner.run(
           turnContext.messages,
           this.toRunnerCallbacks(params.callbacks, injectionTiming, params.watchBranchRuntime),
         );
+        watchTurnOutcome = params.abortSignal?.aborted || !params.shouldContinue() ? 'cancelled' : 'completed';
         this.markEpisodeMessages(result.newMessages, episodeId);
         // Text-only first action: the runner resolves when the final
         // assistant text is complete. When any tool dispatched earlier, the
@@ -534,6 +599,9 @@ export class AgentTurnController {
         // Fire-and-forget — telemetry must never break a turn.
         this.dispatchBranchCitationTelemetry(consumedObservations, result.newMessages, result.response);
       } catch (error: any) {
+        watchTurnOutcome = params.abortSignal?.aborted || isActivityCancellationError(error)
+          ? 'cancelled'
+          : 'failed';
         const partialMessages = this.options.turnContextBuilder.removeTransientMessages(turnContext.messages);
         this.replaceBase64Images(partialMessages);
         if (partialMessages.length > 0) {
@@ -542,7 +610,7 @@ export class AgentTurnController {
         throw error;
       } finally {
         if (watchTurnWindowOpen) {
-          params.watchBranchRuntime?.endParentTurn();
+          params.watchBranchRuntime?.endParentTurn({ outcome: watchTurnOutcome });
         }
       }
 

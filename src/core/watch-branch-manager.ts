@@ -11,7 +11,10 @@ import {
   DEFAULT_MAX_CONSECUTIVE_FAILURES,
   MAX_WATCH_PATHS,
   normalizeBoundedText,
+  normalizeTargetRef,
+  normalizeWatchBranchBoardStatus,
   sanitizeBranchId,
+  WatchBranchBoardStatus,
   WatchBranchPendingNotification,
   WatchBranchRecord,
   WatchBranchStatus,
@@ -20,6 +23,8 @@ import {
 } from './watch-branch-store';
 import {
   inspectWatchPaths,
+  WatchBranchParentActivityEvent,
+  WatchBranchParentStatusSnapshot,
   WatchBranchPassDecision,
   WatchBranchSession,
   WatchPathDiagnostics,
@@ -87,10 +92,21 @@ export interface StartWatchBranchInput {
   goal: string;
   wakeCondition?: string;
   intervalSec?: number;
+  initialDelaySec?: number;
   maxDurationHours?: number;
   maxChecks?: number;
   watchPaths?: string[];
   replaceExisting?: boolean;
+  targetRef?: string;
+  initialBoardStatus?: WatchBranchBoardStatus;
+}
+
+export interface WatchBranchParentSessionRuntimeInfo {
+  loaded?: boolean;
+  busy?: boolean;
+  queuedUserMessages?: number;
+  connectorReady?: boolean;
+  forkLocked?: boolean;
 }
 
 export interface WatchBranchManagerOptions {
@@ -99,15 +115,30 @@ export interface WatchBranchManagerOptions {
   resolveAiService: () => AIService | undefined;
   isOperational: () => boolean;
   validateRoute?: (input: { sessionKey: string; topic: string }) => string | null;
+  getParentSessionStatus?: (sessionKey: string) => WatchBranchParentSessionRuntimeInfo | undefined;
   maxConcurrentPasses?: number;
   forceAiEveryNSkips?: number;
   logEnabled?: boolean;
   /** Optional test hook to customize pass execution without real network/LLM calls. */
   passExecutor?: (
     record: WatchBranchRecord,
-    options: { signal: AbortSignal; changeHint?: string },
+    options: {
+      signal: AbortSignal;
+      changeHint?: string;
+      getParentStatus: () => WatchBranchParentStatusSnapshot;
+    },
   ) => Promise<WatchBranchPassDecision | null>;
   now?: () => number;
+}
+
+interface ParentSessionActivityState {
+  lastTurnStartedAt?: number;
+  lastTurnEndedAt?: number;
+  lastTurnOutcome?: 'completed' | 'failed' | 'cancelled';
+  lastTurnSource?: string;
+  activeTools: Map<string, { toolName: string; toolCategory: string; startedAt: number }>;
+  recentEvents: WatchBranchParentActivityEvent[];
+  updatedAt: number;
 }
 
 interface QueuedWatchObservation {
@@ -123,8 +154,11 @@ const MAX_QUEUE_FULL_RETRIES = 12;
 const BASE_QUEUE_FULL_RETRY_MS = 5_000;
 const MAX_QUEUE_FULL_RETRY_MS = 60_000;
 const FINGERPRINT_MAX_DEPTH = 3;
-const FINGERPRINT_MAX_ENTRIES = 500;
+const FINGERPRINT_MAX_ENTRIES = 1000;
 const FINGERPRINT_DEFAULT_DEADLINE_MS = 10_000;
+const MAX_PARENT_TRACKED_SESSIONS = 256;
+const MAX_PARENT_EVENTS_PER_SESSION = 30;
+const MAX_ACTIVE_TOOLS_PER_SESSION = 16;
 
 export async function computeWatchPathsFingerprintAsync(
   workingDirectory: string,
@@ -138,9 +172,14 @@ export async function computeWatchPathsFingerprintAsync(
   const lines: string[] = [];
   let count = 0;
   let abortedOrTimedOut = false;
+  let truncated = false;
 
   const visit = async (target: string, rootLabel: string, depth: number): Promise<void> => {
-    if (abortedOrTimedOut || count >= FINGERPRINT_MAX_ENTRIES || depth > FINGERPRINT_MAX_DEPTH) return;
+    if (abortedOrTimedOut || truncated || depth > FINGERPRINT_MAX_DEPTH) return;
+    if (count >= FINGERPRINT_MAX_ENTRIES) {
+      truncated = true;
+      return;
+    }
     if (signal?.aborted || Date.now() > deadlineAt) {
       abortedOrTimedOut = true;
       return;
@@ -178,7 +217,11 @@ export async function computeWatchPathsFingerprintAsync(
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
-        if (abortedOrTimedOut || count >= FINGERPRINT_MAX_ENTRIES) break;
+        if (abortedOrTimedOut || truncated) break;
+        if (count >= FINGERPRINT_MAX_ENTRIES) {
+          truncated = true;
+          break;
+        }
         if (signal?.aborted || Date.now() > deadlineAt) {
           abortedOrTimedOut = true;
           break;
@@ -190,12 +233,13 @@ export async function computeWatchPathsFingerprintAsync(
   };
 
   for (const raw of watchPaths) {
-    if (abortedOrTimedOut) break;
+    if (abortedOrTimedOut || truncated) break;
     const abs = path.isAbsolute(raw) ? raw : path.resolve(workingDirectory, raw);
     if (await scope.isExcludedAsync(abs)) continue;
     await visit(abs, raw, 0);
   }
-  if (abortedOrTimedOut) return null;
+  // Fail open when truncated so large directories never falsely skip detecting new sibling entries.
+  if (abortedOrTimedOut || truncated) return null;
   return crypto.createHash('sha256').update(lines.join('\n')).digest('hex');
 }
 
@@ -279,6 +323,7 @@ export class WatchBranchManager {
   private readonly resolveAiService: () => AIService | undefined;
   private readonly isOperational: () => boolean;
   private readonly validateRoute?: (input: { sessionKey: string; topic: string }) => string | null;
+  private readonly getParentSessionStatus?: (sessionKey: string) => WatchBranchParentSessionRuntimeInfo | undefined;
   private readonly maxConcurrentPasses: number;
   private readonly forceAiEveryNSkips: number;
   private readonly logEnabled: boolean;
@@ -291,6 +336,7 @@ export class WatchBranchManager {
   private readonly activePassPromises = new Map<string, Promise<void>>();
   private readonly pendingQueue: string[] = [];
   private readonly activeObservationTurns = new Map<string, number>();
+  private readonly parentActivityBySession = new Map<string, ParentSessionActivityState>();
   private readonly queuedObservationsBySession = new Map<string, QueuedWatchObservation[]>();
   private readonly inFlightObservationsBySession = new Map<string, Map<string, QueuedWatchObservation>>();
   private startupRecovered = false;
@@ -302,6 +348,7 @@ export class WatchBranchManager {
     this.resolveAiService = options.resolveAiService;
     this.isOperational = options.isOperational;
     this.validateRoute = options.validateRoute;
+    this.getParentSessionStatus = options.getParentSessionStatus;
     this.maxConcurrentPasses = Math.max(1, options.maxConcurrentPasses ?? DEFAULT_MAX_CONCURRENT_PASSES);
     this.forceAiEveryNSkips = Math.max(1, options.forceAiEveryNSkips ?? DEFAULT_FORCE_AI_EVERY_N_SKIPS);
     this.logEnabled = options.logEnabled !== false;
@@ -309,23 +356,183 @@ export class WatchBranchManager {
     this.now = options.now ?? (() => Date.now());
   }
 
+  private getOrCreateParentActivity(sessionKey: string): ParentSessionActivityState {
+    const existing = this.parentActivityBySession.get(sessionKey);
+    if (existing) {
+      existing.updatedAt = this.now();
+      return existing;
+    }
+    if (this.parentActivityBySession.size >= MAX_PARENT_TRACKED_SESSIONS) {
+      let oldestKey: string | undefined;
+      let oldestTs = Number.POSITIVE_INFINITY;
+      for (const [k, v] of this.parentActivityBySession.entries()) {
+        if ((this.activeObservationTurns.get(k) ?? 0) > 0) continue;
+        if (v.updatedAt < oldestTs) {
+          oldestTs = v.updatedAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) {
+        this.parentActivityBySession.delete(oldestKey);
+      }
+    }
+    const created: ParentSessionActivityState = {
+      activeTools: new Map(),
+      recentEvents: [],
+      updatedAt: this.now(),
+    };
+    this.parentActivityBySession.set(sessionKey, created);
+    return created;
+  }
+
+  private pushParentEvent(state: ParentSessionActivityState, event: WatchBranchParentActivityEvent): void {
+    state.recentEvents.push(event);
+    if (state.recentEvents.length > MAX_PARENT_EVENTS_PER_SESSION) {
+      state.recentEvents.splice(0, state.recentEvents.length - MAX_PARENT_EVENTS_PER_SESSION);
+    }
+  }
+
   /**
    * Explicitly opens the mid-turn urgent observation window for a session's active
    * ConversationRunner turn. Closed in AgentTurnController.finally BEFORE credit
    * settlement so post-turn billing waits never trap urgent alerts in memory (P1-1).
    */
-  beginParentTurn(sessionKey: string): void {
+  beginParentTurn(sessionKey: string, meta?: { source?: string }): void {
     const count = this.activeObservationTurns.get(sessionKey) ?? 0;
     this.activeObservationTurns.set(sessionKey, count + 1);
+    const nowMs = this.now();
+    const state = this.getOrCreateParentActivity(sessionKey);
+    state.lastTurnStartedAt = nowMs;
+    if (meta?.source) {
+      state.lastTurnSource = normalizeBoundedText(meta.source, 48);
+    }
+    this.pushParentEvent(state, {
+      kind: 'turn_start',
+      ts: nowMs,
+      ...(state.lastTurnSource ? { source: state.lastTurnSource } : {}),
+    });
   }
 
-  endParentTurn(sessionKey: string): void {
+  endParentTurn(sessionKey: string, meta?: { outcome?: 'completed' | 'failed' | 'cancelled' }): void {
     const count = this.activeObservationTurns.get(sessionKey) ?? 0;
     if (count <= 1) {
       this.activeObservationTurns.delete(sessionKey);
     } else {
       this.activeObservationTurns.set(sessionKey, count - 1);
     }
+    const nowMs = this.now();
+    const state = this.getOrCreateParentActivity(sessionKey);
+    state.lastTurnEndedAt = nowMs;
+    if (meta?.outcome) {
+      state.lastTurnOutcome = meta.outcome;
+    }
+    if ((this.activeObservationTurns.get(sessionKey) ?? 0) === 0) {
+      state.activeTools.clear();
+    }
+    const durationMs = typeof state.lastTurnStartedAt === 'number'
+      ? Math.max(0, nowMs - state.lastTurnStartedAt)
+      : undefined;
+    this.pushParentEvent(state, {
+      kind: 'turn_end',
+      ts: nowMs,
+      ...(state.lastTurnSource ? { source: state.lastTurnSource } : {}),
+      ...(meta?.outcome ? { turnOutcome: meta.outcome } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    });
+  }
+
+  recordParentToolEvent(
+    sessionKey: string,
+    event: {
+      callId: string;
+      kind: 'tool_start' | 'tool_end';
+      toolName: string;
+      toolCategory: string;
+      toolOutcome?: string;
+      errorCode?: string;
+      durationMs?: number;
+    },
+  ): void {
+    const nowMs = this.now();
+    const state = this.getOrCreateParentActivity(sessionKey);
+    const safeToolName = normalizeBoundedText(event.toolName, 64) || '__unknown_tool__';
+    const safeCategory = normalizeBoundedText(event.toolCategory, 32) || 'other';
+    if (event.kind === 'tool_start') {
+      if (state.activeTools.size >= MAX_ACTIVE_TOOLS_PER_SESSION) {
+        const oldest = state.activeTools.keys().next().value;
+        if (oldest !== undefined) state.activeTools.delete(oldest);
+      }
+      state.activeTools.set(event.callId, {
+        toolName: safeToolName,
+        toolCategory: safeCategory,
+        startedAt: nowMs,
+      });
+      this.pushParentEvent(state, {
+        kind: 'tool_start',
+        ts: nowMs,
+        ...(state.lastTurnSource ? { source: state.lastTurnSource } : {}),
+        toolName: safeToolName,
+        toolCategory: safeCategory,
+      });
+      return;
+    }
+    state.activeTools.delete(event.callId);
+    this.pushParentEvent(state, {
+      kind: 'tool_end',
+      ts: nowMs,
+      ...(state.lastTurnSource ? { source: state.lastTurnSource } : {}),
+      toolName: safeToolName,
+      toolCategory: safeCategory,
+      ...(event.toolOutcome ? { toolOutcome: normalizeBoundedText(event.toolOutcome, 32) } : {}),
+      ...(event.errorCode ? { errorCode: normalizeBoundedText(event.errorCode, 64) } : {}),
+      ...(typeof event.durationMs === 'number' && Number.isFinite(event.durationMs)
+        ? { durationMs: Math.max(0, Math.round(event.durationMs)) }
+        : {}),
+    });
+  }
+
+  getParentStatusSnapshot(sessionKey: string): WatchBranchParentStatusSnapshot {
+    const runtimeInfo = this.getParentSessionStatus?.(sessionKey);
+    const inParentTurn = this.canAcceptUrgentMidTurnObservation(sessionKey);
+    const busy = Boolean(runtimeInfo?.busy || inParentTurn);
+    const activity = this.parentActivityBySession.get(sessionKey);
+    const nowMs = this.now();
+    const idleMs = !busy && typeof activity?.lastTurnEndedAt === 'number'
+      ? Math.max(0, nowMs - activity.lastTurnEndedAt)
+      : undefined;
+    return {
+      busy,
+      inParentTurn,
+      queuedUserMessages: runtimeInfo?.queuedUserMessages ?? 0,
+      ...(runtimeInfo?.connectorReady !== undefined ? { connectorReady: runtimeInfo.connectorReady } : {}),
+      ...(runtimeInfo?.loaded !== undefined ? { loaded: runtimeInfo.loaded } : {}),
+      ...(runtimeInfo?.forkLocked !== undefined ? { forkLocked: runtimeInfo.forkLocked } : {}),
+      ...(activity?.lastTurnStartedAt !== undefined ? { lastTurnStartedAt: activity.lastTurnStartedAt } : {}),
+      ...(activity?.lastTurnEndedAt !== undefined ? { lastTurnEndedAt: activity.lastTurnEndedAt } : {}),
+      ...(idleMs !== undefined ? { idleMs } : {}),
+      ...(activity?.lastTurnOutcome ? { lastTurnOutcome: activity.lastTurnOutcome } : {}),
+      ...(activity?.lastTurnSource ? { lastTurnSource: activity.lastTurnSource } : {}),
+      activeTools: activity
+        ? Array.from(activity.activeTools.values()).map(item => ({ ...item }))
+        : [],
+      recentEvents: activity
+        ? activity.recentEvents.map(ev => ({ ...ev }))
+        : [],
+    };
+  }
+
+  private computeParentStateSignature(sessionKey: string): string {
+    const runtimeInfo = this.getParentSessionStatus?.(sessionKey);
+    const inParentTurn = this.canAcceptUrgentMidTurnObservation(sessionKey);
+    const busy = Boolean(runtimeInfo?.busy || inParentTurn);
+    const activity = this.parentActivityBySession.get(sessionKey);
+    return [
+      busy ? '1' : '0',
+      String(runtimeInfo?.queuedUserMessages ?? 0),
+      String(activity?.lastTurnStartedAt ?? 0),
+      String(activity?.lastTurnEndedAt ?? 0),
+      activity?.lastTurnOutcome || '',
+    ].join(':');
   }
 
   private canAcceptUrgentMidTurnObservation(sessionKey: string): boolean {
@@ -464,6 +671,11 @@ export class WatchBranchManager {
     const watchPaths = Array.isArray(input.watchPaths)
       ? Array.from(new Set(input.watchPaths.map(p => String(p || '').trim()).filter(Boolean))).slice(0, MAX_WATCH_PATHS)
       : [];
+    const targetRef = normalizeTargetRef(input.targetRef);
+    const initialBoardStatus = normalizeWatchBranchBoardStatus(input.initialBoardStatus, nowMs);
+    const initialDelayMs = typeof input.initialDelaySec === 'number' && Number.isFinite(input.initialDelaySec)
+      ? clampWatchIntervalMs(input.initialDelaySec * 1000)
+      : intervalMs;
 
     const existing = this.store.get(branchId);
     if (existing) {
@@ -490,7 +702,8 @@ export class WatchBranchManager {
       }
       const hasExplicitMaxChecks = typeof input.maxChecks === 'number' && Number.isFinite(input.maxChecks) && input.maxChecks > 0;
       const requestedMaxChecks = hasExplicitMaxChecks ? clampWatchMaxChecks(input.maxChecks) : existing.maxChecks;
-      const nextWatchPaths = Array.isArray(input.watchPaths) ? watchPaths : existing.watchPaths;
+      const watchPathsProvided = Array.isArray(input.watchPaths);
+      const nextWatchPaths = watchPathsProvided ? watchPaths : existing.watchPaths;
       const watchPathDiagnostics = inspectWatchPaths(ctx.workingDirectory, nextWatchPaths);
       let maxChecksAdjustedFrom: number | undefined;
       const updatedRec = await this.store.mutate((draft) => {
@@ -509,8 +722,26 @@ export class WatchBranchManager {
         cur.expiresAt = typeof input.maxDurationHours === 'number' ? (nowMs + durationMs) : cur.expiresAt;
         cur.maxChecks = effectiveMaxChecks;
         cur.watchPaths = nextWatchPaths;
+        if (watchPathsProvided) {
+          cur.lastFingerprint = undefined;
+          cur.skippedCount = 0;
+        }
+        if (targetRef !== undefined) {
+          cur.targetRef = targetRef;
+          if (cur.boardStatus) {
+            cur.boardStatus = { ...cur.boardStatus, targetRef, updatedAt: nowMs };
+          }
+        }
+        if (initialBoardStatus) {
+          cur.boardStatus = {
+            ...initialBoardStatus,
+            ...(!initialBoardStatus.targetRef && (cur.targetRef || cur.boardStatus?.targetRef)
+              ? { targetRef: cur.targetRef || cur.boardStatus?.targetRef }
+              : {}),
+          };
+        }
         cur.workingDirectory = ctx.workingDirectory;
-        cur.nextCheckAt = nowMs + cur.intervalMs;
+        cur.nextCheckAt = nowMs + (typeof input.initialDelaySec === 'number' ? initialDelayMs : cur.intervalMs);
         cur.updatedAt = nowMs;
         return { result: { ...cur, watchPaths: [...cur.watchPaths] }, persist: true };
       });
@@ -573,7 +804,16 @@ export class WatchBranchManager {
     }
 
     const watchPathDiagnostics = inspectWatchPaths(ctx.workingDirectory, watchPaths);
-    const initialFingerprint = (await computeWatchPathsFingerprintAsync(ctx.workingDirectory, watchPaths)) ?? undefined;
+    const initialPathFp = await computeWatchPathsFingerprintAsync(ctx.workingDirectory, watchPaths);
+    const initialFingerprint = initialPathFp
+      ? `${initialPathFp}|p:${this.computeParentStateSignature(ctx.sessionKey)}`
+      : undefined;
+    const resolvedBoardStatus = initialBoardStatus
+      ? {
+          ...initialBoardStatus,
+          ...(!initialBoardStatus.targetRef && targetRef ? { targetRef } : {}),
+        }
+      : undefined;
     const record: WatchBranchRecord = {
       version: 1,
       configVersion: 1,
@@ -584,9 +824,11 @@ export class WatchBranchManager {
       goal,
       wakeCondition,
       memo: '',
-      lastStatusSummary: '已启动值守，等待首次巡检',
+      lastStatusSummary: resolvedBoardStatus?.headline || '已启动值守，等待首次巡检',
+      ...(targetRef ? { targetRef } : {}),
+      ...(resolvedBoardStatus ? { boardStatus: resolvedBoardStatus } : {}),
       intervalMs,
-      nextCheckAt: nowMs + intervalMs,
+      nextCheckAt: nowMs + initialDelayMs,
       createdAt: nowMs,
       updatedAt: nowMs,
       expiresAt: nowMs + durationMs,
@@ -647,6 +889,9 @@ export class WatchBranchManager {
     reason: 'stop_task' | 'clear_session' | 'manual_stop' | 'replaced_by_new_watch_branch' = 'stop_task',
   ): Promise<number> {
     this.clearObservationsForSession(sessionKey);
+    if (reason === 'clear_session') {
+      this.parentActivityBySession.delete(sessionKey);
+    }
     const targets = this.store.listForSession(sessionKey, true)
       .filter(rec => rec.status === 'active' || Boolean(rec.pendingNotification));
     let count = 0;
@@ -855,6 +1100,7 @@ export class WatchBranchManager {
     this.pendingQueue.length = 0;
     this.queuedObservationsBySession.clear();
     this.inFlightObservationsBySession.clear();
+    this.parentActivityBySession.clear();
 
     for (const controller of this.runningAbortControllers.values()) {
       controller.abort();
@@ -1010,10 +1256,10 @@ export class WatchBranchManager {
     let passConfigVersion = record.configVersion || 1;
 
     try {
-      // Optional zero-token async watchPaths fingerprint precheck (abortable, non-blocking).
+      // Optional zero-token async watchPaths + parent-state fingerprint precheck (abortable, non-blocking).
       let changeHint: string | undefined;
       if (record.watchPaths.length > 0) {
-        const currentFp = await computeWatchPathsFingerprintAsync(record.workingDirectory, record.watchPaths, {
+        const pathFp = await computeWatchPathsFingerprintAsync(record.workingDirectory, record.watchPaths, {
           signal: abortController.signal,
         });
         if (abortController.signal.aborted || this.shuttingDown) return;
@@ -1021,6 +1267,8 @@ export class WatchBranchManager {
         if (!postFpRecord || postFpRecord.status !== 'active' || (postFpRecord.configVersion || 1) !== passConfigVersion) {
           return;
         }
+        const parentSig = this.computeParentStateSignature(postFpRecord.sessionKey);
+        const currentFp = pathFp ? `${pathFp}|p:${parentSig}` : null;
         if (
           currentFp
           && postFpRecord.checkCount > 0
@@ -1043,9 +1291,18 @@ export class WatchBranchManager {
           return;
         }
         if (currentFp && postFpRecord.lastFingerprint && currentFp !== postFpRecord.lastFingerprint) {
-          changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
+          const [prevPathFp, prevParentSig] = postFpRecord.lastFingerprint.split('|p:');
+          const pathChanged = prevPathFp !== pathFp;
+          const parentChanged = prevParentSig !== parentSig;
+          if (pathChanged && parentChanged) {
+            changeHint = '检测到监控路径文件变化且主会话状态已迁移，请同时核查最新产出与 watch_parent_status。';
+          } else if (parentChanged) {
+            changeHint = '检测到主会话运行状态或回合结果发生变化，请调用 watch_parent_status 核实主 Agent 进展。';
+          } else {
+            changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
+          }
         } else if (postFpRecord.skippedCount >= this.forceAiEveryNSkips) {
-          changeHint = `连续 ${postFpRecord.skippedCount} 轮监控路径指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
+          changeHint = `连续 ${postFpRecord.skippedCount} 轮监控路径与主会话指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
         }
         if (currentFp) {
           await this.store.mutate((draft) => {
@@ -1069,10 +1326,12 @@ export class WatchBranchManager {
       const freshRecord = this.store.get(branchId);
       if (!freshRecord || freshRecord.status !== 'active') return;
       if ((freshRecord.configVersion || 1) !== passConfigVersion) return;
+      const getParentStatus = () => this.getParentStatusSnapshot(freshRecord.sessionKey);
       if (this.passExecutor) {
         decision = await this.passExecutor(freshRecord, {
           signal: abortController.signal,
           changeHint,
+          getParentStatus,
         });
       } else {
         const session = new WatchBranchSession({
@@ -1081,6 +1340,7 @@ export class WatchBranchManager {
           signal: abortController.signal,
           logEnabled: this.logEnabled,
           changeHint,
+          getParentStatus,
         });
         decision = await session.runPass();
       }
@@ -1115,6 +1375,32 @@ export class WatchBranchManager {
     }
 
     const doneAt = this.now();
+    const resolveNextBoardStatus = (
+      cur: WatchBranchRecord,
+      incoming: WatchBranchBoardStatus | undefined,
+      fallbackHeadline: string,
+      fallbackPhase: string,
+      fallbackAttention: 'none' | 'info' | 'warning' | 'error',
+    ): WatchBranchBoardStatus => {
+      const inheritedTargetRef = incoming?.targetRef || cur.boardStatus?.targetRef || cur.targetRef;
+      if (incoming) {
+        return {
+          ...incoming,
+          ...(inheritedTargetRef ? { targetRef: inheritedTargetRef } : {}),
+          updatedAt: doneAt,
+        };
+      }
+      return {
+        phase: cur.boardStatus?.phase || fallbackPhase,
+        headline: normalizeBoundedText(fallbackHeadline, 240),
+        ...(cur.boardStatus?.currentStep ? { currentStep: cur.boardStatus.currentStep } : {}),
+        ...(cur.boardStatus?.parentState ? { parentState: cur.boardStatus.parentState } : {}),
+        attention: fallbackAttention,
+        ...(inheritedTargetRef ? { targetRef: inheritedTargetRef } : {}),
+        updatedAt: doneAt,
+      };
+    };
+
     if (decision.kind === 'sleep') {
       const nextCheckAt = doneAt + decision.nextCheckMs;
       await this.store.mutate((draft) => {
@@ -1125,6 +1411,10 @@ export class WatchBranchManager {
         cur.lastError = undefined;
         cur.memo = decision!.memo;
         cur.lastStatusSummary = decision!.statusSummary;
+        cur.boardStatus = resolveNextBoardStatus(cur, decision!.boardStatus, decision!.statusSummary, 'monitoring', 'none');
+        if (cur.boardStatus.targetRef && !cur.targetRef) {
+          cur.targetRef = cur.boardStatus.targetRef;
+        }
         cur.lastCheckAt = doneAt;
         cur.nextCheckAt = nextCheckAt;
         cur.updatedAt = doneAt;
@@ -1167,6 +1457,16 @@ export class WatchBranchManager {
       cur.lastError = undefined;
       cur.memo = decision!.memo;
       cur.lastStatusSummary = normalizeBoundedText(decision!.summary, 500);
+      cur.boardStatus = resolveNextBoardStatus(
+        cur,
+        decision!.boardStatus,
+        decision!.summary,
+        decision!.keepWatching ? 'notified' : 'completed',
+        decision!.urgency === 'urgent' ? 'warning' : 'info',
+      );
+      if (cur.boardStatus.targetRef && !cur.targetRef) {
+        cur.targetRef = cur.boardStatus.targetRef;
+      }
       cur.lastCheckAt = doneAt;
       cur.nextCheckAt = nextCheckAt;
       cur.updatedAt = doneAt;

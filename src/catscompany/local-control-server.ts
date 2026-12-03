@@ -9,6 +9,7 @@ import {
   type WakeupInboxRecord,
   type WakeupStore,
 } from './wakeup-store';
+import type { WatchBranchLiveSummarySnapshot } from '../core/watch-branch-store';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const LOOPBACK_HOST = '127.0.0.1';
@@ -31,6 +32,7 @@ export interface LocalControlServerOptions {
   tokenFilePath?: string;
   validateBindingRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   getSessionStatus?: (sessionKey: string) => LocalControlSessionStatus;
+  getWatchBranchesSummary?: () => WatchBranchLiveSummarySnapshot | null;
   onWakeupAccepted?: (binding: WakeupBinding, record: WakeupInboxRecord) => void;
   onBindingChanged?: (binding: WakeupBinding) => void;
 }
@@ -202,6 +204,7 @@ export class LocalControlServer {
   readonly tokenFilePath: string;
   private readonly validateBindingRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   private readonly getSessionStatus?: (sessionKey: string) => LocalControlSessionStatus;
+  private readonly getWatchBranchesSummary?: () => WatchBranchLiveSummarySnapshot | null;
   private readonly onWakeupAccepted?: (binding: WakeupBinding, record: WakeupInboxRecord) => void;
   private readonly onBindingChanged?: (binding: WakeupBinding) => void;
 
@@ -220,6 +223,7 @@ export class LocalControlServer {
     this.token = options.token?.trim() || loadOrCreateControlToken(this.tokenFilePath);
     this.validateBindingRoute = options.validateBindingRoute;
     this.getSessionStatus = options.getSessionStatus;
+    this.getWatchBranchesSummary = options.getWatchBranchesSummary;
     this.onWakeupAccepted = options.onWakeupAccepted;
     this.onBindingChanged = options.onBindingChanged;
   }
@@ -326,6 +330,11 @@ export class LocalControlServer {
 
       if (method === 'POST' && pathname === '/v1/wakeup') {
         await this.handleAcceptWakeup(req, res);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/watch-branches') {
+        this.handleGetWatchBranches(url.searchParams, res);
         return;
       }
 
@@ -437,6 +446,37 @@ export class LocalControlServer {
       ok: true,
       binding: result.binding,
       droppedCount: result.droppedCount,
+    });
+  }
+
+  private handleGetWatchBranches(searchParams: URLSearchParams, res: http.ServerResponse): void {
+    const snapshot = this.getWatchBranchesSummary?.();
+    if (!snapshot) {
+      sendJson(res, 200, {
+        ok: true,
+        schema: 'xiaoba.watch_branches.v1',
+        updatedAt: new Date().toISOString(),
+        activeCount: 0,
+        branches: [],
+      });
+      return;
+    }
+    const statusFilter = (searchParams.get('status') || '').trim().toLowerCase();
+    const targetRefFilter = (searchParams.get('target_ref') || '').trim();
+    const branches = snapshot.branches.filter((item) => {
+      if (statusFilter && item.status !== statusFilter) return false;
+      if (targetRefFilter && item.targetRef !== targetRefFilter && item.boardStatus?.targetRef !== targetRefFilter) {
+        return false;
+      }
+      return true;
+    });
+    sendJson(res, 200, {
+      ok: true,
+      schema: snapshot.schema,
+      updatedAt: snapshot.updatedAt,
+      activeCount: snapshot.activeCount,
+      matchingActiveCount: branches.filter(b => b.status === 'active').length,
+      branches,
     });
   }
 

@@ -27,6 +27,13 @@ const {
   WatchBranchManager,
   computeWatchPathsFingerprintAsync,
 } = require('../src/core/watch-branch-manager') as typeof import('../src/core/watch-branch-manager');
+const {
+  loadWatchBranchAutoStartConfig,
+  matchWatchBranchAutoStartRules,
+  extractTargetRefByPrefixes,
+  buildDeterministicAutoBranchId,
+} = require('../src/core/watch-branch-auto-start') as typeof import('../src/core/watch-branch-auto-start');
+const { LocalControlServer } = require('../src/catscompany/local-control-server') as typeof import('../src/catscompany/local-control-server');
 const { classifyLocalToolRisk } = require('../src/tools/local-tool-risk') as typeof import('../src/tools/local-tool-risk');
 const { WakeupStore, validateCatsCoWakeupRoute } = require('../src/catscompany/wakeup-store') as typeof import('../src/catscompany/wakeup-store');
 const { WakeupDispatcher } = require('../src/catscompany/wakeup-dispatcher') as typeof import('../src/catscompany/wakeup-dispatcher');
@@ -1248,3 +1255,423 @@ test('PR #688 review regressions: watch_paths CLI risk parity (Important 3), pat
   assert.equal(wbStore.get('wb-cancel-heal')?.status, 'completed');
   assert.equal(wbStore.get('wb-cancel-heal')?.pendingNotification, undefined);
 });
+
+test('watch_parent_status exposes same-session sanitized activity & parent-state transition busts watch_paths skip cache', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-parent-status-');
+  const watchDir = path.join(dir, 'watched');
+  fs.mkdirSync(watchDir, { recursive: true });
+  fs.writeFileSync(path.join(watchDir, 'marker.txt'), 'static-v1\n', 'utf-8');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+  const sessionKey = `cc_group:grp_parent_obs_${Date.now()}`;
+  const topic = sessionKey.slice('cc_group:'.length);
+
+  let observedParentSnapshots: any[] = [];
+  let passRuns = 0;
+
+  const branchAi = createScriptedAiService([
+    // Pass 1: query watch_parent_status mid-turn
+    () => ({
+      content: '',
+      toolCalls: [tc('ps-1', 'watch_parent_status', { event_limit: 10 })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      const toolMsg = messages.find((m: any) => m.role === 'tool');
+      observedParentSnapshots.push(JSON.parse(String(toolMsg?.content || '{}')));
+      return {
+        content: '',
+        toolCalls: [tc('ps-sleep-1', 'branch_sleep', {
+          memo: 'parent busy mid-turn',
+          status_summary: '主 Agent 正在执行工具',
+          board_status: {
+            phase: 'main_running',
+            headline: '主 Agent 正在执行 list_watch_branches',
+            current_step: 'intake',
+            parent_state: 'busy',
+            attention: 'none',
+            details: ['已确认主 Agent 活跃'],
+            target_ref: 'case-alpha-1',
+          },
+        })],
+        usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+      };
+    },
+    // Pass 2: after parent turn finishes (disk unchanged, parent state transitioned!)
+    () => ({
+      content: '',
+      toolCalls: [tc('ps-2', 'watch_parent_status', { event_limit: 10 })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      const toolMsg = messages.find((m: any) => m.role === 'tool');
+      observedParentSnapshots.push(JSON.parse(String(toolMsg?.content || '{}')));
+      return {
+        content: '',
+        toolCalls: [tc('ps-sleep-2', 'branch_sleep', {
+          memo: 'parent finished turn cleanly',
+          status_summary: '主 Agent 本轮已完成，继续值守',
+          board_status: {
+            phase: 'waiting_cluster',
+            headline: '主 Agent 已完成本轮，等待外部任务产出',
+            parent_state: 'idle_waiting',
+            attention: 'info',
+          },
+        })],
+        usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+      };
+    },
+  ]);
+
+  let fakeNow = 1_750_000_000_000;
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => branchAi,
+    isOperational: () => true,
+    getParentSessionStatus: () => ({ loaded: true, busy: false, queuedUserMessages: 0, connectorReady: true }),
+    logEnabled: false,
+    now: () => fakeNow,
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  await manager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir },
+    { branchId: 'wb-sup-1', goal: 'supervise parent & watched dir', watchPaths: [watchDir], intervalSec: 30 },
+  );
+
+  let ranMidTurnCheck = false;
+  const parentAi = createScriptedAiService([
+    async () => ({
+      content: '',
+      toolCalls: [tc('parent-t1', 'list_watch_branches', {})],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    async () => {
+      if (!ranMidTurnCheck) {
+        ranMidTurnCheck = true;
+        fakeNow += 5_000;
+        await manager.runCheckNow('wb-sup-1');
+        passRuns += 1;
+      }
+      return {
+        content: '已完成检查，密钥 SECRET_SHOULD_NEVER_LEAK 不应出现在活动轨迹中。',
+        toolCalls: [],
+        usage: { promptTokens: 15, completionTokens: 8, totalTokens: 23 },
+      };
+    },
+  ]);
+
+  const session = new AgentSession(sessionKey, {
+    aiService: parentAi,
+    toolManager: new ToolManager(dir),
+    skillManager: new SkillManager(dir),
+    workingDirectory: dir,
+  });
+  const watchBranchRuntime: import('../types/tool').WatchBranchToolRuntime = {
+    startOrUpdate: (input, wd) => manager.startOrUpdateBranch({ sessionKey, topic, workingDirectory: wd || dir }, input),
+    list: (inc) => manager.listBranches(sessionKey, inc),
+    stop: (id, reason) => manager.stopBranch(sessionKey, id, reason),
+    stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
+    beginParentTurn: (meta) => manager.beginParentTurn(sessionKey, meta),
+    endParentTurn: (meta) => manager.endParentTurn(sessionKey, meta),
+    recordParentToolEvent: (ev) => manager.recordParentToolEvent(sessionKey, ev),
+    drainObservations: () => manager.drainSessionObservations(sessionKey),
+    acknowledgeObservations: (ids) => manager.acknowledgeDeliveredObservations(sessionKey, ids),
+    flushUnconsumedObservations: (opts) => manager.flushUnconsumedObservationsForSession(sessionKey, opts),
+  };
+
+  await session.handleMessage('请帮我查看当前分支 SECRET_INPUT_SHOULD_NEVER_LEAK', { watchBranchRuntime });
+  assert.equal(passRuns, 1);
+  assert.equal(observedParentSnapshots.length, 1);
+  assert.equal(observedParentSnapshots[0].busy, true);
+  assert.equal(observedParentSnapshots[0].in_parent_turn, true);
+  assert.ok(observedParentSnapshots[0].recent_events.some((e: any) => e.tool_name === 'list_watch_branches'));
+  assert.equal(JSON.stringify(observedParentSnapshots[0]).includes('SECRET_'), false, 'raw prompts/outputs must never appear in watch_parent_status');
+
+  // Disk is completely unchanged, but parent just finished its turn -> fingerprint MUST NOT skip!
+  fakeNow += 10_000;
+  await manager.runCheckNow('wb-sup-1');
+  assert.equal(observedParentSnapshots.length, 2, 'parent turn completion must bust skip fingerprint even if disk unchanged');
+  assert.equal(observedParentSnapshots[1].busy, false);
+  assert.equal(observedParentSnapshots[1].last_turn_outcome, 'completed');
+  assert.equal(observedParentSnapshots[1].idle_sec, 10);
+
+  // Board status inherited target_ref from pass 1 even though pass 2 omitted it.
+  const rec = wbStore.get('wb-sup-1');
+  assert.equal(rec?.targetRef, 'case-alpha-1');
+  assert.equal(rec?.boardStatus?.targetRef, 'case-alpha-1');
+  assert.equal(rec?.boardStatus?.phase, 'waiting_cluster');
+  assert.equal(rec?.boardStatus?.parentState, 'idle_waiting');
+
+  // Next check with neither disk nor parent change SHOULD zero-token skip!
+  fakeNow += 30_000;
+  await manager.runCheckNow('wb-sup-1');
+  assert.equal(observedParentSnapshots.length, 2);
+  assert.equal(wbStore.get('wb-sup-1')?.skippedCount, 1);
+});
+
+test('LocalControlServer exposes authenticated read-only GET /v1/watch-branches with status & target_ref filtering', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-lcs-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_api1', topic: 'grp_api1', workingDirectory: dir },
+    {
+      branchId: 'wb-api-a',
+      goal: 'watch case A',
+      targetRef: 'case_A',
+      initialBoardStatus: {
+        phase: 'monitoring',
+        headline: '案例 A 正在运行 QC',
+        currentStep: 'd1_qc',
+        attention: 'none',
+        updatedAt: Date.now(),
+      },
+    },
+  );
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_api1', topic: 'grp_api1', workingDirectory: dir },
+    { branchId: 'wb-api-b', goal: 'watch case B', targetRef: 'case_B' },
+  );
+  await manager.stopBranch('cc_group:grp_api1', 'wb-api-b', 'done');
+
+  const token = 'a'.repeat(48);
+  const server = new LocalControlServer({
+    port: 0,
+    store: wakeupStore,
+    token,
+    getWatchBranchesSummary: () => wbStore.buildLiveSummarySnapshot(),
+  });
+  const addr = await server.start();
+  t.after(async () => { await server.close(); });
+
+  const unauth = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches`);
+  assert.equal(unauth.status, 401);
+
+  const allRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(allRes.status, 200);
+  const allJson = await allRes.json() as any;
+  assert.equal(allJson.ok, true);
+  assert.equal(allJson.schema, 'xiaoba.watch_branches.v1');
+  assert.equal(allJson.activeCount, 1);
+  assert.equal(allJson.branches.length, 2);
+  assert.equal(JSON.stringify(allJson).includes('cc_group:grp_api1'), false, 'raw sessionKey must never leak');
+
+  const filteredRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches?status=active&target_ref=case_A`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(filteredRes.status, 200);
+  const filteredJson = await filteredRes.json() as any;
+  assert.equal(filteredJson.branches.length, 1);
+  assert.equal(filteredJson.branches[0].branchId, 'wb-api-a');
+  assert.equal(filteredJson.branches[0].boardStatus.currentStep, 'd1_qc');
+  assert.equal(filteredJson.branches[0].boardStatus.targetRef, 'case_A');
+});
+
+test('WatchBranch auto-start config validation, safe path interpolation, deterministic idempotency, and CatsCompanyBot integration', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-autostart-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const cfgPath = path.join(dir, 'auto-start.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    version: 1,
+    rules: [
+      // Catch-all rule without any match predicate MUST be rejected!
+      {
+        id: 'bad-catch-all',
+        branchIdPrefix: 'bad',
+        goalTemplate: 'should be skipped',
+        wakeCondition: 'never',
+      },
+      {
+        id: 'rna-supervisor',
+        enabled: true,
+        matchAllSubstrings: ['rna-task-intake', 'request_id'],
+        extractTargetRefPrefixes: ['request_id：', 'request_id:'],
+        requireTargetRef: true,
+        branchIdPrefix: 'auto-rna',
+        goalTemplate: '监督请求 {{target_ref}} 的全流程。\n{{message_excerpt}}',
+        wakeCondition: '步骤完成、失败或主 Agent 异常停滞时唤醒',
+        intervalSec: 45,
+        initialDelaySec: 20,
+        maxDurationHours: 24,
+        maxChecks: 300,
+        watchPaths: [dir, path.join(dir, 'requests', '{{target_ref}}.json')],
+        replaceExisting: false,
+      },
+    ],
+  }, null, 2), 'utf-8');
+
+  const rules = loadWatchBranchAutoStartConfig(cfgPath);
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].id, 'rna-supervisor');
+
+  // Target ref extraction & traversal blocking in watchPaths
+  assert.equal(extractTargetRefByPrefixes('request_id：req-20261203-001\nnext', ['request_id：']), 'req-20261203-001');
+  const traversalMatch = matchWatchBranchAutoStartRules(rules, {
+    userText: '请加载 rna-task-intake\nrequest_id：../etc/passwd',
+  });
+  // `../etc/passwd` has `/` stripped/stopped -> token `..` is rejected by safe path token check
+  for (const m of traversalMatch) {
+    assert.equal(m.watchPaths.some(p => p.includes('..')), false, 'path traversal must never interpolate into watchPaths');
+  }
+
+  // Long target_ref deterministic branchId stays <= 64 chars
+  const longId = buildDeterministicAutoBranchId('auto-rna', 'req-' + 'x'.repeat(80));
+  assert.ok(longId.length <= 64);
+  assert.equal(longId, buildDeterministicAutoBranchId('auto-rna', 'req-' + 'x'.repeat(80)));
+
+  // Dispatched as tool is skipped by default
+  const toolDispatchMatch = matchWatchBranchAutoStartRules(rules, {
+    userText: '云准助手，请加载 rna-task-intake\nrequest_id：req-tool-1',
+    dispatchedAsTool: true,
+  });
+  assert.equal(toolDispatchMatch.length, 0);
+
+  // CatsCompanyBot T=0 auto-start integration + idempotency + runtimeFeedback injection
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr1532';
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.localControlConfig = { enabled: false, storeFilePath: path.join(dir, 'wakeup.json') };
+  bot.watchBranchAutoStartConfigPath = cfgPath;
+  bot.watchBranchAutoStartRules = [];
+  bot.wakeupStartupRecovered = false;
+  bot.watchBranchStartupRecovered = false;
+  bot.sessionClearGeneration = new Map();
+  bot.sessionStopGeneration = new Map();
+  bot.runtime = {
+    profile: { workingDirectory: dir },
+    services: { aiService: createScriptedAiService([]) },
+  };
+  bot.sessionManager = { peek: () => undefined, destroy: async () => {} };
+  bot.messageQueue = new Map();
+  bot.pendingAttachments = new Map();
+  bot.subAgentEventRoutes = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.activeConversationTasks = new Map();
+  bot.bot = { disconnect: () => {} };
+  bot.stopDeviceRegistrationRefresh = () => {};
+  bot.waitForActiveHandlersToQuiesce = async () => {};
+  bot.finishActiveConversationTasksForShutdown = async () => {};
+  t.after(async () => { await bot.destroy().catch(() => {}); });
+
+  bot.initWatchBranchManager({ storeFilePath: path.join(dir, 'wb.json') });
+  assert.equal(bot.watchBranchAutoStartRules.length, 1);
+
+  const feedback1: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_auto1',
+    topic: 'grp_auto1',
+    userMessage: '云准助手，请先调用原生 skill 工具加载 rna-task-intake，再接单。\nrequest_id：req-live-42',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: feedback1,
+  });
+  const created = bot.getWatchBranchManager().getStore().get('auto-rna-req-live-42');
+  assert.ok(created, 'auto-start branch must be created at T=0');
+  assert.equal(created.status, 'active');
+  assert.equal(created.targetRef, 'req-live-42');
+  assert.equal(created.boardStatus?.targetRef, 'req-live-42');
+  assert.equal(created.intervalMs, 45_000);
+  assert.ok(created.nextCheckAt - created.createdAt <= 25_000, 'initialDelaySec=20 must apply to first check');
+  assert.ok(created.watchPaths.includes(path.join(dir, 'requests', 'req-live-42.json')));
+  assert.equal(feedback1.length, 1);
+  assert.ok(feedback1[0].message.includes('auto-rna-req-live-42'));
+
+  // Idempotent second trigger with same request_id does not spawn duplicate or reset configVersion
+  const feedback2: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_auto1',
+    topic: 'grp_auto1',
+    userMessage: '云准助手，请先调用原生 skill 工具加载 rna-task-intake，再接单。\nrequest_id：req-live-42',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: feedback2,
+  });
+  assert.equal(bot.getWatchBranchManager().listBranches('cc_group:grp_auto1').length, 1);
+  assert.equal(bot.getWatchBranchManager().getStore().get('auto-rna-req-live-42')?.configVersion, 1);
+  assert.equal(feedback2.length, 1);
+});
+
+test('watch_glob matches while walking large sibling trees and fingerprint fails open on truncation', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-large-glob-');
+  const runsDir = path.join(dir, 'runs');
+  const oldCase = path.join(runsDir, 'A_old_case');
+  const newCase = path.join(runsDir, 'Z_new_case');
+  fs.mkdirSync(oldCase, { recursive: true });
+  fs.mkdirSync(newCase, { recursive: true });
+  // Create 260 unrelated sibling files alphabetically ahead of Z_new_case (exceeding old MAX_GLOB_RESULTS=200)
+  for (let i = 0; i < 260; i += 1) {
+    fs.writeFileSync(path.join(oldCase, `plot_${String(i).padStart(3, '0')}.png`), 'x', 'utf-8');
+  }
+  fs.writeFileSync(path.join(newCase, 'index.json'), JSON.stringify({ case_id: 'Z_new_case' }), 'utf-8');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let globOutput = '';
+  const ai = createScriptedAiService([
+    () => ({
+      content: '',
+      toolCalls: [tc('g1', 'watch_glob', { path: runsDir, pattern: '**/index.json' })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      globOutput = String(messages.find((m: any) => m.role === 'tool')?.content || '');
+      return {
+        content: '',
+        toolCalls: [tc('s1', 'branch_sleep', { memo: 'found new case', status_summary: 'ok' })],
+        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+      };
+    },
+  ]);
+
+  const session = new WatchBranchSession({
+    record: {
+      version: 1,
+      configVersion: 1,
+      branchId: 'wb-glob-large',
+      sessionKey: 'cc_group:grp_glob',
+      topic: 'grp_glob',
+      workingDirectory: dir,
+      goal: 'find Z_new_case/index.json',
+      wakeCondition: 'found',
+      memo: '',
+      lastStatusSummary: '',
+      intervalMs: 60_000,
+      nextCheckAt: Date.now() + 60_000,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      expiresAt: Date.now() + 3_600_000,
+      maxChecks: 10,
+      checkCount: 0,
+      skippedCount: 0,
+      consecutiveFailures: 0,
+      maxConsecutiveFailures: 5,
+      watchPaths: [runsDir],
+      wakeupBindingId: 'wb:wb-glob-large',
+      status: 'active',
+    },
+    aiService: ai,
+    logEnabled: false,
+  });
+
+  await session.runPass();
+  assert.ok(globOutput.includes('Z_new_case/index.json'), `expected Z_new_case/index.json in watch_glob output, got: ${globOutput}`);
+});
+
