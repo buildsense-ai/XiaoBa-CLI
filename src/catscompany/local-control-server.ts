@@ -9,6 +9,10 @@ import {
   type WakeupInboxRecord,
   type WakeupStore,
 } from './wakeup-store';
+import type {
+  WatchBranchLiveSummaryFilter,
+  WatchBranchLiveSummarySnapshot,
+} from '../core/watch-branch-store';
 
 const MAX_BODY_BYTES = 64 * 1024;
 const LOOPBACK_HOST = '127.0.0.1';
@@ -31,6 +35,7 @@ export interface LocalControlServerOptions {
   tokenFilePath?: string;
   validateBindingRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   getSessionStatus?: (sessionKey: string) => LocalControlSessionStatus;
+  getWatchBranchesSummary?: (filter?: WatchBranchLiveSummaryFilter) => WatchBranchLiveSummarySnapshot | null;
   onWakeupAccepted?: (binding: WakeupBinding, record: WakeupInboxRecord) => void;
   onBindingChanged?: (binding: WakeupBinding) => void;
 }
@@ -202,6 +207,7 @@ export class LocalControlServer {
   readonly tokenFilePath: string;
   private readonly validateBindingRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   private readonly getSessionStatus?: (sessionKey: string) => LocalControlSessionStatus;
+  private readonly getWatchBranchesSummary?: (filter?: WatchBranchLiveSummaryFilter) => WatchBranchLiveSummarySnapshot | null;
   private readonly onWakeupAccepted?: (binding: WakeupBinding, record: WakeupInboxRecord) => void;
   private readonly onBindingChanged?: (binding: WakeupBinding) => void;
 
@@ -220,6 +226,7 @@ export class LocalControlServer {
     this.token = options.token?.trim() || loadOrCreateControlToken(this.tokenFilePath);
     this.validateBindingRoute = options.validateBindingRoute;
     this.getSessionStatus = options.getSessionStatus;
+    this.getWatchBranchesSummary = options.getWatchBranchesSummary;
     this.onWakeupAccepted = options.onWakeupAccepted;
     this.onBindingChanged = options.onBindingChanged;
   }
@@ -326,6 +333,11 @@ export class LocalControlServer {
 
       if (method === 'POST' && pathname === '/v1/wakeup') {
         await this.handleAcceptWakeup(req, res);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/watch-branches') {
+        this.handleGetWatchBranches(url.searchParams, res);
         return;
       }
 
@@ -437,6 +449,49 @@ export class LocalControlServer {
       ok: true,
       binding: result.binding,
       droppedCount: result.droppedCount,
+    });
+  }
+
+  private handleGetWatchBranches(searchParams: URLSearchParams, res: http.ServerResponse): void {
+    const statusFilter = (searchParams.get('status') || '').trim().toLowerCase();
+    const targetRefFilter = (searchParams.get('target_ref') || '').trim();
+    const rawLimit = (searchParams.get('limit') || '').trim();
+    let limit: number | undefined;
+    if (rawLimit) {
+      const parsed = Number.parseInt(rawLimit, 10);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200 || String(parsed) !== rawLimit) {
+        sendJson(res, 400, { ok: false, code: 'VALIDATION_ERROR', error: 'Invalid limit (expected integer 1..200)' });
+        return;
+      }
+      limit = parsed;
+    }
+    const filter: WatchBranchLiveSummaryFilter = {
+      ...(statusFilter ? { status: statusFilter } : {}),
+      ...(targetRefFilter ? { targetRef: targetRefFilter } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    };
+    const snapshot = this.getWatchBranchesSummary?.(filter);
+    if (!snapshot) {
+      sendJson(res, 200, {
+        ok: true,
+        schema: 'xiaoba.watch_branches.v1',
+        updatedAt: new Date().toISOString(),
+        activeCount: 0,
+        matchingActiveCount: 0,
+        branches: [],
+      });
+      return;
+    }
+    const matchingActiveCount = typeof snapshot.matchingActiveCount === 'number'
+      ? snapshot.matchingActiveCount
+      : snapshot.branches.filter(b => b.status === 'active').length;
+    sendJson(res, 200, {
+      ok: true,
+      schema: snapshot.schema,
+      updatedAt: snapshot.updatedAt,
+      activeCount: snapshot.activeCount,
+      matchingActiveCount,
+      branches: snapshot.branches,
     });
   }
 

@@ -266,8 +266,17 @@ export interface WatchBranchToolRuntime {
     | { ok: false; code: string; error: string }
   >;
   stopAll(reason?: string): Promise<number>;
-  beginParentTurn(): void;
-  endParentTurn(): void;
+  beginParentTurn(meta?: { source?: string }): void;
+  endParentTurn(meta?: { outcome?: 'completed' | 'failed' | 'cancelled' }): void;
+  recordParentToolEvent?(event: {
+    callId: string;
+    kind: 'tool_start' | 'tool_end';
+    toolName: string;
+    toolCategory: string;
+    toolOutcome?: string;
+    errorCode?: string;
+    durationMs?: number;
+  }): void;
   drainObservations(): import('../core/synthetic-observation').SyntheticObservation[];
   acknowledgeObservations(observationIds: readonly string[]): Promise<void>;
   flushUnconsumedObservations(options?: { stoppedOrCleared?: boolean }): Promise<void>;

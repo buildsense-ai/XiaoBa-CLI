@@ -53,6 +53,7 @@ const LOW_RISK_TOOLS = new Set([
   'watch_read_file',
   'watch_glob',
   'watch_grep',
+  'watch_parent_status',
   'branch_sleep',
   'branch_notify_parent',
 ]);

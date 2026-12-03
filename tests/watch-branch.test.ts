@@ -27,6 +27,13 @@ const {
   WatchBranchManager,
   computeWatchPathsFingerprintAsync,
 } = require('../src/core/watch-branch-manager') as typeof import('../src/core/watch-branch-manager');
+const {
+  loadWatchBranchAutoStartConfig,
+  matchWatchBranchAutoStartRules,
+  extractTargetRefByPrefixes,
+  buildDeterministicAutoBranchId,
+} = require('../src/core/watch-branch-auto-start') as typeof import('../src/core/watch-branch-auto-start');
+const { LocalControlServer } = require('../src/catscompany/local-control-server') as typeof import('../src/catscompany/local-control-server');
 const { classifyLocalToolRisk } = require('../src/tools/local-tool-risk') as typeof import('../src/tools/local-tool-risk');
 const { WakeupStore, validateCatsCoWakeupRoute } = require('../src/catscompany/wakeup-store') as typeof import('../src/catscompany/wakeup-store');
 const { WakeupDispatcher } = require('../src/catscompany/wakeup-dispatcher') as typeof import('../src/catscompany/wakeup-dispatcher');
@@ -1248,3 +1255,861 @@ test('PR #688 review regressions: watch_paths CLI risk parity (Important 3), pat
   assert.equal(wbStore.get('wb-cancel-heal')?.status, 'completed');
   assert.equal(wbStore.get('wb-cancel-heal')?.pendingNotification, undefined);
 });
+
+test('watch_parent_status exposes same-session sanitized activity & parent-state transition busts watch_paths skip cache', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-parent-status-');
+  const watchDir = path.join(dir, 'watched');
+  fs.mkdirSync(watchDir, { recursive: true });
+  fs.writeFileSync(path.join(watchDir, 'marker.txt'), 'static-v1\n', 'utf-8');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+  const sessionKey = `cc_group:grp_parent_obs_${Date.now()}`;
+  const topic = sessionKey.slice('cc_group:'.length);
+
+  let observedParentSnapshots: any[] = [];
+  let passRuns = 0;
+
+  const branchAi = createScriptedAiService([
+    // Pass 1: query watch_parent_status mid-turn
+    () => ({
+      content: '',
+      toolCalls: [tc('ps-1', 'watch_parent_status', { event_limit: 10 })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      const toolMsg = messages.find((m: any) => m.role === 'tool');
+      observedParentSnapshots.push(JSON.parse(String(toolMsg?.content || '{}')));
+      return {
+        content: '',
+        toolCalls: [tc('ps-sleep-1', 'branch_sleep', {
+          memo: 'parent busy mid-turn',
+          status_summary: '主 Agent 正在执行工具',
+          board_status: {
+            phase: 'main_running',
+            headline: '主 Agent 正在执行 list_watch_branches',
+            current_step: 'intake',
+            parent_state: 'busy',
+            attention: 'none',
+            details: ['已确认主 Agent 活跃'],
+            target_ref: 'case-alpha-1',
+          },
+        })],
+        usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+      };
+    },
+    // Pass 2: after parent turn finishes (disk unchanged, parent state transitioned!)
+    () => ({
+      content: '',
+      toolCalls: [tc('ps-2', 'watch_parent_status', { event_limit: 10 })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      const toolMsg = messages.find((m: any) => m.role === 'tool');
+      observedParentSnapshots.push(JSON.parse(String(toolMsg?.content || '{}')));
+      return {
+        content: '',
+        toolCalls: [tc('ps-sleep-2', 'branch_sleep', {
+          memo: 'parent finished turn cleanly',
+          status_summary: '主 Agent 本轮已完成，继续值守',
+          board_status: {
+            phase: 'waiting_cluster',
+            headline: '主 Agent 已完成本轮，等待外部任务产出',
+            parent_state: 'idle_waiting',
+            attention: 'info',
+          },
+        })],
+        usage: { promptTokens: 12, completionTokens: 8, totalTokens: 20 },
+      };
+    },
+  ]);
+
+  let fakeNow = 1_750_000_000_000;
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => branchAi,
+    isOperational: () => true,
+    getParentSessionStatus: () => ({ loaded: true, busy: false, queuedUserMessages: 0, connectorReady: true }),
+    logEnabled: false,
+    now: () => fakeNow,
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  await manager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir },
+    { branchId: 'wb-sup-1', goal: 'supervise parent & watched dir', watchPaths: [watchDir], intervalSec: 30 },
+  );
+
+  let ranMidTurnCheck = false;
+  const parentAi = createScriptedAiService([
+    async () => ({
+      content: '',
+      toolCalls: [tc('parent-t1', 'list_watch_branches', {})],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    async () => {
+      if (!ranMidTurnCheck) {
+        ranMidTurnCheck = true;
+        fakeNow += 5_000;
+        await manager.runCheckNow('wb-sup-1');
+        passRuns += 1;
+      }
+      return {
+        content: '已完成检查，密钥 SECRET_SHOULD_NEVER_LEAK 不应出现在活动轨迹中。',
+        toolCalls: [],
+        usage: { promptTokens: 15, completionTokens: 8, totalTokens: 23 },
+      };
+    },
+  ]);
+
+  const session = new AgentSession(sessionKey, {
+    aiService: parentAi,
+    toolManager: new ToolManager(dir),
+    skillManager: new SkillManager(dir),
+    workingDirectory: dir,
+  });
+  const watchBranchRuntime: import('../types/tool').WatchBranchToolRuntime = {
+    startOrUpdate: (input, wd) => manager.startOrUpdateBranch({ sessionKey, topic, workingDirectory: wd || dir }, input),
+    list: (inc) => manager.listBranches(sessionKey, inc),
+    stop: (id, reason) => manager.stopBranch(sessionKey, id, reason),
+    stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
+    beginParentTurn: (meta) => manager.beginParentTurn(sessionKey, meta),
+    endParentTurn: (meta) => manager.endParentTurn(sessionKey, meta),
+    recordParentToolEvent: (ev) => manager.recordParentToolEvent(sessionKey, ev),
+    drainObservations: () => manager.drainSessionObservations(sessionKey),
+    acknowledgeObservations: (ids) => manager.acknowledgeDeliveredObservations(sessionKey, ids),
+    flushUnconsumedObservations: (opts) => manager.flushUnconsumedObservationsForSession(sessionKey, opts),
+  };
+
+  await session.handleMessage('请帮我查看当前分支 SECRET_INPUT_SHOULD_NEVER_LEAK', { watchBranchRuntime });
+  assert.equal(passRuns, 1);
+  assert.equal(observedParentSnapshots.length, 1);
+  assert.equal(observedParentSnapshots[0].busy, true);
+  assert.equal(observedParentSnapshots[0].in_parent_turn, true);
+  assert.ok(observedParentSnapshots[0].recent_events.some((e: any) => e.tool_name === 'list_watch_branches'));
+  assert.equal(JSON.stringify(observedParentSnapshots[0]).includes('SECRET_'), false, 'raw prompts/outputs must never appear in watch_parent_status');
+
+  // Disk is completely unchanged, but parent just finished its turn -> fingerprint MUST NOT skip!
+  fakeNow += 10_000;
+  await manager.runCheckNow('wb-sup-1');
+  assert.equal(observedParentSnapshots.length, 2, 'parent turn completion must bust skip fingerprint even if disk unchanged');
+  assert.equal(observedParentSnapshots[1].busy, false);
+  assert.equal(observedParentSnapshots[1].last_turn_outcome, 'completed');
+  assert.equal(observedParentSnapshots[1].idle_sec, 10);
+
+  // Board status inherited target_ref from pass 1 even though pass 2 omitted it.
+  const rec = wbStore.get('wb-sup-1');
+  assert.equal(rec?.targetRef, 'case-alpha-1');
+  assert.equal(rec?.boardStatus?.targetRef, 'case-alpha-1');
+  assert.equal(rec?.boardStatus?.phase, 'waiting_cluster');
+  assert.equal(rec?.boardStatus?.parentState, 'idle_waiting');
+
+  // Next check with neither disk nor parent change SHOULD zero-token skip!
+  fakeNow += 30_000;
+  await manager.runCheckNow('wb-sup-1');
+  assert.equal(observedParentSnapshots.length, 2);
+  assert.equal(wbStore.get('wb-sup-1')?.skippedCount, 1);
+});
+
+test('LocalControlServer exposes authenticated read-only GET /v1/watch-branches with status & target_ref filtering', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-lcs-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_api1', topic: 'grp_api1', workingDirectory: dir },
+    {
+      branchId: 'wb-api-a',
+      goal: 'watch case A',
+      targetRef: 'case_A',
+      initialBoardStatus: {
+        phase: 'monitoring',
+        headline: '案例 A 正在运行 QC',
+        currentStep: 'd1_qc',
+        attention: 'none',
+        updatedAt: Date.now(),
+      },
+    },
+  );
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_api1', topic: 'grp_api1', workingDirectory: dir },
+    { branchId: 'wb-api-b', goal: 'watch case B', targetRef: 'case_B' },
+  );
+  await manager.stopBranch('cc_group:grp_api1', 'wb-api-b', 'done');
+
+  const token = 'a'.repeat(48);
+  const server = new LocalControlServer({
+    port: 0,
+    store: wakeupStore,
+    token,
+    getWatchBranchesSummary: (filter) => wbStore.buildLiveSummarySnapshot(undefined, filter),
+  });
+  const addr = await server.start();
+  t.after(async () => { await server.close(); });
+
+  // P1-5: Create 55 newer terminal branches to ensure active wb-api-a is never crowded out of /v1/watch-branches filtering.
+  for (let i = 0; i < 55; i += 1) {
+    const tid = `wb-term-${String(i).padStart(2, '0')}`;
+    await wbStore.mutate((draft) => {
+      const nowMs = Date.now() + 1000 + i;
+      draft.branches[tid] = {
+        version: 1,
+        configVersion: 1,
+        branchId: tid,
+        sessionKey: 'cc_group:grp_api1',
+        topic: 'grp_api1',
+        workingDirectory: dir,
+        goal: 'terminal history',
+        wakeCondition: 'done',
+        memo: '',
+        lastStatusSummary: 'done',
+        targetRef: 'other_case',
+        intervalMs: 60_000,
+        nextCheckAt: nowMs,
+        createdAt: nowMs,
+        updatedAt: nowMs,
+        expiresAt: nowMs + 3_600_000,
+        maxChecks: 10,
+        checkCount: 1,
+        skippedCount: 0,
+        consecutiveFailures: 0,
+        maxConsecutiveFailures: 5,
+        watchPaths: [],
+        wakeupBindingId: `wb:${tid}`,
+        status: 'completed',
+      };
+      return { result: true, persist: true };
+    });
+  }
+
+  const unauth = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches`);
+  assert.equal(unauth.status, 401);
+
+  const allRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(allRes.status, 200);
+  const allJson = await allRes.json() as any;
+  assert.equal(allJson.ok, true);
+  assert.equal(allJson.schema, 'xiaoba.watch_branches.v1');
+  assert.equal(allJson.activeCount, 1);
+  assert.equal(allJson.branches[0].branchId, 'wb-api-a', 'active branch must stay ahead of terminal history');
+  assert.equal(JSON.stringify(allJson).includes('cc_group:grp_api1'), false, 'raw sessionKey must never leak');
+
+  const filteredRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches?status=active&target_ref=case_A`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(filteredRes.status, 200);
+  const filteredJson = await filteredRes.json() as any;
+  assert.equal(filteredJson.matchingActiveCount, 1);
+  assert.equal(filteredJson.branches.length, 1);
+  assert.equal(filteredJson.branches[0].branchId, 'wb-api-a');
+  assert.equal(filteredJson.branches[0].boardStatus.currentStep, 'd1_qc');
+  assert.equal(filteredJson.branches[0].boardStatus.targetRef, 'case_A');
+
+  // P3: limit query param bounds returned branches and rejects invalid bounds.
+  const limitedRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches?limit=2`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(limitedRes.status, 200);
+  const limitedJson = await limitedRes.json() as any;
+  assert.equal(limitedJson.branches.length, 2);
+  const badLimitRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches?limit=0`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(badLimitRes.status, 400);
+});
+
+test('WatchBranch auto-start config validation, safe path interpolation, deterministic idempotency, and CatsCompanyBot integration', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-autostart-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const cfgPath = path.join(dir, 'auto-start.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    version: 1,
+    rules: [
+      // Catch-all rule without any match predicate MUST be rejected!
+      {
+        id: 'bad-catch-all',
+        branchIdPrefix: 'bad',
+        goalTemplate: 'should be skipped',
+        wakeCondition: 'never',
+      },
+      {
+        id: 'rna-supervisor',
+        enabled: true,
+        matchAllSubstrings: ['rna-task-intake', 'request_id'],
+        extractTargetRefPrefixes: ['request_id：', 'request_id:'],
+        requireTargetRef: true,
+        branchIdPrefix: 'auto-rna',
+        goalTemplate: '监督请求 {{target_ref}} 的全流程。\n{{message_excerpt}}',
+        wakeCondition: '步骤完成、失败或主 Agent 异常停滞时唤醒',
+        intervalSec: 45,
+        initialDelaySec: 20,
+        maxDurationHours: 24,
+        maxChecks: 300,
+        watchPaths: [dir, path.join(dir, 'requests', '{{target_ref}}.json')],
+        replaceExisting: false,
+      },
+    ],
+  }, null, 2), 'utf-8');
+
+  const rules = loadWatchBranchAutoStartConfig(cfgPath);
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].id, 'rna-supervisor');
+
+  // Target ref extraction & traversal blocking in watchPaths
+  assert.equal(extractTargetRefByPrefixes('request_id：req-20261203-001\nnext', ['request_id：']), 'req-20261203-001');
+  const traversalMatch = matchWatchBranchAutoStartRules(rules, {
+    userText: '请加载 rna-task-intake\nrequest_id：../etc/passwd',
+  });
+  // `../etc/passwd` has `/` stripped/stopped -> token `..` is rejected by safe path token check
+  for (const m of traversalMatch) {
+    assert.equal(m.watchPaths.some(p => p.includes('..')), false, 'path traversal must never interpolate into watchPaths');
+  }
+
+  // Long target_ref deterministic branchId stays <= 64 chars
+  const longId = buildDeterministicAutoBranchId('auto-rna', 'req-' + 'x'.repeat(80));
+  assert.ok(longId.length <= 64);
+  assert.equal(longId, buildDeterministicAutoBranchId('auto-rna', 'req-' + 'x'.repeat(80)));
+
+  // Dispatched as tool is skipped by default
+  const toolDispatchMatch = matchWatchBranchAutoStartRules(rules, {
+    userText: '云准助手，请加载 rna-task-intake\nrequest_id：req-tool-1',
+    dispatchedAsTool: true,
+  });
+  assert.equal(toolDispatchMatch.length, 0);
+
+  // CatsCompanyBot T=0 auto-start integration + idempotency + runtimeFeedback injection
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr1532';
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.localControlConfig = { enabled: false, storeFilePath: path.join(dir, 'wakeup.json') };
+  bot.watchBranchAutoStartConfigPath = cfgPath;
+  bot.watchBranchAutoStartRules = [];
+  bot.wakeupStartupRecovered = false;
+  bot.watchBranchStartupRecovered = false;
+  bot.sessionClearGeneration = new Map();
+  bot.sessionStopGeneration = new Map();
+  bot.runtime = {
+    profile: { workingDirectory: dir },
+    services: { aiService: createScriptedAiService([]) },
+  };
+  bot.sessionManager = { peek: () => undefined, destroy: async () => {} };
+  bot.messageQueue = new Map();
+  bot.pendingAttachments = new Map();
+  bot.subAgentEventRoutes = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.activeConversationTasks = new Map();
+  bot.bot = { disconnect: () => {} };
+  bot.stopDeviceRegistrationRefresh = () => {};
+  bot.waitForActiveHandlersToQuiesce = async () => {};
+  bot.finishActiveConversationTasksForShutdown = async () => {};
+  t.after(async () => { await bot.destroy().catch(() => {}); });
+
+  bot.initWatchBranchManager({ storeFilePath: path.join(dir, 'wb.json') });
+  assert.equal(bot.watchBranchAutoStartRules.length, 1);
+
+  const expectedAutoId1 = buildDeterministicAutoBranchId('auto-rna', 'req-live-42', 'cc_group:grp_auto1');
+  const expectedAutoId2 = buildDeterministicAutoBranchId('auto-rna', 'req-live-42', 'cc_group:grp_auto2');
+  assert.notEqual(expectedAutoId1, expectedAutoId2, 'P1-2: different sessions with same target_ref must get distinct branchIds');
+
+  const feedback1: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_auto1',
+    topic: 'grp_auto1',
+    userMessage: '云准助手，请先调用原生 skill 工具加载 rna-task-intake，再接单。\nrequest_id：req-live-42',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: feedback1,
+  });
+  const created = bot.getWatchBranchManager().getStore().get(expectedAutoId1);
+  assert.ok(created, 'auto-start branch must be created at T=0');
+  assert.equal(created.status, 'active');
+  assert.equal(created.targetRef, 'req-live-42');
+  assert.equal(created.boardStatus?.targetRef, 'req-live-42');
+  assert.equal(created.boardStatus?.phase, 'starting');
+  assert.equal(created.intervalMs, 45_000);
+  assert.ok(created.nextCheckAt - created.createdAt <= 25_000, 'initialDelaySec=20 must apply to first check');
+  assert.ok(created.watchPaths.includes(path.join(dir, 'requests', 'req-live-42.json')));
+  assert.equal(feedback1.length, 1);
+  assert.ok(feedback1[0].message.includes(expectedAutoId1));
+
+  // P1-2: A second session submitting the same target_ref succeeds independently without colliding!
+  const feedbackSession2: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_auto2',
+    topic: 'grp_auto2',
+    userMessage: '云准助手，请先调用原生 skill 工具加载 rna-task-intake，再接单。\nrequest_id：req-live-42',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: feedbackSession2,
+  });
+  const created2 = bot.getWatchBranchManager().getStore().get(expectedAutoId2);
+  assert.ok(created2, 'second session must create its own auto-start branch');
+  assert.equal(created2.sessionKey, 'cc_group:grp_auto2');
+  assert.equal(feedbackSession2.length, 1);
+
+  // Idempotent second trigger in same session does not spawn duplicate or reset configVersion
+  const feedback2: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_auto1',
+    topic: 'grp_auto1',
+    userMessage: '云准助手，请先调用原生 skill 工具加载 rna-task-intake，再接单。\nrequest_id：req-live-42',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: feedback2,
+  });
+  assert.equal(bot.getWatchBranchManager().listBranches('cc_group:grp_auto1').length, 1);
+  assert.equal(bot.getWatchBranchManager().getStore().get(expectedAutoId1)?.configVersion, 1);
+  assert.equal(feedback2.length, 1);
+
+  // P1-1: Persistence throw inside startOrUpdateBranch must NEVER abort or reject maybeAutoStartWatchBranches!
+  const origStart = bot.watchBranchManager.startOrUpdateBranch.bind(bot.watchBranchManager);
+  bot.watchBranchManager.startOrUpdateBranch = async () => {
+    throw new Error('EACCES simulated wakeup store permission denied');
+  };
+  const feedbackThrow: any[] = [];
+  await assert.doesNotReject(() => bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_auto_err',
+    topic: 'grp_auto_err',
+    userMessage: '云准助手，请先调用原生 skill 工具加载 rna-task-intake，再接单。\nrequest_id：req-err-99',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: feedbackThrow,
+  }));
+  assert.equal(feedbackThrow.length, 0);
+  bot.watchBranchManager.startOrUpdateBranch = origStart;
+});
+
+test('board_status advances from starting to monitoring/completed when omitted (P1-4), watch_glob handles >600 sibling files, and fingerprint fails open on >1000 entries (P2)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-large-glob-');
+  const runsDir = path.join(dir, 'runs');
+  const oldCase = path.join(runsDir, 'A_old_case');
+  const newCase = path.join(runsDir, 'Z_new_case');
+  fs.mkdirSync(oldCase, { recursive: true });
+  fs.mkdirSync(newCase, { recursive: true });
+  // P2: Create 650 unrelated sibling files (> old MAX_GLOB_RESULTS * 3 = 600 cap) ahead of Z_new_case
+  for (let i = 0; i < 650; i += 1) {
+    fs.writeFileSync(path.join(oldCase, `plot_${String(i).padStart(4, '0')}.png`), 'x', 'utf-8');
+  }
+  fs.writeFileSync(path.join(newCase, 'index.json'), JSON.stringify({ case_id: 'Z_new_case' }), 'utf-8');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  let globOutput = '';
+  const ai = createScriptedAiService([
+    () => ({
+      content: '',
+      toolCalls: [tc('g1', 'watch_glob', { path: runsDir, pattern: '**/index.json' })],
+      usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+    }),
+    (messages) => {
+      globOutput = String(messages.find((m: any) => m.role === 'tool')?.content || '');
+      return {
+        content: '',
+        toolCalls: [tc('s1', 'branch_sleep', { memo: 'found new case', status_summary: 'ok' })],
+        usage: { promptTokens: 10, completionTokens: 5, totalTokens: 15 },
+      };
+    },
+  ]);
+
+  const session = new WatchBranchSession({
+    record: {
+      version: 1,
+      configVersion: 1,
+      branchId: 'wb-glob-large',
+      sessionKey: 'cc_group:grp_glob',
+      topic: 'grp_glob',
+      workingDirectory: dir,
+      goal: 'find Z_new_case/index.json',
+      wakeCondition: 'found',
+      memo: '',
+      lastStatusSummary: '',
+      intervalMs: 60_000,
+      nextCheckAt: Date.now() + 60_000,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      expiresAt: Date.now() + 3_600_000,
+      maxChecks: 10,
+      checkCount: 0,
+      skippedCount: 0,
+      consecutiveFailures: 0,
+      maxConsecutiveFailures: 5,
+      watchPaths: [runsDir],
+      wakeupBindingId: 'wb:wb-glob-large',
+      status: 'active',
+    },
+    aiService: ai,
+    logEnabled: false,
+  });
+
+  await session.runPass();
+  assert.ok(globOutput.includes('Z_new_case/index.json'), `expected Z_new_case/index.json in watch_glob output, got: ${globOutput}`);
+
+  // P2: Directory exceeding FINGERPRINT_MAX_ENTRIES (1000) must fail open (return null) rather than returning a truncated hash.
+  const hugeDir = path.join(dir, 'huge-runs');
+  fs.mkdirSync(hugeDir, { recursive: true });
+  for (let i = 0; i < 1020; i += 1) {
+    fs.writeFileSync(path.join(hugeDir, `f_${String(i).padStart(4, '0')}.txt`), '1', 'utf-8');
+  }
+  const fp = await computeWatchPathsFingerprintAsync(dir, [hugeDir]);
+  assert.equal(fp, null, 'truncated fingerprint scan (>1000 entries) must fail open by returning null');
+
+  // P1-4: Auto-started branch starting in phase="starting" must advance to monitoring on sleep and completed on terminal notify even when board_status is omitted.
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup-p14.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb-p14.json') });
+  let passStep = 0;
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+    passExecutor: async () => {
+      passStep += 1;
+      if (passStep === 1) {
+        return { kind: 'sleep', nextCheckMs: 60_000, memo: 'checked', statusSummary: '仍在运行中' };
+      }
+      return {
+        kind: 'notify',
+        urgency: 'normal',
+        summary: '全部完成',
+        evidence: [],
+        keepWatching: false,
+        nextCheckMs: 60_000,
+        memo: 'done',
+      };
+    },
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_p14', topic: 'grp_p14', workingDirectory: dir },
+    {
+      branchId: 'wb-p14',
+      goal: 'phase transition test',
+      targetRef: 'req-p14',
+      initialBoardStatus: { phase: 'starting', headline: '启动中', updatedAt: Date.now() },
+    },
+  );
+  assert.equal(wbStore.get('wb-p14')?.boardStatus?.phase, 'starting');
+
+  await manager.runCheckNow('wb-p14');
+  assert.equal(wbStore.get('wb-p14')?.boardStatus?.phase, 'monitoring', 'sleep without board_status must advance starting -> monitoring');
+  assert.equal(wbStore.get('wb-p14')?.boardStatus?.targetRef, 'req-p14');
+
+  await manager.runCheckNow('wb-p14');
+  assert.equal(wbStore.get('wb-p14')?.status, 'completed');
+  assert.equal(wbStore.get('wb-p14')?.boardStatus?.phase, 'completed', 'terminal notify without board_status must advance phase to completed');
+});
+
+test('PR #694 Monday review regressions: deterministic ID without target_ref (P1-1), terminal re-arm (P1-2), live parentState fallback (P2-1), unconditional parent changeHint (P2-2), and empty interpolated watchPaths guard (P2-4)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-pr694-monday-');
+  const hugeDir = path.join(dir, 'huge');
+  fs.mkdirSync(hugeDir, { recursive: true });
+  for (let i = 0; i < 1020; i += 1) {
+    fs.writeFileSync(path.join(hugeDir, `item_${String(i).padStart(4, '0')}.txt`), '1', 'utf-8');
+  }
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // P2-4: Rule whose only watchPaths depend on {{target_ref}} must skip when target_ref is unsafe/missing.
+  const cfgPath = path.join(dir, 'rules.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    version: 1,
+    rules: [
+      {
+        id: 'lenient-no-target',
+        enabled: true,
+        matchAllSubstrings: ['run-workflow'],
+        extractTargetRefPrefixes: ['req:'],
+        requireTargetRef: false,
+        branchIdPrefix: 'auto-len',
+        goalTemplate: 'supervise {{target_ref}}',
+        wakeCondition: 'done',
+        watchPaths: [dir],
+      },
+      {
+        id: 'path-only-target',
+        enabled: true,
+        matchAllSubstrings: ['strict-path-task'],
+        extractTargetRefPrefixes: ['id:'],
+        requireTargetRef: false,
+        branchIdPrefix: 'auto-strict',
+        goalTemplate: 'supervise {{target_ref}}',
+        wakeCondition: 'done',
+        watchPaths: [path.join(dir, '{{target_ref}}.json')],
+      },
+    ],
+  }), 'utf-8');
+
+  const rules = loadWatchBranchAutoStartConfig(cfgPath);
+  assert.equal(rules.length, 2);
+
+  // P2-4: traversal target_ref drops the only watchPath -> rule must NOT emit a misconfigured match
+  const droppedMatch = matchWatchBranchAutoStartRules(rules, {
+    userText: 'strict-path-task id:../etc/passwd',
+    sessionKey: 'cc_group:grp_p24',
+  });
+  assert.equal(droppedMatch.length, 0, 'rule with all watchPaths dropped due to unsafe target_ref must be skipped');
+
+  // P1-1 + P1-2 via CatsCompanyBot
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr1532';
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.localControlConfig = { enabled: false, storeFilePath: path.join(dir, 'wakeup.json') };
+  bot.watchBranchAutoStartConfigPath = cfgPath;
+  bot.watchBranchAutoStartRules = [];
+  bot.wakeupStartupRecovered = false;
+  bot.watchBranchStartupRecovered = false;
+  bot.sessionClearGeneration = new Map();
+  bot.sessionStopGeneration = new Map();
+  bot.runtime = {
+    profile: { workingDirectory: dir },
+    services: { aiService: createScriptedAiService([]) },
+  };
+  bot.sessionManager = { peek: () => undefined, destroy: async () => {} };
+  bot.messageQueue = new Map();
+  bot.pendingAttachments = new Map();
+  bot.subAgentEventRoutes = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.activeConversationTasks = new Map();
+  bot.bot = { disconnect: () => {} };
+  bot.stopDeviceRegistrationRefresh = () => {};
+  bot.waitForActiveHandlersToQuiesce = async () => {};
+  bot.finishActiveConversationTasksForShutdown = async () => {};
+  t.after(async () => { await bot.destroy().catch(() => {}); });
+
+  bot.initWatchBranchManager({ storeFilePath: path.join(dir, 'wb.json') });
+
+  // P1-1: 4 repeated triggers WITHOUT target_ref must reuse 1 active branch, never stacking 4 duplicates!
+  for (let i = 0; i < 4; i += 1) {
+    const fb: any[] = [];
+    await bot.maybeAutoStartWatchBranches({
+      sessionKey: 'cc_group:grp_p11',
+      topic: 'grp_p11',
+      userMessage: 'please execute run-workflow now',
+      clearGeneration: 0,
+      stopGeneration: 0,
+      runtimeFeedback: fb,
+    });
+    assert.equal(fb.length, 1);
+  }
+  const activeP11 = bot.getWatchBranchManager().listBranches('cc_group:grp_p11', false);
+  assert.equal(activeP11.length, 1, 'P1-1: repeated messages without target_ref must not stack duplicate active branches');
+
+  // P1-2: After branch stops (terminal), re-submitting same request_id re-arms `-r2` with feedback!
+  const fbFirst: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_p12',
+    topic: 'grp_p12',
+    userMessage: 'run-workflow req:req-777',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: fbFirst,
+  });
+  const firstId = bot.getWatchBranchManager().listBranches('cc_group:grp_p12', false)[0].branchId;
+  assert.equal(fbFirst.length, 1);
+  await bot.getWatchBranchManager().stopBranch('cc_group:grp_p12', firstId, 'manual_stop');
+  assert.equal(bot.getWatchBranchManager().getStore().get(firstId)?.status, 'stopped');
+
+  const fbRearm: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_p12',
+    topic: 'grp_p12',
+    userMessage: 'run-workflow req:req-777',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: fbRearm,
+  });
+  const activeAfterRearm = bot.getWatchBranchManager().listBranches('cc_group:grp_p12', false);
+  assert.equal(activeAfterRearm.length, 1, 'P1-2: re-submitting after terminal branch must spawn a fresh active branch');
+  assert.equal(activeAfterRearm[0].branchId, `${firstId}-r2`);
+  assert.equal(fbRearm.length, 1);
+  assert.ok(fbRearm[0].message.includes(`${firstId}-r2`));
+
+  // Third repeat while -r2 is active must reuse -r2 without creating -r3!
+  const fbReuseRearm: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_p12',
+    topic: 'grp_p12',
+    userMessage: 'run-workflow req:req-777',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: fbReuseRearm,
+  });
+  assert.equal(bot.getWatchBranchManager().listBranches('cc_group:grp_p12', false).length, 1);
+  assert.equal(fbReuseRearm.length, 1);
+
+  // P2-1 + P2-2: Unconditional parent changeHint on BOTH empty watchPaths AND truncated (>1000 entries) watchPaths,
+  // plus live derived parentState when branch omits board_status!
+  const wakeupStore2 = new WakeupStore({ filePath: path.join(dir, 'wakeup2.json') });
+  const wbStore2 = new WatchBranchStore({ filePath: path.join(dir, 'wb2.json') });
+  const hintsByBranch = new Map<string, Array<string | undefined>>();
+  const mgr2 = new WatchBranchManager({
+    store: wbStore2,
+    wakeupBridge: createWakeupBridge(wakeupStore2),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+    passExecutor: async (rec, opts) => {
+      const list = hintsByBranch.get(rec.branchId) ?? [];
+      list.push(opts.changeHint);
+      hintsByBranch.set(rec.branchId, list);
+      return { kind: 'sleep', nextCheckMs: 60_000, memo: 'still monitoring', statusSummary: 'still monitoring' };
+    },
+  });
+  t.after(async () => { await mgr2.destroy(); });
+
+  const sk = 'cc_group:grp_p2122';
+  await mgr2.startOrUpdateBranch(
+    { sessionKey: sk, topic: 'grp_p2122', workingDirectory: dir },
+    {
+      branchId: 'wb-empty-wp',
+      goal: 'no watchPaths parent supervisor',
+      watchPaths: [],
+      initialBoardStatus: { phase: 'starting', parentState: 'starting', headline: 'booting', updatedAt: Date.now() },
+    },
+  );
+  await mgr2.startOrUpdateBranch(
+    { sessionKey: sk, topic: 'grp_p2122', workingDirectory: dir },
+    {
+      branchId: 'wb-huge-wp',
+      goal: 'truncated watchPaths parent supervisor',
+      watchPaths: [hugeDir],
+    },
+  );
+
+  // Transition parent turn: idle -> busy -> failed
+  mgr2.beginParentTurn(sk, { source: 'user' });
+  await mgr2.runCheckNow('wb-empty-wp');
+  await mgr2.runCheckNow('wb-huge-wp');
+  assert.ok(String(hintsByBranch.get('wb-empty-wp')?.[0] || '').includes('watch_parent_status'), 'P2-2: empty watchPaths must receive parent changeHint');
+  assert.ok(String(hintsByBranch.get('wb-huge-wp')?.[0] || '').includes('watch_parent_status'), 'P2-2: truncated watchPaths (>1000) must still receive parent changeHint');
+  assert.equal(wbStore2.get('wb-empty-wp')?.boardStatus?.parentState, 'busy', 'P2-1: omitted board_status must derive live parentState=busy instead of keeping starting');
+
+  mgr2.endParentTurn(sk, { outcome: 'failed' });
+  await mgr2.runCheckNow('wb-empty-wp');
+  await mgr2.runCheckNow('wb-huge-wp');
+  assert.ok(String(hintsByBranch.get('wb-empty-wp')?.[1] || '').includes('watch_parent_status'));
+  assert.ok(String(hintsByBranch.get('wb-huge-wp')?.[1] || '').includes('watch_parent_status'));
+  assert.equal(wbStore2.get('wb-empty-wp')?.boardStatus?.parentState, 'last_turn_failed', 'P2-1: failed parent turn must reflect in derived parentState');
+
+  // P1-3 + P1-4 + P2-5: Routine user turns, mid-turn user overlaps, AND real AgentSession.handleExternalWakeup
+  // (`source: 'watch_branch'` -> 'external_wakeup:watch_branch' -> 'branch_wakeup') MUST all preserve zero-token
+  // disk skips (0 extra AI passes even mid-turn with forceAiEveryNSkips=1000), while an unexpected failure MUST
+  // immediately bust the skip cache!
+  const stableDir = path.join(dir, 'stable-disk');
+  fs.mkdirSync(stableDir, { recursive: true });
+  fs.writeFileSync(path.join(stableDir, 'job.status'), 'running\n', 'utf-8');
+  let p13AiPasses = 0;
+  const p13Hints: Array<string | undefined> = [];
+  const wakeupStore3 = new WakeupStore({ filePath: path.join(dir, 'wakeup3.json') });
+  const wbStore3 = new WatchBranchStore({ filePath: path.join(dir, 'wb3.json') });
+  const mgr3 = new WatchBranchManager({
+    store: wbStore3,
+    wakeupBridge: createWakeupBridge(wakeupStore3),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    forceAiEveryNSkips: 1000,
+    logEnabled: false,
+    passExecutor: async (_rec, opts) => {
+      p13AiPasses += 1;
+      p13Hints.push(opts.changeHint);
+      return { kind: 'sleep', nextCheckMs: 60_000, memo: `pass-${p13AiPasses}`, statusSummary: 'waiting' };
+    },
+  });
+  t.after(async () => { await mgr3.destroy(); });
+
+  const sk3 = `cc_group:grp_p13_${Date.now()}`;
+  const topic3 = sk3.slice('cc_group:'.length);
+  await mgr3.startOrUpdateBranch(
+    { sessionKey: sk3, topic: topic3, workingDirectory: dir },
+    { branchId: 'wb-p13', goal: 'preserve zero-token skips during chat & wakeups', watchPaths: [stableDir], maxChecks: 120 },
+  );
+  // Initial baseline check (checkCount=1)
+  await mgr3.runCheckNow('wb-p13');
+  assert.equal(p13AiPasses, 1);
+
+  // P1-3: 5 routine completed user turns BETWEEN checks on unchanged disk -> ALL 5 zero-token skip!
+  for (let i = 0; i < 5; i += 1) {
+    mgr3.beginParentTurn(sk3, { source: 'user' });
+    mgr3.endParentTurn(sk3, { outcome: 'completed' });
+    await mgr3.runCheckNow('wb-p13');
+  }
+  assert.equal(p13AiPasses, 1, 'P1-3: 5 routine completed user turns between checks must not trigger extra AI passes');
+  assert.equal(wbStore3.get('wb-p13')?.checkCount, 1);
+  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 5);
+
+  // P1-4: 10 real AgentSession.handleExternalWakeup({ source: 'watch_branch' }) turns, probing BOTH mid-turn & post-turn!
+  const wakeupRt: import('../types/tool').WatchBranchToolRuntime = {
+    startOrUpdate: (input, wd) => mgr3.startOrUpdateBranch({ sessionKey: sk3, topic: topic3, workingDirectory: wd || dir }, input),
+    list: (inc) => mgr3.listBranches(sk3, inc),
+    stop: (id, reason) => mgr3.stopBranch(sk3, id, reason),
+    stopAll: (reason) => mgr3.stopAllForSession(sk3, (reason as any) || 'manual_stop'),
+    beginParentTurn: (meta) => mgr3.beginParentTurn(sk3, meta),
+    endParentTurn: (meta) => mgr3.endParentTurn(sk3, meta),
+    recordParentToolEvent: (ev) => mgr3.recordParentToolEvent(sk3, ev),
+    drainObservations: () => mgr3.drainSessionObservations(sk3),
+    acknowledgeObservations: (ids) => mgr3.acknowledgeDeliveredObservations(sk3, ids),
+    flushUnconsumedObservations: (opts) => mgr3.flushUnconsumedObservationsForSession(sk3, opts),
+  };
+  const wakeupResponses = Array.from({ length: 10 }, () => async () => {
+    // Run a watch-branch check MID-TURN inside the real external_wakeup:watch_branch turn!
+    await mgr3.runCheckNow('wb-p13');
+    return { content: '已核对', toolCalls: [], usage: { promptTokens: 5, completionTokens: 3, totalTokens: 8 } };
+  });
+  const wakeupSession = new AgentSession(sk3, {
+    aiService: createScriptedAiService(wakeupResponses),
+    toolManager: new ToolManager(dir),
+    skillManager: new SkillManager(dir),
+    workingDirectory: dir,
+  });
+  for (let i = 0; i < 10; i += 1) {
+    const res = await wakeupSession.handleExternalWakeup(`wakeup-${i}`, {
+      source: 'watch_branch',
+      watchBranchRuntime: wakeupRt,
+    });
+    assert.equal(res.status, 'executed');
+    await mgr3.runCheckNow('wb-p13'); // post-turn check
+  }
+  assert.equal(mgr3.getParentStatusSnapshot(sk3).lastTurnSource, 'branch_wakeup', 'P1-4: handleExternalWakeup(source=watch_branch) must normalize to branch_wakeup');
+  assert.equal(p13AiPasses, 1, 'P1-4: 10 real handleExternalWakeup mid-turn + post-turn checks must produce 0 extra AI passes');
+  assert.equal(wbStore3.get('wb-p13')?.checkCount, 1);
+  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 25);
+
+  // P1-5 + P2-5 + P2-6: Mid-turn user overlap skips 0->1 AND 1->1 (recording busy='1'), then ONCE the turn
+  // completes (1->0), the next check MUST bust skip cache with a watch_parent_status changeHint!
+  mgr3.beginParentTurn(sk3, { source: 'user' });
+  await mgr3.runCheckNow('wb-p13'); // 0 -> 1: skips, records busy='1'
+  await mgr3.runCheckNow('wb-p13'); // 1 -> 1: still skips while turn stays in progress
+  assert.equal(p13AiPasses, 1, 'P2-5: mid-turn busy checks (0->1 and 1->1) must stay zero-token skipped');
+  assert.ok(String(wbStore3.get('wb-p13')?.lastFingerprint || '').endsWith('|p:1:ok:0'), 'P1-5: mid-turn skip must persist observed busy state');
+  mgr3.endParentTurn(sk3, { outcome: 'completed' });
+  await mgr3.runCheckNow('wb-p13'); // 1 -> 0: MUST bust cache immediately and emit watch_parent_status hint!
+  assert.equal(p13AiPasses, 2, 'P1-5/P2-6: completion after observed busy turn (1->0) must immediately trigger inspection');
+  assert.ok(String(p13Hints[1] || '').includes('watch_parent_status'), 'P1-5/P2-6: completion hint must point to watch_parent_status');
+  await mgr3.runCheckNow('wb-p13'); // subsequent idle check returns to zero-token skip
+  assert.equal(p13AiPasses, 2);
+
+  // Failure between checks MUST immediately bust skip cache!
+  mgr3.beginParentTurn(sk3, { source: 'user' });
+  mgr3.endParentTurn(sk3, { outcome: 'failed' });
+  await mgr3.runCheckNow('wb-p13');
+  assert.equal(p13AiPasses, 3, 'P1-3: abnormal parent turn failure must immediately trigger inspection');
+  assert.ok(String(p13Hints[2] || '').includes('watch_parent_status'));
+});
+

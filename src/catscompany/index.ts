@@ -33,6 +33,12 @@ import { WakeupStore, validateCatsCoWakeupRoute, type WakeupInboxRecord, type Wa
 import { WatchBranchManager, type WatchBranchWakeupBridge } from '../core/watch-branch-manager';
 import { WatchBranchStore } from '../core/watch-branch-store';
 import {
+  loadWatchBranchAutoStartConfig,
+  matchWatchBranchAutoStartRules,
+  resolveEnvWatchBranchAutoStartRules,
+  type WatchBranchAutoStartRule,
+} from '../core/watch-branch-auto-start';
+import {
   clearInterruptedTurn as clearInterruptedTurnMarker,
   classifyShutdownReason,
   collectInterruptedTurns,
@@ -815,6 +821,8 @@ export class CatsCompanyBot {
   };
   private readonly skillHubThinRpc: SkillHubThinRpcHandler;
   private readonly localControlConfig?: CatsCompanyConfig['localControl'];
+  private readonly watchBranchAutoStartConfigPath?: string;
+  private watchBranchAutoStartRules: WatchBranchAutoStartRule[] = [];
   private wakeupStore?: WakeupStore;
   private wakeupDispatcher?: WakeupDispatcher;
   private localControlServer?: LocalControlServer;
@@ -824,6 +832,7 @@ export class CatsCompanyBot {
 
   constructor(config: CatsCompanyConfig) {
     this.localControlConfig = config.localControl;
+    this.watchBranchAutoStartConfigPath = config.watchBranchAutoStartConfigPath;
     this.botUid = String(config.botUid || '').trim() || null;
     const runtimeRole: CatsCompanyRuntimeRole = config.runtimeRole === 'desktop' ? 'desktop' : 'server';
     const deviceCapabilities = capabilitiesForCatsCompanyRuntimeRole(runtimeRole);
@@ -2752,6 +2761,24 @@ export class CatsCompanyBot {
         // episode at all.
         activeTask.originatingSenderId = normalizeCatsUid(msg.senderId);
         activeTask.dispatchedAsTool = msg.envelope?.dispatchedAsTool === true;
+        await this.maybeAutoStartWatchBranches({
+          sessionKey: key,
+          topic: msg.topic,
+          userMessage,
+          artifactContextRef: msg.artifactContextRef,
+          artifactTaskRef: msg.artifactTaskRef,
+          dispatchedAsTool: msg.envelope?.dispatchedAsTool === true,
+          clearGeneration: entryClearGeneration,
+          stopGeneration: entryStopGeneration,
+          runtimeFeedback,
+        });
+        if (
+          this.shuttingDown
+          || entryClearGeneration !== this.getSessionClearGeneration(key)
+          || entryStopGeneration !== this.getSessionStopGeneration(key)
+        ) {
+          return;
+        }
         const captureTarget = captureInterruptedDeviceTarget(activeTask);
         const result = await session.handleMessage(userMessage, {
           transcriptInputIds,
@@ -5368,6 +5395,7 @@ export class CatsCompanyBot {
           Logger.info(`[${sessionKey}] destroy 已开始，丢弃已出队的 ${msg.source} 消息（未执行）`);
           return;
         }
+        const turnRuntimeFeedback: RuntimeFeedbackInput[] = [...(msg.runtimeFeedback ?? [])];
         if (msg.source === 'user') {
           task = this.beginConversationTask(
             sessionKey,
@@ -5381,6 +5409,24 @@ export class CatsCompanyBot {
           task.originatingSenderId = normalizeCatsUid(msg.senderId);
           task.dispatchedAsTool = msg.dispatchedAsTool === true;
           Logger.info(`[${sessionKey}] 队列任务已启动: run=${task.runID}, queueWaitMs=${Date.now() - msg.receivedAt}`);
+          await this.maybeAutoStartWatchBranches({
+            sessionKey,
+            topic: msg.topic,
+            userMessage: msg.userMessage,
+            artifactContextRef: msg.artifactContextRef,
+            artifactTaskRef: msg.artifactTaskRef,
+            dispatchedAsTool: msg.dispatchedAsTool === true,
+            clearGeneration,
+            stopGeneration,
+            runtimeFeedback: turnRuntimeFeedback,
+          });
+          if (
+            this.shuttingDown
+            || clearGeneration !== this.getSessionClearGeneration(sessionKey)
+            || stopGeneration !== this.getSessionStopGeneration(sessionKey)
+          ) {
+            return;
+          }
         }
         const activeTask = task;
         const captureTarget = captureInterruptedDeviceTarget(activeTask);
@@ -5427,7 +5473,7 @@ export class CatsCompanyBot {
             dispatchedAsTool: msg.dispatchedAsTool === true,
             deviceRpc: this.buildDeviceRpcTransport(captureTarget),
             thinToolRpc: this.maybeBuildThinToolRpcTransport(captureTarget),
-            runtimeFeedback: msg.runtimeFeedback,
+            runtimeFeedback: turnRuntimeFeedback,
             localFileGrants: msg.localFileGrants,
             taskFollowupProvider: activeTask ? this.createTaskFollowupProvider(sessionKey, activeTask) : undefined,
             pendingUserInputProvider: () => this.consumeQueuedUserInput(
@@ -5911,10 +5957,154 @@ export class CatsCompanyBot {
         },
         isOperational: () => !this.shuttingDown && this.connectorReady,
         validateRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
+        getParentSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
       });
+      this.watchBranchAutoStartRules = this.watchBranchAutoStartConfigPath
+        ? loadWatchBranchAutoStartConfig(this.watchBranchAutoStartConfigPath)
+        : resolveEnvWatchBranchAutoStartRules();
+      if (this.watchBranchAutoStartRules.length > 0) {
+        Logger.info(`[CatsCompany] 已加载 ${this.watchBranchAutoStartRules.length} 条 Watch Branch 入口自动挂载规则`);
+      }
     } catch (error: any) {
       Logger.warning(`[CatsCompany] 初始化 WatchBranchManager 失败，已降级关闭长周期巡检分支: ${error?.message || error}`);
       this.watchBranchManager = undefined;
+      this.watchBranchAutoStartRules = [];
+    }
+  }
+
+  private extractPlainTextForWatchAutoStart(userMessage: string | ContentBlock[]): string {
+    if (typeof userMessage === 'string') return userMessage;
+    if (!Array.isArray(userMessage)) return '';
+    return userMessage
+      .filter((block): block is Extract<ContentBlock, { type: 'text' }> => (
+        Boolean(block && block.type === 'text' && typeof (block as any).text === 'string')
+      ))
+      .map(block => block.text)
+      .join('\n');
+  }
+
+  private async maybeAutoStartWatchBranches(params: {
+    sessionKey: string;
+    topic: string;
+    userMessage: string | ContentBlock[];
+    artifactContextRef?: string;
+    artifactTaskRef?: string;
+    dispatchedAsTool?: boolean;
+    clearGeneration: number;
+    stopGeneration: number;
+    runtimeFeedback: RuntimeFeedbackInput[];
+  }): Promise<void> {
+    if (!this.watchBranchManager || this.watchBranchAutoStartRules.length === 0 || this.shuttingDown) {
+      return;
+    }
+    const userText = this.extractPlainTextForWatchAutoStart(params.userMessage);
+    const matched = matchWatchBranchAutoStartRules(this.watchBranchAutoStartRules, {
+      userText,
+      sessionKey: params.sessionKey,
+      artifactContextRef: params.artifactContextRef,
+      artifactTaskRef: params.artifactTaskRef,
+      dispatchedAsTool: params.dispatchedAsTool,
+    });
+    if (matched.length === 0) return;
+
+    const store = this.watchBranchManager.getStore();
+    const workingDirectory = this.runtime?.profile?.workingDirectory || process.cwd();
+    for (const item of matched) {
+      if (
+        this.shuttingDown
+        || params.clearGeneration !== this.getSessionClearGeneration(params.sessionKey)
+        || params.stopGeneration !== this.getSessionStopGeneration(params.sessionKey)
+      ) {
+        return;
+      }
+
+      // Resolve idempotent active branch or re-arm suffix (`-r2`..`-r100`) if a previous run ended in a terminal state.
+      let targetBranchId: string | null = null;
+      let existingActiveId: string | null = null;
+      let rearmedFromTerminal = false;
+      for (let attempt = 1; attempt <= 100; attempt += 1) {
+        const candidateId = attempt === 1 ? item.branchId : `${item.branchId}-r${attempt}`;
+        const existing = store.get(candidateId);
+        if (!existing) {
+          targetBranchId = candidateId;
+          rearmedFromTerminal = attempt > 1;
+          break;
+        }
+        if (existing.sessionKey === params.sessionKey && existing.status === 'active') {
+          existingActiveId = candidateId;
+          break;
+        }
+        // Terminal record (same session) or rare cross-session collision: keep scanning for an active match or fresh slot.
+      }
+
+      if (existingActiveId) {
+        params.runtimeFeedback.push({
+          source: 'watch_branch.auto_start',
+          message: `长周期监督分支 ${existingActiveId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}）已在后台运行中。`,
+          actionHint: `请直接复用该 branch_id="${existingActiveId}"，如已生成具体案例或输出目录可调用 start_watch_branch 收窄 watch_paths 并更新 target_ref，无需新建重复分支。`,
+        });
+        continue;
+      }
+      if (!targetBranchId) {
+        Logger.warning(
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 超过重挂上限，已跳过 (rule=${item.ruleId}, base=${item.branchId})`,
+        );
+        params.runtimeFeedback.push({
+          source: 'watch_branch.auto_start',
+          message: `规则 ${item.ruleId} 的历史监督分支已达重挂上限，本次未自动挂载新的 Watch Branch。`,
+          actionHint: '如需后台长周期监督，请手动调用 start_watch_branch 并指定新的 branch_id。',
+        });
+        continue;
+      }
+
+      let res: Awaited<ReturnType<WatchBranchManager['startOrUpdateBranch']>>;
+      try {
+        res = await this.watchBranchManager.startOrUpdateBranch(
+          { sessionKey: params.sessionKey, topic: params.topic, workingDirectory },
+          {
+            branchId: targetBranchId,
+            goal: item.goal,
+            wakeCondition: item.wakeCondition,
+            intervalSec: item.intervalSec,
+            initialDelaySec: item.initialDelaySec,
+            maxDurationHours: item.maxDurationHours,
+            maxChecks: item.maxChecks,
+            watchPaths: item.watchPaths,
+            replaceExisting: item.replaceExisting,
+            targetRef: item.targetRef,
+            initialBoardStatus: item.initialBoardStatus,
+          },
+        );
+      } catch (error: any) {
+        Logger.warning(
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 异常，已降级继续主回合 (rule=${item.ruleId}, branch=${targetBranchId}): ${error?.message || error}`,
+        );
+        continue;
+      }
+      if (!res.ok) {
+        Logger.warning(
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 失败 (rule=${item.ruleId}, branch=${targetBranchId}): ${res.code} ${res.error}`,
+        );
+        continue;
+      }
+      if (
+        this.shuttingDown
+        || params.clearGeneration !== this.getSessionClearGeneration(params.sessionKey)
+        || params.stopGeneration !== this.getSessionStopGeneration(params.sessionKey)
+      ) {
+        await this.watchBranchManager.stopBranch(params.sessionKey, targetBranchId, 'cancelled_during_auto_start').catch(() => {});
+        return;
+      }
+      Logger.info(
+        `[${params.sessionKey}] 已同步自动挂载 Watch Branch ${targetBranchId} (rule=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}${rearmedFromTerminal ? ', rearmed=true' : ''})`,
+      );
+      params.runtimeFeedback.push({
+        source: 'watch_branch.auto_start',
+        message: rearmedFromTerminal
+          ? `检测到上次同目标监督分支已结束，系统已同步重挂新的长周期监督分支 ${targetBranchId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}）。`
+          : `系统已同步启动长周期监督分支 ${targetBranchId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}），正在后台持续监督当前会话执行进展与关联目录。`,
+        actionHint: `后续若创建了更具体的案例或输出目录，请直接复用 branch_id="${targetBranchId}" 调用 start_watch_branch 收窄 watch_paths 并更新 target_ref，无需新建重复分支。`,
+      });
     }
   }
 
@@ -5932,8 +6122,9 @@ export class CatsCompanyBot {
       list: (includeRecent) => manager.listBranches(sessionKey, includeRecent),
       stop: (branchId, reason) => manager.stopBranch(sessionKey, branchId, reason),
       stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
-      beginParentTurn: () => manager.beginParentTurn(sessionKey),
-      endParentTurn: () => manager.endParentTurn(sessionKey),
+      beginParentTurn: (meta) => manager.beginParentTurn(sessionKey, meta),
+      endParentTurn: (meta) => manager.endParentTurn(sessionKey, meta),
+      recordParentToolEvent: (event) => manager.recordParentToolEvent(sessionKey, event),
       drainObservations: () => manager.drainSessionObservations(sessionKey),
       acknowledgeObservations: (observationIds) => manager.acknowledgeDeliveredObservations(sessionKey, observationIds),
       flushUnconsumedObservations: (options) => manager.flushUnconsumedObservationsForSession(sessionKey, options),
@@ -5999,6 +6190,7 @@ export class CatsCompanyBot {
         tokenFilePath,
         validateBindingRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
         getSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
+        getWatchBranchesSummary: (filter) => this.watchBranchManager?.getStore().buildLiveSummarySnapshot(undefined, filter) ?? null,
         onWakeupAccepted: (binding) => {
           if (!this.shuttingDown && this.connectorReady) {
             this.wakeupDispatcher?.scheduleSession(binding.sessionKey);

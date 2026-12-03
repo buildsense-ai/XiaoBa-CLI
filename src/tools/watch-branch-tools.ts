@@ -61,6 +61,10 @@ export class StartWatchBranchTool implements Tool {
           type: 'boolean',
           description: '可选。为 true 时先停止当前会话其他活跃的 Watch Branch，再启动本分支。',
         },
+        target_ref: {
+          type: 'string',
+          description: '可选。关联的外部目标标识（如案例 ID、作业 ID 或请求 ID，最多 128 字符），用于实时看板关联展示。',
+        },
       },
       required: ['goal'],
     },
@@ -85,6 +89,7 @@ export class StartWatchBranchTool implements Tool {
       maxChecks: typeof args?.max_checks === 'number' ? args.max_checks : undefined,
       watchPaths: Array.isArray(args?.watch_paths) ? args.watch_paths.map((v: unknown) => String(v || '')) : undefined,
       replaceExisting: args?.replace_existing === true,
+      targetRef: typeof args?.target_ref === 'string' ? args.target_ref : undefined,
     }, context.workingDirectory);
 
     if (!res.ok) {
@@ -104,7 +109,8 @@ export class StartWatchBranchTool implements Tool {
       res.maxChecksAdjustedFrom !== undefined
         ? `提示：请求的 max_checks=${res.maxChecksAdjustedFrom} 小于已完成巡检次数 (${rec.checkCount})，已自动调整为 ${rec.maxChecks} 以避免立即到期。`
         : '',
-      '权限模式：严格只读文件沙箱 (watch_read_file/watch_glob/watch_grep)',
+      '权限模式：严格只读沙箱 (watch_read_file/watch_glob/watch_grep/watch_parent_status)',
+      rec.targetRef ? `关联目标标识：${rec.targetRef}` : '',
     ];
     if (diag && diag.resolved.length > 0) {
       lines.push(`监控路径（已就绪）：${diag.resolved.join(', ')}`);
