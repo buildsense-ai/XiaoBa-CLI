@@ -11,6 +11,7 @@ import type { CurrentUserApprovalInput, GroupRosterEntry, TargetRoutes } from '.
 import { AIService } from '../utils/ai-service';
 import { ToolCall, ToolDefinition, ToolExecutionContext, ToolExecutor, ToolResult, ToolTranscriptMode } from '../types/tool';
 import { AIRequestOptions, StreamCallbacks, StreamRetryInfo } from '../providers/provider';
+import { PUBLIC_REPLY_HINT, publicReplyDeltas, removePublicReplyPrefix, type ReplyPreview } from './public-reply-preview';
 import { Logger } from '../utils/logger';
 import { isRateLimitErrorCode } from '../utils/rate-limit-error';
 import { MetricsCollector } from '../utils/metrics';
@@ -136,6 +137,7 @@ const TOOL_PRELUDE_PROGRESS_PATTERN =
  * 对话运行回调
  */
 export interface RunnerCallbacks {
+  openReplyPreview?: () => ReplyPreview | undefined;
   onWikiInjection?: (injection: WikiInjectionDisplay) => void;
   /** 流式文本片段 */
   onText?: (text: string) => void;
@@ -583,11 +585,14 @@ export class ConversationRunner {
       const perTurnRunnerHint = transientPolicy.injectRunnerHint
         ? buildPerTurnRunnerHint(requestTools)
         : null;
+      const replyPreview = this.stream && !this.suppressFinalResponse && !manualCreditResume
+        ? callbacks?.openReplyPreview?.() : undefined;
       const providerTransientHints = [
         ...runtimeTransientHints,
         ...(perTurnRunnerHint ? [perTurnRunnerHint] : []),
         ...nextTurnTransientHints,
         ...orchestrationHints,
+        ...(replyPreview ? [{ role: 'system', content: `${TRANSIENT_RUNNER_HINT_PREFIX}\n${PUBLIC_REPLY_HINT}`, __cacheScope: 'dynamic' } as Message] : []),
       ];
       let requestMessages = this.buildProviderInputMessages(messages, providerTransientHints, {
         includeCurrentDirectoryHint: transientPolicy.injectEnvironment,
@@ -668,7 +673,16 @@ export class ConversationRunner {
           pendingWiki.delete(message.syntheticObservationId);
           this.runObservation(() => callbacks?.onWikiInjection?.(injection));
         }
-        response = await this.requestModelResponse(requestMessages, requestTools, turns, callbacks);
+        const modelCallbacks = replyPreview ? {
+          ...callbacks,
+          onText: publicReplyDeltas(text => replyPreview.append(text)),
+          onRetry: (...args: Parameters<NonNullable<RunnerCallbacks['onRetry']>>) => {
+            replyPreview.discard();
+            return callbacks?.onRetry?.(...args);
+          },
+        } : callbacks;
+        response = await this.requestModelResponse(requestMessages, requestTools, turns, modelCallbacks);
+        if (replyPreview && response.content) response = { ...response, content: removePublicReplyPrefix(response.content) };
         if (manualCreditResume) {
           if (restoreProviderReplayToolCalls(response.content || '', this.buildRestorableReplayToolNameSet(requestTools)).toolCalls.length) {
             throw currentCreditTask()!.pause('恢复请求返回了文本形式的工具回放，未执行');
@@ -680,6 +694,7 @@ export class ConversationRunner {
           )))) throw currentCreditTask()!.pause('恢复请求重复了已保存的工具调用，未执行');
         }
       } catch (error: any) {
+        replyPreview?.discard();
         this.observeTranscript({ type: 'model_failed', model_call: turns, error_name: error?.name || 'Error' });
         this.runObservation(() => this.promptTraceLogger.recordError(turns, error));
         if (this.isMessageSurface() && isModelImageSafetyError(error)) {
@@ -747,7 +762,7 @@ export class ConversationRunner {
 
       // This response was generated before the user's correction. Keep its
       // usage, but discard its text and tool calls before they can be shown or run.
-      if (this.stageTaskFollowup()) continue;
+      if (this.stageTaskFollowup()) { replyPreview?.discard(); continue; }
 
       const transcriptText = stripAssistantTranscriptArtifacts(response.content || '');
       const transcriptPhase = response.toolCalls?.length ? 'tool_prelude' : 'reply';
@@ -785,6 +800,7 @@ export class ConversationRunner {
 
       if (!response.toolCalls || response.toolCalls.length === 0) {
         if (this.isEmptyMaxTokensResponse(response)) {
+          replyPreview?.discard();
           Logger.warning(`[${this.sessionLabel}Turn ${turns}] 模型输出达到 max_tokens 且没有可见内容或工具调用`);
           if (emptyMaxTokenRecoveries < MAX_EMPTY_MAX_TOKEN_RECOVERIES) {
             emptyMaxTokenRecoveries++;
@@ -797,6 +813,7 @@ export class ConversationRunner {
 
         const pending = await this.readPendingUserInput();
         if (this.stageTaskFollowup()) {
+          replyPreview?.discard();
           this.appendPendingUserInput(pending, messages, newMessages, turns);
           continue;
         }
@@ -831,7 +848,9 @@ export class ConversationRunner {
           newMessages.push(finalAssistantMessage);
         }
 
-        if (this.appendPendingUserInput(pending, messages, newMessages, turns)) continue;
+        if (this.appendPendingUserInput(pending, messages, newMessages, turns)) { replyPreview?.discard(); continue; }
+        if (visibleContent) replyPreview?.complete();
+        else replyPreview?.discard();
 
         if (this.isMessageSurface()) {
           let finalText = visibleContent;
@@ -873,6 +892,7 @@ export class ConversationRunner {
         };
       }
 
+      replyPreview?.discard();
       if (transcriptText) this.observeTranscript({
         type: 'assistant_message', text: transcriptText, phase: transcriptPhase, model_call: turns,
       });

@@ -374,6 +374,15 @@ export class MessageSender {
     });
   }
 
+  async sendReplyPreview(topic: string, streamId: string, runId: string, text: string): Promise<void> {
+    await this.bot.sendStructuredMessage({
+      topic_id: topic,
+      type: text ? 'stream_delta' : 'stream_cancel',
+      content: text,
+      metadata: { stream_id: streamId, run_id: runId, control: 'reply_preview' },
+    });
+  }
+
   async sendText(topic: string, text: string, options?: { replyTo?: number; metadata?: Record<string, unknown> }): Promise<number> {
     const { seq_id } = await this.send(topic, 'text', text, options?.metadata, options?.replyTo ? { replyTo: options.replyTo } : undefined);
     Logger.info(`Text 已发送: ${text.slice(0, 50)}...`);
@@ -408,7 +417,7 @@ export class MessageSender {
   async reply(
     topic: string,
     text: string,
-    options?: { replyTo?: number; turnDone?: string; turnProgress?: boolean }
+    options?: { replyTo?: number; turnDone?: string; turnProgress?: boolean; preview?: { streamId: string; runId: string } }
   ): Promise<number[]> {
     const normalized = typeof text === 'string'
       ? stripInternalAnnotations(text.trim())
@@ -427,12 +436,14 @@ export class MessageSender {
     const seqs: number[] = [];
     for (const [index, seg] of segments.entries()) {
       const isLast = index === segments.length - 1;
-      const metadata = isLast && turnMarker !== undefined
-        ? { catsco_turn_done: turnMarker }
-        : undefined;
+      const metadata = {
+        ...(isLast && turnMarker !== undefined ? { catsco_turn_done: turnMarker } : {}),
+        ...(options?.preview ? { turn_id: options.preview.runId } : {}),
+        ...(options?.preview && index === 0 ? { stream_id: options.preview.streamId } : {}),
+      };
       const seq = await this.sendText(topic, seg, {
         ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
-        ...(metadata ? { metadata } : {}),
+        ...(Object.keys(metadata).length ? { metadata } : {}),
       });
       if (Number.isFinite(seq) && seq > 0) seqs.push(seq);
     }

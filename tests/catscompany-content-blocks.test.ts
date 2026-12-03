@@ -173,6 +173,35 @@ describe('CatsCo content blocks', () => {
     assert.equal(sentThinking[0].metadata.delay_ms, 8000);
   });
 
+  test('human turns publish partial replies before completion and correlate the final reply', async () => {
+    const { bot } = createProcessHarness();
+    const runtime = bot as any;
+    const topic = 'p2p_1_43';
+    const sessionKey = 'reply-preview-test';
+    const sent: Array<{ streamId: string; runId: string; text: string }> = [];
+    let sawDelta!: () => void;
+    const firstDelta = new Promise<void>(resolve => { sawDelta = resolve; });
+    runtime.sender.sendReplyPreview = async (_topic: string, streamId: string, runId: string, text: string) => {
+      assert.equal(_topic, topic);
+      sent.push({ streamId, runId, text });
+      sawDelta();
+    };
+    const task = runtime.beginConversationTask(sessionKey, topic);
+    task.originatingSenderId = '1';
+    const preview = runtime.buildSessionCallbacks(topic, { sessionKey }).openReplyPreview();
+    assert.ok(preview);
+    preview.append('第一段');
+    await firstDelta;
+    assert.equal(sent[0].text, '第一段');
+    assert.equal(runtime.replyOptionsFor(sessionKey), undefined);
+    preview.append('，第二段');
+    preview.complete();
+    assert.deepEqual(runtime.replyOptionsFor(sessionKey).preview, { streamId: sent[0].streamId, runId: task.runID });
+    assert.equal(sent.map(frame => frame.text).join(''), '第一段，第二段');
+    runtime.finishConversationTask(sessionKey, task, { state: 'completed', summary: '' });
+    assert.equal(sent.at(-1)?.text, '');
+  });
+
   test('session callbacks do not emit progress after destroy', async () => {
     // 回归：destroy() 已开始时，模型流式/进度回调（assistant text、thinking、
     // tool start/end、retry）不得再向外部发送任何内容（review 2026-08-05）。

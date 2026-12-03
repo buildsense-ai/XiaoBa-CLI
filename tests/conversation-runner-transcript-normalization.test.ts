@@ -181,6 +181,29 @@ test('runner exposes assistant text before tool calls separately from working st
   assert.equal(result.response, '天气结果已整理。');
 });
 
+test('runner publishes marked public model deltas before completion and withholds internal annotations', async () => {
+  const deltas: string[] = [];
+  let completed = false;
+  const runner = new ConversationRunner({
+    async chatStream(messages, _tools, callbacks) {
+      assert.ok(messages.some(message => String(message.content).includes('[catsco_final_reply]')));
+      callbacks?.onText?.('[catsco_final');
+      callbacks?.onText?.('_reply]\n第一段');
+      assert.deepEqual(deltas, ['第一段']);
+      assert.equal(completed, false);
+      callbacks?.onText?.('，第二段 [');
+      callbacks?.onText?.('续聊凭据 internal-value]');
+      assert.equal(deltas.join(''), '第一段，第二段 ');
+      return makeFinalResponse('[catsco_final_reply]\n第一段，第二段 [续聊凭据 internal-value]');
+    },
+  } as any, new MockToolExecutor([], {}), { stream: true });
+  const result = await runner.run([{ role: 'user', content: '讲一个故事' }], {
+    openReplyPreview: () => ({ append: text => deltas.push(text), complete: () => { completed = true; }, discard: () => assert.fail('preview unexpectedly discarded') }),
+  });
+  assert.equal(completed, true);
+  assert.ok(!result.response.includes('[catsco_final_reply]'));
+});
+
 test('runner strips DeepSeek replay summary artifacts from final visible replies', async () => {
   const leakedReplay = [
     '明白，这次给你做个之前没做过的小游戏。',
