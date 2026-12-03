@@ -200,6 +200,7 @@ export interface MemoryBranchRuntime {
 }
 
 export interface AgentTurnCallbacks {
+  openReplyPreview?: RunnerCallbacks['openReplyPreview'];
   onWikiInjection?: RunnerCallbacks['onWikiInjection'];
   onText?: (text: string) => void;
   onAssistantText?: (text: string) => void | Promise<void>;
@@ -1096,6 +1097,7 @@ export class AgentTurnController {
 
   private toRunnerCallbacks(callbacks?: AgentTurnCallbacks, injectionTiming?: TurnInjectionTiming): RunnerCallbacks {
     const wrapped: RunnerCallbacks = {
+      openReplyPreview: callbacks?.openReplyPreview,
       onWikiInjection: callbacks?.onWikiInjection,
       onText: callbacks?.onText,
       onAssistantText: callbacks?.onAssistantText,

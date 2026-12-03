@@ -7,6 +7,21 @@ import { CatsSendError } from '../src/catscompany/client';
 import { MessageSender } from '../src/catscompany/message-sender';
 
 describe('CatsCompany MessageSender retry behavior', () => {
+  test('sends reply deltas without storage and correlates the durable final message', async () => {
+    const sent: any[] = [];
+    const sender = new MessageSender({
+      sendStructuredMessage: async (payload: any) => { sent.push(payload); return 1; },
+    } as any, 'https://app.example.test', 'cc_test');
+    await sender.sendReplyPreview('grp_8', 'preview-1', 'run-1', '第一段');
+    assert.equal(sent[0].type, 'stream_delta');
+    assert.equal(sent[0].content, '第一段');
+    assert.deepEqual(sent[0].metadata, { stream_id: 'preview-1', run_id: 'run-1', control: 'reply_preview' });
+    await sender.reply('grp_8', '第一段，第二段 [续聊凭据 internal-value]', { preview: { streamId: 'preview-1', runId: 'run-1' } });
+    assert.equal(sent[1].type, 'text');
+    assert.equal(sent[1].content, '第一段，第二段');
+    assert.equal(sent[1].metadata.stream_id, 'preview-1');
+    assert.equal(sent[1].metadata.turn_id, 'run-1');
+  });
   test('sends task status as a dedicated transient protocol message', async () => {
     const sent: any[] = [];
     const sender = new MessageSender({

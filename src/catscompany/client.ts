@@ -415,6 +415,7 @@ export class CatsClient extends EventEmitter {
   public supportsThinToolRpc = false;
   public supportsDeviceGrantRenewal = false;
   public supportsRemoteShellTimeout = false;
+  public supportsReplyPreview = false;
   private awaitingReady = false;
 
   public uid = '';
@@ -473,6 +474,7 @@ export class CatsClient extends EventEmitter {
     this.supportsThinToolRpc = false;
     this.supportsDeviceGrantRenewal = false;
     this.supportsRemoteShellTimeout = false;
+    this.supportsReplyPreview = false;
     this.connectionOpenedAt = 0;
     this.readyAt = 0;
     this.lastActivityAt = 0;
@@ -632,6 +634,8 @@ export class CatsClient extends EventEmitter {
           && msg.ctrl.params.features.includes('device_grant_renewal.v1');
         this.supportsRemoteShellTimeout = Array.isArray(msg.ctrl.params?.features)
           && msg.ctrl.params.features.includes('remote_shell_timeout.v1');
+        this.supportsReplyPreview = Array.isArray(msg.ctrl.params?.features)
+          && msg.ctrl.params.features.includes('reply_preview.v1');
         if (this.supportsThinToolRpc) {
           Logger.info('[CatsCompany] 服务端支持 thin_tool_rpc 轻量工具传输');
         }

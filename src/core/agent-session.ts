@@ -48,6 +48,7 @@ import { prepareForkMessages, truncateAtTurn } from './session-fork';
 import { PlanRuntime } from './plan-runtime';
 import { SubAgentManager } from './sub-agent-manager';
 import type { PendingUserInputProvider, TaskFollowupProvider } from './conversation-runner';
+import type { ReplyPreview } from './public-reply-preview';
 import { resolveModelContextWindow } from '../utils/model-context-window';
 import { parseSessionKeyV2 } from './session-router';
 import {
@@ -159,6 +160,7 @@ export type SystemPromptProvider = () => Promise<string> | string;
 
 /** 会话回调（由适配层提供） */
 export interface SessionCallbacks {
+  openReplyPreview?: () => ReplyPreview | undefined;
   onWikiInjection?: (injection: import('./synthetic-observation').WikiInjectionDisplay) => void;
   onText?: (text: string) => void;
   onAssistantText?: (text: string) => void | Promise<void>;

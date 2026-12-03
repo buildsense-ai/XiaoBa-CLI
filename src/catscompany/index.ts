@@ -61,6 +61,7 @@ import type { SubAgentInfo } from '../core/sub-agent-session';
 import { ChannelCallbacks, CurrentUserApprovalInput, DeviceRpcTransport, GroupRosterEntry, TargetRoutes, ThinToolRpcTransport, ToolErrorCode, ToolExecutionConfirmationRequest, ToolExecutionConfirmationResult, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
 import { ContentBlock } from '../types';
 import type { PendingUserInput, TaskFollowupProvider } from '../core/conversation-runner';
+import type { ReplyPreview } from '../core/public-reply-preview';
 import type { StreamRetryInfo } from '../providers/provider';
 import type { DeviceGrantOperation, ExecutionScope, ScopedDeviceGrant, ScopedDeviceSelection, ScopedLocalDeviceGrant, ScopedLocalFileGrant, SkillConnectorGrant } from '../types/session-identity';
 import { AdapterRuntimeBundle, createAdapterRuntime } from '../runtime/adapter-runtime';
@@ -236,6 +237,7 @@ interface ActiveConversationTask {
   topic: string;
   artifactTaskRef?: string;
   finished: boolean;
+  replyPreview?: ReplyPreview & { streamId: string; ready: boolean };
   followUpsClosed?: boolean;
   /** External wakeup turns rely on durable WakeupInbox instead of interrupted-turn recovery. */
   skipInterruptedTurnRecovery?: boolean;
@@ -2085,6 +2087,57 @@ export class CatsCompanyBot {
           || callbackStopGeneration !== this.getSessionStopGeneration(opts.sessionKey))),
     );
     return {
+      openReplyPreview: opts?.sessionKey && !opts.channelSource ? () => {
+        if (!this.bot.supportsReplyPreview) return undefined;
+        const task = this.activeConversationTasks?.get(opts.sessionKey!);
+        if (!task || task.topic !== topic || task.finished || task.dispatchedAsTool || !task.originatingSenderId || isStaleCallback()) return undefined;
+        task.replyPreview?.discard();
+        const streamId = randomUUID();
+        let pending = '';
+        let sent = false;
+        let closed = false;
+        let written = 0;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const publish = (text: string) => {
+          if (this.bot.supportsReplyPreview) {
+            void this.sender.sendReplyPreview(topic, streamId, task.runID, text).catch(() => undefined);
+          }
+        };
+        const flush = () => {
+          clearTimeout(timer);
+          timer = undefined;
+          if (!pending || closed || isStaleCallback() || (!sent && !pending.trim())) return;
+          sent = true;
+          publish(pending);
+          pending = '';
+        };
+        const preview: NonNullable<ActiveConversationTask['replyPreview']> = {
+          streamId,
+          ready: false,
+          append: text => {
+            if (closed || isStaleCallback() || written >= 12_000) return;
+            const next = text.slice(0, 12_000 - written);
+            written += next.length;
+            pending += next;
+            if (sent) timer ??= setTimeout(flush, 55);
+            else if (pending.trim()) flush();
+          },
+          complete: () => {
+            flush();
+            preview.ready = sent && !closed;
+          },
+          discard: () => {
+            if (closed) return;
+            closed = true;
+            preview.ready = false;
+            clearTimeout(timer);
+            pending = '';
+            if (sent) publish('');
+          },
+        };
+        task.replyPreview = preview;
+        return preview;
+      } : undefined,
       onWikiInjection: injection => {
         if (isStaleCallback() || suppressToolProgress) return;
         void this.sender.sendWikiInjection(topic, injection, opts?.promptSeq || this.replyOptionsFor(opts?.sessionKey)?.replyTo)
@@ -2202,6 +2255,7 @@ export class CatsCompanyBot {
   }
 
   private async onMessage(ctx: MessageContext): Promise<void> {
+    if (ctx.seq === 0 && ctx.metadata?.control === 'reply_preview') return;
     // Run-scoped task controls are transient signals, not chat: seq 0, empty
     // content, and no legitimate read of anything except the run they name.
     // They are answered here, before the bot-call channel note, the self-sender
@@ -2323,11 +2377,14 @@ export class CatsCompanyBot {
   private replyOptionsFor(
     sessionKey?: string,
     opts?: { progress?: boolean },
-  ): { replyTo?: number; turnDone?: string; turnProgress?: boolean } | undefined {
+  ): { replyTo?: number; turnDone?: string; turnProgress?: boolean; preview?: { streamId: string; runId: string } } | undefined {
     if (!sessionKey) return undefined;
     // 没有可信登记就等于不是平台派活，一律不加标记（否则每条消息都多背一个
     // 对平台毫无意义的字段）。拿不准时不猜：认错会把 A 的结果交付给 B。
-    return this.replyTracker().forReply(sessionKey, opts);
+    const tracked = this.replyTracker().forReply(sessionKey, opts);
+    const task = !opts?.progress ? this.activeConversationTasks?.get(sessionKey) : undefined;
+    if (!task?.replyPreview?.ready) return tracked;
+    return { ...tracked, preview: { streamId: task.replyPreview.streamId, runId: task.runID } };
   }
 
   private acceptArtifactTaskReceipt(taskRef?: string, now = Date.now()): boolean {
@@ -2976,6 +3033,7 @@ export class CatsCompanyBot {
   ): void {
     if (!task || task.finished) return;
     task.finished = true;
+    task.replyPreview?.discard();
     // Any terminal outcome retires the interruption marker: the turn either
     // finished, failed on its own, or the user asked it to stop. Only a
     // process death may leave a marker behind for the next start() to resume.
