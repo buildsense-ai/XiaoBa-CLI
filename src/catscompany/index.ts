@@ -2103,7 +2103,7 @@ export class CatsCompanyBot {
         const flush = () => {
           clearTimeout(timer);
           timer = undefined;
-          if (!pending || closed || isStaleCallback()) return;
+          if (!pending || closed || isStaleCallback() || (!sent && !pending.trim())) return;
           sent = true;
           publish(pending);
           pending = '';
@@ -2116,7 +2116,8 @@ export class CatsCompanyBot {
             const next = text.slice(0, 12_000 - written);
             written += next.length;
             pending += next;
-            timer ??= setTimeout(flush, 55);
+            if (sent) timer ??= setTimeout(flush, 55);
+            else if (pending.trim()) flush();
           },
           complete: () => {
             flush();
