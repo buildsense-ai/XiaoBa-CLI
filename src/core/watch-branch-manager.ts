@@ -805,9 +805,8 @@ export class WatchBranchManager {
 
     const watchPathDiagnostics = inspectWatchPaths(ctx.workingDirectory, watchPaths);
     const initialPathFp = await computeWatchPathsFingerprintAsync(ctx.workingDirectory, watchPaths);
-    const initialFingerprint = initialPathFp
-      ? `${initialPathFp}|p:${this.computeParentStateSignature(ctx.sessionKey)}`
-      : undefined;
+    const initialParentSig = this.computeParentStateSignature(ctx.sessionKey);
+    const initialFingerprint = `${initialPathFp ?? 'none'}|p:${initialParentSig}`;
     const resolvedBoardStatus = initialBoardStatus
       ? {
           ...initialBoardStatus,
@@ -1256,66 +1255,67 @@ export class WatchBranchManager {
     let passConfigVersion = record.configVersion || 1;
 
     try {
-      // Optional zero-token async watchPaths + parent-state fingerprint precheck (abortable, non-blocking).
+      // Unconditional parent-state signature + optional zero-token async watchPaths fingerprint precheck.
       let changeHint: string | undefined;
+      let pathFp: string | null = null;
       if (record.watchPaths.length > 0) {
-        const pathFp = await computeWatchPathsFingerprintAsync(record.workingDirectory, record.watchPaths, {
+        pathFp = await computeWatchPathsFingerprintAsync(record.workingDirectory, record.watchPaths, {
           signal: abortController.signal,
         });
         if (abortController.signal.aborted || this.shuttingDown) return;
-        const postFpRecord = this.store.get(branchId);
-        if (!postFpRecord || postFpRecord.status !== 'active' || (postFpRecord.configVersion || 1) !== passConfigVersion) {
-          return;
-        }
-        const parentSig = this.computeParentStateSignature(postFpRecord.sessionKey);
-        const currentFp = pathFp ? `${pathFp}|p:${parentSig}` : null;
-        if (
-          currentFp
-          && postFpRecord.checkCount > 0
-          && postFpRecord.lastFingerprint === currentFp
-          && postFpRecord.skippedCount < this.forceAiEveryNSkips
-        ) {
-          const nextCheckAt = nowMs + postFpRecord.intervalMs;
-          await this.store.mutate((draft) => {
-            const cur = draft.branches[branchId];
-            if (!cur || cur.status !== 'active' || (cur.configVersion || 1) !== passConfigVersion) {
-              return { result: false, persist: false };
-            }
-            cur.skippedCount += 1;
-            cur.lastCheckAt = nowMs;
-            cur.nextCheckAt = nextCheckAt;
-            cur.updatedAt = nowMs;
-            return { result: true, persist: true };
-          });
-          this.armCheckTimer(branchId, nextCheckAt);
-          return;
-        }
-        if (currentFp && postFpRecord.lastFingerprint && currentFp !== postFpRecord.lastFingerprint) {
-          const [prevPathFp, prevParentSig] = postFpRecord.lastFingerprint.split('|p:');
-          const pathChanged = prevPathFp !== pathFp;
-          const parentChanged = prevParentSig !== parentSig;
-          if (pathChanged && parentChanged) {
-            changeHint = '检测到监控路径文件变化且主会话状态已迁移，请同时核查最新产出与 watch_parent_status。';
-          } else if (parentChanged) {
-            changeHint = '检测到主会话运行状态或回合结果发生变化，请调用 watch_parent_status 核实主 Agent 进展。';
-          } else {
-            changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
-          }
-        } else if (postFpRecord.skippedCount >= this.forceAiEveryNSkips) {
-          changeHint = `连续 ${postFpRecord.skippedCount} 轮监控路径与主会话指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
-        }
-        if (currentFp) {
-          await this.store.mutate((draft) => {
-            const cur = draft.branches[branchId];
-            if (!cur || cur.status !== 'active' || (cur.configVersion || 1) !== passConfigVersion) {
-              return { result: false, persist: false };
-            }
-            cur.lastFingerprint = currentFp;
-            cur.skippedCount = 0;
-            return { result: true, persist: true };
-          });
-        }
       }
+      const postFpRecord = this.store.get(branchId);
+      if (!postFpRecord || postFpRecord.status !== 'active' || (postFpRecord.configVersion || 1) !== passConfigVersion) {
+        return;
+      }
+      const parentSig = this.computeParentStateSignature(postFpRecord.sessionKey);
+      const combinedFp = `${pathFp ?? 'none'}|p:${parentSig}`;
+      const canSkipZeroToken = (
+        postFpRecord.watchPaths.length > 0
+        && pathFp !== null
+        && postFpRecord.checkCount > 0
+        && postFpRecord.lastFingerprint === combinedFp
+        && postFpRecord.skippedCount < this.forceAiEveryNSkips
+      );
+      if (canSkipZeroToken) {
+        const nextCheckAt = nowMs + postFpRecord.intervalMs;
+        await this.store.mutate((draft) => {
+          const cur = draft.branches[branchId];
+          if (!cur || cur.status !== 'active' || (cur.configVersion || 1) !== passConfigVersion) {
+            return { result: false, persist: false };
+          }
+          cur.skippedCount += 1;
+          cur.lastCheckAt = nowMs;
+          cur.nextCheckAt = nextCheckAt;
+          cur.updatedAt = nowMs;
+          return { result: true, persist: true };
+        });
+        this.armCheckTimer(branchId, nextCheckAt);
+        return;
+      }
+      if (postFpRecord.lastFingerprint && postFpRecord.lastFingerprint !== combinedFp) {
+        const [prevPathFp, prevParentSig] = postFpRecord.lastFingerprint.split('|p:');
+        const pathChanged = pathFp !== null && prevPathFp !== 'none' && prevPathFp !== pathFp;
+        const parentChanged = prevParentSig !== undefined && prevParentSig !== parentSig;
+        if (pathChanged && parentChanged) {
+          changeHint = '检测到监控路径文件变化且主会话状态已迁移，请同时核查最新产出与 watch_parent_status。';
+        } else if (parentChanged) {
+          changeHint = '检测到主会话运行状态或回合结果发生变化，请调用 watch_parent_status 核实主 Agent 进展。';
+        } else if (pathChanged) {
+          changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
+        }
+      } else if (postFpRecord.watchPaths.length > 0 && pathFp !== null && postFpRecord.skippedCount >= this.forceAiEveryNSkips) {
+        changeHint = `连续 ${postFpRecord.skippedCount} 轮监控路径与主会话指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
+      }
+      await this.store.mutate((draft) => {
+        const cur = draft.branches[branchId];
+        if (!cur || cur.status !== 'active' || (cur.configVersion || 1) !== passConfigVersion) {
+          return { result: false, persist: false };
+        }
+        cur.lastFingerprint = combinedFp;
+        cur.skippedCount = 0;
+        return { result: true, persist: true };
+      });
 
       const aiService = this.passExecutor ? undefined : this.resolveAiService();
       if (!this.passExecutor && !aiService) {
@@ -1394,11 +1394,22 @@ export class WatchBranchManager {
       const nextPhase = fallbackPhase === 'completed' || !prevPhase || prevPhase === 'starting'
         ? fallbackPhase
         : prevPhase;
+      // Derive live parentState from current session snapshot rather than carrying stale initial values (e.g. 'starting').
+      const parentSnap = this.getParentStatusSnapshot(cur.sessionKey);
+      const derivedParentState = parentSnap.busy || parentSnap.inParentTurn
+        ? 'busy'
+        : parentSnap.lastTurnOutcome === 'failed'
+          ? 'last_turn_failed'
+          : parentSnap.lastTurnOutcome === 'cancelled'
+            ? 'last_turn_cancelled'
+            : parentSnap.lastTurnEndedAt
+              ? 'idle'
+              : undefined;
       return {
         phase: nextPhase,
         headline: normalizeBoundedText(fallbackHeadline, 240),
         ...(cur.boardStatus?.currentStep ? { currentStep: cur.boardStatus.currentStep } : {}),
-        ...(cur.boardStatus?.parentState ? { parentState: cur.boardStatus.parentState } : {}),
+        ...(derivedParentState ? { parentState: derivedParentState } : {}),
         attention: fallbackAttention,
         ...(inheritedTargetRef ? { targetRef: inheritedTargetRef } : {}),
         updatedAt: doneAt,

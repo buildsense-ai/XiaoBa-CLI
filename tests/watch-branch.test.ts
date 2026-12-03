@@ -1518,6 +1518,18 @@ test('LocalControlServer exposes authenticated read-only GET /v1/watch-branches 
   assert.equal(filteredJson.branches[0].branchId, 'wb-api-a');
   assert.equal(filteredJson.branches[0].boardStatus.currentStep, 'd1_qc');
   assert.equal(filteredJson.branches[0].boardStatus.targetRef, 'case_A');
+
+  // P3: limit query param bounds returned branches and rejects invalid bounds.
+  const limitedRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches?limit=2`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(limitedRes.status, 200);
+  const limitedJson = await limitedRes.json() as any;
+  assert.equal(limitedJson.branches.length, 2);
+  const badLimitRes = await fetch(`http://${addr.host}:${addr.port}/v1/watch-branches?limit=0`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(badLimitRes.status, 400);
 });
 
 test('WatchBranch auto-start config validation, safe path interpolation, deterministic idempotency, and CatsCompanyBot integration', async (t) => {
@@ -1802,5 +1814,198 @@ test('board_status advances from starting to monitoring/completed when omitted (
   await manager.runCheckNow('wb-p14');
   assert.equal(wbStore.get('wb-p14')?.status, 'completed');
   assert.equal(wbStore.get('wb-p14')?.boardStatus?.phase, 'completed', 'terminal notify without board_status must advance phase to completed');
+});
+
+test('PR #694 Monday review regressions: deterministic ID without target_ref (P1-1), terminal re-arm (P1-2), live parentState fallback (P2-1), unconditional parent changeHint (P2-2), and empty interpolated watchPaths guard (P2-4)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-pr694-monday-');
+  const hugeDir = path.join(dir, 'huge');
+  fs.mkdirSync(hugeDir, { recursive: true });
+  for (let i = 0; i < 1020; i += 1) {
+    fs.writeFileSync(path.join(hugeDir, `item_${String(i).padStart(4, '0')}.txt`), '1', 'utf-8');
+  }
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // P2-4: Rule whose only watchPaths depend on {{target_ref}} must skip when target_ref is unsafe/missing.
+  const cfgPath = path.join(dir, 'rules.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    version: 1,
+    rules: [
+      {
+        id: 'lenient-no-target',
+        enabled: true,
+        matchAllSubstrings: ['run-workflow'],
+        extractTargetRefPrefixes: ['req:'],
+        requireTargetRef: false,
+        branchIdPrefix: 'auto-len',
+        goalTemplate: 'supervise {{target_ref}}',
+        wakeCondition: 'done',
+        watchPaths: [dir],
+      },
+      {
+        id: 'path-only-target',
+        enabled: true,
+        matchAllSubstrings: ['strict-path-task'],
+        extractTargetRefPrefixes: ['id:'],
+        requireTargetRef: false,
+        branchIdPrefix: 'auto-strict',
+        goalTemplate: 'supervise {{target_ref}}',
+        wakeCondition: 'done',
+        watchPaths: [path.join(dir, '{{target_ref}}.json')],
+      },
+    ],
+  }), 'utf-8');
+
+  const rules = loadWatchBranchAutoStartConfig(cfgPath);
+  assert.equal(rules.length, 2);
+
+  // P2-4: traversal target_ref drops the only watchPath -> rule must NOT emit a misconfigured match
+  const droppedMatch = matchWatchBranchAutoStartRules(rules, {
+    userText: 'strict-path-task id:../etc/passwd',
+    sessionKey: 'cc_group:grp_p24',
+  });
+  assert.equal(droppedMatch.length, 0, 'rule with all watchPaths dropped due to unsafe target_ref must be skipped');
+
+  // P1-1 + P1-2 via CatsCompanyBot
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr1532';
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.localControlConfig = { enabled: false, storeFilePath: path.join(dir, 'wakeup.json') };
+  bot.watchBranchAutoStartConfigPath = cfgPath;
+  bot.watchBranchAutoStartRules = [];
+  bot.wakeupStartupRecovered = false;
+  bot.watchBranchStartupRecovered = false;
+  bot.sessionClearGeneration = new Map();
+  bot.sessionStopGeneration = new Map();
+  bot.runtime = {
+    profile: { workingDirectory: dir },
+    services: { aiService: createScriptedAiService([]) },
+  };
+  bot.sessionManager = { peek: () => undefined, destroy: async () => {} };
+  bot.messageQueue = new Map();
+  bot.pendingAttachments = new Map();
+  bot.subAgentEventRoutes = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.activeConversationTasks = new Map();
+  bot.bot = { disconnect: () => {} };
+  bot.stopDeviceRegistrationRefresh = () => {};
+  bot.waitForActiveHandlersToQuiesce = async () => {};
+  bot.finishActiveConversationTasksForShutdown = async () => {};
+  t.after(async () => { await bot.destroy().catch(() => {}); });
+
+  bot.initWatchBranchManager({ storeFilePath: path.join(dir, 'wb.json') });
+
+  // P1-1: 4 repeated triggers WITHOUT target_ref must reuse 1 active branch, never stacking 4 duplicates!
+  for (let i = 0; i < 4; i += 1) {
+    const fb: any[] = [];
+    await bot.maybeAutoStartWatchBranches({
+      sessionKey: 'cc_group:grp_p11',
+      topic: 'grp_p11',
+      userMessage: 'please execute run-workflow now',
+      clearGeneration: 0,
+      stopGeneration: 0,
+      runtimeFeedback: fb,
+    });
+    assert.equal(fb.length, 1);
+  }
+  const activeP11 = bot.getWatchBranchManager().listBranches('cc_group:grp_p11', false);
+  assert.equal(activeP11.length, 1, 'P1-1: repeated messages without target_ref must not stack duplicate active branches');
+
+  // P1-2: After branch stops (terminal), re-submitting same request_id re-arms `-r2` with feedback!
+  const fbFirst: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_p12',
+    topic: 'grp_p12',
+    userMessage: 'run-workflow req:req-777',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: fbFirst,
+  });
+  const firstId = bot.getWatchBranchManager().listBranches('cc_group:grp_p12', false)[0].branchId;
+  assert.equal(fbFirst.length, 1);
+  await bot.getWatchBranchManager().stopBranch('cc_group:grp_p12', firstId, 'manual_stop');
+  assert.equal(bot.getWatchBranchManager().getStore().get(firstId)?.status, 'stopped');
+
+  const fbRearm: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_p12',
+    topic: 'grp_p12',
+    userMessage: 'run-workflow req:req-777',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: fbRearm,
+  });
+  const activeAfterRearm = bot.getWatchBranchManager().listBranches('cc_group:grp_p12', false);
+  assert.equal(activeAfterRearm.length, 1, 'P1-2: re-submitting after terminal branch must spawn a fresh active branch');
+  assert.equal(activeAfterRearm[0].branchId, `${firstId}-r2`);
+  assert.equal(fbRearm.length, 1);
+  assert.ok(fbRearm[0].message.includes(`${firstId}-r2`));
+
+  // Third repeat while -r2 is active must reuse -r2 without creating -r3!
+  const fbReuseRearm: any[] = [];
+  await bot.maybeAutoStartWatchBranches({
+    sessionKey: 'cc_group:grp_p12',
+    topic: 'grp_p12',
+    userMessage: 'run-workflow req:req-777',
+    clearGeneration: 0,
+    stopGeneration: 0,
+    runtimeFeedback: fbReuseRearm,
+  });
+  assert.equal(bot.getWatchBranchManager().listBranches('cc_group:grp_p12', false).length, 1);
+  assert.equal(fbReuseRearm.length, 1);
+
+  // P2-1 + P2-2: Unconditional parent changeHint on BOTH empty watchPaths AND truncated (>1000 entries) watchPaths,
+  // plus live derived parentState when branch omits board_status!
+  const wakeupStore2 = new WakeupStore({ filePath: path.join(dir, 'wakeup2.json') });
+  const wbStore2 = new WatchBranchStore({ filePath: path.join(dir, 'wb2.json') });
+  const hintsByBranch = new Map<string, Array<string | undefined>>();
+  const mgr2 = new WatchBranchManager({
+    store: wbStore2,
+    wakeupBridge: createWakeupBridge(wakeupStore2),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+    passExecutor: async (rec, opts) => {
+      const list = hintsByBranch.get(rec.branchId) ?? [];
+      list.push(opts.changeHint);
+      hintsByBranch.set(rec.branchId, list);
+      return { kind: 'sleep', nextCheckMs: 60_000, memo: 'still monitoring', statusSummary: 'still monitoring' };
+    },
+  });
+  t.after(async () => { await mgr2.destroy(); });
+
+  const sk = 'cc_group:grp_p2122';
+  await mgr2.startOrUpdateBranch(
+    { sessionKey: sk, topic: 'grp_p2122', workingDirectory: dir },
+    {
+      branchId: 'wb-empty-wp',
+      goal: 'no watchPaths parent supervisor',
+      watchPaths: [],
+      initialBoardStatus: { phase: 'starting', parentState: 'starting', headline: 'booting', updatedAt: Date.now() },
+    },
+  );
+  await mgr2.startOrUpdateBranch(
+    { sessionKey: sk, topic: 'grp_p2122', workingDirectory: dir },
+    {
+      branchId: 'wb-huge-wp',
+      goal: 'truncated watchPaths parent supervisor',
+      watchPaths: [hugeDir],
+    },
+  );
+
+  // Transition parent turn: idle -> busy -> failed
+  mgr2.beginParentTurn(sk, { source: 'user' });
+  await mgr2.runCheckNow('wb-empty-wp');
+  await mgr2.runCheckNow('wb-huge-wp');
+  assert.ok(String(hintsByBranch.get('wb-empty-wp')?.[0] || '').includes('watch_parent_status'), 'P2-2: empty watchPaths must receive parent changeHint');
+  assert.ok(String(hintsByBranch.get('wb-huge-wp')?.[0] || '').includes('watch_parent_status'), 'P2-2: truncated watchPaths (>1000) must still receive parent changeHint');
+  assert.equal(wbStore2.get('wb-empty-wp')?.boardStatus?.parentState, 'busy', 'P2-1: omitted board_status must derive live parentState=busy instead of keeping starting');
+
+  mgr2.endParentTurn(sk, { outcome: 'failed' });
+  await mgr2.runCheckNow('wb-empty-wp');
+  await mgr2.runCheckNow('wb-huge-wp');
+  assert.ok(String(hintsByBranch.get('wb-empty-wp')?.[1] || '').includes('watch_parent_status'));
+  assert.ok(String(hintsByBranch.get('wb-huge-wp')?.[1] || '').includes('watch_parent_status'));
+  assert.equal(wbStore2.get('wb-empty-wp')?.boardStatus?.parentState, 'last_turn_failed', 'P2-1: failed parent turn must reflect in derived parentState');
 });
 

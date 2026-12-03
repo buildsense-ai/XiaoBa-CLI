@@ -5854,6 +5854,7 @@ export class CatsCompanyBot {
     });
     if (matched.length === 0) return;
 
+    const store = this.watchBranchManager.getStore();
     const workingDirectory = this.runtime?.profile?.workingDirectory || process.cwd();
     for (const item of matched) {
       if (
@@ -5863,15 +5864,43 @@ export class CatsCompanyBot {
       ) {
         return;
       }
-      const existing = this.watchBranchManager.getStore().get(item.branchId);
-      if (existing) {
-        if (existing.sessionKey === params.sessionKey && existing.status === 'active') {
-          params.runtimeFeedback.push({
-            source: 'watch_branch.auto_start',
-            message: `长周期监督分支 ${item.branchId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}）已在后台运行中。`,
-            actionHint: `请直接复用该 branch_id="${item.branchId}"，如已生成具体案例或输出目录可调用 start_watch_branch 收窄 watch_paths 并更新 target_ref，无需新建重复分支。`,
-          });
+
+      // Resolve idempotent active branch or re-arm suffix (`-r2`..`-r100`) if a previous run ended in a terminal state.
+      let targetBranchId: string | null = null;
+      let existingActiveId: string | null = null;
+      let rearmedFromTerminal = false;
+      for (let attempt = 1; attempt <= 100; attempt += 1) {
+        const candidateId = attempt === 1 ? item.branchId : `${item.branchId}-r${attempt}`;
+        const existing = store.get(candidateId);
+        if (!existing) {
+          targetBranchId = candidateId;
+          rearmedFromTerminal = attempt > 1;
+          break;
         }
+        if (existing.sessionKey === params.sessionKey && existing.status === 'active') {
+          existingActiveId = candidateId;
+          break;
+        }
+        // Terminal record (same session) or rare cross-session collision: keep scanning for an active match or fresh slot.
+      }
+
+      if (existingActiveId) {
+        params.runtimeFeedback.push({
+          source: 'watch_branch.auto_start',
+          message: `长周期监督分支 ${existingActiveId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}）已在后台运行中。`,
+          actionHint: `请直接复用该 branch_id="${existingActiveId}"，如已生成具体案例或输出目录可调用 start_watch_branch 收窄 watch_paths 并更新 target_ref，无需新建重复分支。`,
+        });
+        continue;
+      }
+      if (!targetBranchId) {
+        Logger.warning(
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 超过重挂上限，已跳过 (rule=${item.ruleId}, base=${item.branchId})`,
+        );
+        params.runtimeFeedback.push({
+          source: 'watch_branch.auto_start',
+          message: `规则 ${item.ruleId} 的历史监督分支已达重挂上限，本次未自动挂载新的 Watch Branch。`,
+          actionHint: '如需后台长周期监督，请手动调用 start_watch_branch 并指定新的 branch_id。',
+        });
         continue;
       }
 
@@ -5880,7 +5909,7 @@ export class CatsCompanyBot {
         res = await this.watchBranchManager.startOrUpdateBranch(
           { sessionKey: params.sessionKey, topic: params.topic, workingDirectory },
           {
-            branchId: item.branchId,
+            branchId: targetBranchId,
             goal: item.goal,
             wakeCondition: item.wakeCondition,
             intervalSec: item.intervalSec,
@@ -5895,13 +5924,13 @@ export class CatsCompanyBot {
         );
       } catch (error: any) {
         Logger.warning(
-          `[${params.sessionKey}] 入口自动挂载 Watch Branch 异常，已降级继续主回合 (rule=${item.ruleId}, branch=${item.branchId}): ${error?.message || error}`,
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 异常，已降级继续主回合 (rule=${item.ruleId}, branch=${targetBranchId}): ${error?.message || error}`,
         );
         continue;
       }
       if (!res.ok) {
         Logger.warning(
-          `[${params.sessionKey}] 入口自动挂载 Watch Branch 失败 (rule=${item.ruleId}, branch=${item.branchId}): ${res.code} ${res.error}`,
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 失败 (rule=${item.ruleId}, branch=${targetBranchId}): ${res.code} ${res.error}`,
         );
         continue;
       }
@@ -5910,16 +5939,18 @@ export class CatsCompanyBot {
         || params.clearGeneration !== this.getSessionClearGeneration(params.sessionKey)
         || params.stopGeneration !== this.getSessionStopGeneration(params.sessionKey)
       ) {
-        await this.watchBranchManager.stopBranch(params.sessionKey, item.branchId, 'cancelled_during_auto_start').catch(() => {});
+        await this.watchBranchManager.stopBranch(params.sessionKey, targetBranchId, 'cancelled_during_auto_start').catch(() => {});
         return;
       }
       Logger.info(
-        `[${params.sessionKey}] 已同步自动挂载 Watch Branch ${item.branchId} (rule=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''})`,
+        `[${params.sessionKey}] 已同步自动挂载 Watch Branch ${targetBranchId} (rule=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}${rearmedFromTerminal ? ', rearmed=true' : ''})`,
       );
       params.runtimeFeedback.push({
         source: 'watch_branch.auto_start',
-        message: `系统已同步启动长周期监督分支 ${item.branchId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}），正在后台持续监督当前会话执行进展与关联目录。`,
-        actionHint: `后续若创建了更具体的案例或输出目录，请直接复用 branch_id="${item.branchId}" 调用 start_watch_branch 收窄 watch_paths 并更新 target_ref，无需新建重复分支。`,
+        message: rearmedFromTerminal
+          ? `检测到上次同目标监督分支已结束，系统已同步重挂新的长周期监督分支 ${targetBranchId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}）。`
+          : `系统已同步启动长周期监督分支 ${targetBranchId}（规则=${item.ruleId}${item.targetRef ? `, target_ref=${item.targetRef}` : ''}），正在后台持续监督当前会话执行进展与关联目录。`,
+        actionHint: `后续若创建了更具体的案例或输出目录，请直接复用 branch_id="${targetBranchId}" 调用 start_watch_branch 收窄 watch_paths 并更新 target_ref，无需新建重复分支。`,
       });
     }
   }

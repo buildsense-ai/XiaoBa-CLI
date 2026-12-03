@@ -11,10 +11,17 @@ Native, general-purpose long-lived branch runtime for monitoring hours-long exte
    - Uses lightweight branch model (`memoryBranch.aiService` when tool-calling-capable) with fallback to primary `aiService`.
 
 2. **Realpath Sandbox & Read-Only Guard (`WatchReadScope`)**
-   - Branch-internal tools (`watch_read_file`, `watch_glob`, `watch_grep`, `branch_sleep`, `branch_notify_parent`) are strictly scoped to `WatchBranchSession` and registered in `LOW_RISK_TOOLS`. Arbitrary shell execution is intentionally omitted in v1 so Watch Branches remain strictly read-only file/log observers.
+   - Branch-internal tools (`watch_read_file`, `watch_glob`, `watch_grep`, `watch_parent_status`, `branch_sleep`, `branch_notify_parent`) are strictly scoped to `WatchBranchSession` and registered in `LOW_RISK_TOOLS`. Arbitrary shell execution is intentionally omitted so Watch Branches remain strictly read-only file/log and same-session status observers.
+   - `watch_parent_status` exposes strictly same-session, metadata-only runtime state (`busy`, `in_parent_turn`, `idle_sec`, `last_turn_outcome`, active tool names/categories, and a bounded ring buffer of sanitized tool events reusing PR `#685` redaction; zero raw prompts/args/outputs). Parent turn transitions are folded into the precheck signature so completions/failures surface a `changeHint` even when disk files are unchanged or `watch_paths` is empty/truncated.
    - All file reads, directory traversals, grep scans, and change-fingerprint prechecks use non-blocking `fs.promises` with `AbortSignal` and per-scan deadlines so large directories never freeze the main event loop.
+   - `watch_glob` matches while walking (bounded by `maxVisitedEntries: 5000`) so large sibling trees never crowd out target files. `computeWatchPathsFingerprintAsync` fails open (`null`) if a watched tree exceeds `1000` entries so changes in later entries are never falsely skipped; note that fail-open disables zero-token skip for broad roots, so callers should narrow `watch_paths` to a specific run/case directory once created.
    - All file/glob/grep accesses and change-fingerprint scans resolve `fs.promises.realpath` against authorized roots `[workingDirectory, ...watchPaths]`, rejecting URLs, symlink escapes, CatsCo managed attachment/download caches (`tmp/downloads`, `data/attachments`, `PathResolver.getAttachmentsPath('catscompany')`), and sensitive credential/state files (`.env*`, `control.token`, `.ssh/*`, private keys, internal `catscompany-wakeup` / `watch-branches` state).
    - On CLI/strict surfaces, `start_watch_branch` classifies `watch_paths` via `classifyReadTargetsRisk` (matching `read_file`: workspace-local is `low`, out-of-workspace requires confirmation as `medium`, sensitive paths are `high`), while CatsCo virtual employee surfaces remain frictionless.
+
+3. **Structured Board Status, Control Query & Ingress Auto-Attach**
+   - `branch_sleep` and `branch_notify_parent` accept an optional `board_status` payload (`phase`, `headline`, `current_step`, `parent_state`, `attention`, `details`, `target_ref`) persisted on `WatchBranchRecord` and exported in `<data>/watch-branches/live-summary.json` (active branches sorted ahead of terminal history).
+   - `LocalControlServer` exposes authenticated read-only `GET /v1/watch-branches` (supporting `?status=`, `?target_ref=`, and `?limit=1..200`, filtered before slicing and never leaking raw `sessionKey`/`topic`).
+   - `CatsCompanyBot` supports opt-in T=0 ingress auto-attach via `XIAOBA_WATCH_BRANCH_AUTO_START_CONFIG` (`src/core/watch-branch-auto-start.ts`), spawning/reusing session-scoped deterministic Watch Branches right before authenticated human user turns (with safe single-segment `{{target_ref}}` path substitution, terminal `-r<N>` re-arming, `/stop`/`/clear` race guards, failure isolation, and `runtimeFeedback` carrying `branch_id`).
 
 3. **Transactional Outbox & Dual-Channel Delivery (`src/core/watch-branch-store.ts`, `src/core/watch-branch-manager.ts`)**
    - State persists atomically to `<data>/watch-branches/state.json` (`0600`, symlink-rejected, corrupt-file backup) with redacted summary snapshot `<data>/watch-branches/live-summary.json`.
@@ -35,4 +42,4 @@ Native, general-purpose long-lived branch runtime for monitoring hours-long exte
 
 - Per-session active cap: `8`; global active cap: `32` (bounded by shared `WakeupStore` active binding cap).
 - Interval clamped to `[15s, 3600s]` (default `60s`); wall-clock budget default `12h` (max `72h`); max AI checks default `120` (max `500`); consecutive failure circuit breaker default `5`.
-- Test/override env var: `XIAOBA_WATCH_BRANCH_STORE_PATH`.
+- Test/override env vars: `XIAOBA_WATCH_BRANCH_STORE_PATH`, `XIAOBA_WATCH_BRANCH_AUTO_START_CONFIG`.

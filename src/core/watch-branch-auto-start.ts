@@ -183,9 +183,15 @@ export function loadWatchBranchAutoStartConfig(filePath: string): WatchBranchAut
       Logger.warning(`[WatchBranchAutoStart] 配置文件格式无效 (需 version=1 且包含 rules 数组): ${resolved}`);
       return [];
     }
+    const rawRules = parsed.rules as unknown[];
+    if (rawRules.length > MAX_AUTO_START_RULES) {
+      Logger.warning(
+        `[WatchBranchAutoStart] 规则数量 (${rawRules.length}) 超过上限 (${MAX_AUTO_START_RULES})，已忽略超出部分 (${resolved})`,
+      );
+    }
     const rules: WatchBranchAutoStartRule[] = [];
     const seenIds = new Set<string>();
-    for (const candidate of (parsed.rules as unknown[]).slice(0, MAX_AUTO_START_RULES)) {
+    for (const candidate of rawRules.slice(0, MAX_AUTO_START_RULES)) {
       const rule = normalizeAutoStartRule(candidate);
       if (!rule) {
         Logger.warning(`[WatchBranchAutoStart] 跳过无效或缺少触发条件的规则项 (${resolved})`);
@@ -242,10 +248,13 @@ export function extractTargetRefByPrefixes(
   return undefined;
 }
 
+const MAX_BASE_AUTO_BRANCH_ID_LEN = 58; // Leaves room for `-r<N>` re-arm suffix within 64-char limit.
+
 export function buildDeterministicAutoBranchId(
   prefix: string,
   targetRef?: string,
   sessionKey?: string,
+  ruleId?: string,
 ): string {
   const safePrefix = sanitizeBranchId(prefix);
   const sessionTag = sessionKey
@@ -253,17 +262,19 @@ export function buildDeterministicAutoBranchId(
     : undefined;
   const scopedPrefix = sessionTag ? `${safePrefix}-${sessionTag}` : safePrefix;
   if (!targetRef) {
-    const suffix = crypto.randomBytes(6).toString('hex');
-    const base = scopedPrefix.slice(0, Math.max(1, 64 - suffix.length - 1));
-    return sanitizeBranchId(`${base}-${suffix}`);
+    // Deterministic even without targetRef so repeated triggers in the same session reuse the active branch.
+    const ruleSeed = `${sessionKey || ''}:${ruleId || safePrefix}`;
+    const ruleDigest = crypto.createHash('sha256').update(ruleSeed, 'utf8').digest('hex').slice(0, 10);
+    const maxPrefix = Math.max(1, MAX_BASE_AUTO_BRANCH_ID_LEN - ruleDigest.length - 1);
+    return sanitizeBranchId(`${scopedPrefix.slice(0, maxPrefix)}-${ruleDigest}`);
   }
   const cleanRef = targetRef.replace(/[^A-Za-z0-9._:-]/g, '_');
   const direct = `${scopedPrefix}-${cleanRef}`;
-  if (direct.length <= 64) {
+  if (direct.length <= MAX_BASE_AUTO_BRANCH_ID_LEN) {
     return sanitizeBranchId(direct);
   }
   const digest = crypto.createHash('sha256').update(`${sessionKey || ''}:${targetRef}`, 'utf8').digest('hex').slice(0, 10);
-  const availForRef = Math.max(1, 64 - scopedPrefix.length - digest.length - 2);
+  const availForRef = Math.max(1, MAX_BASE_AUTO_BRANCH_ID_LEN - scopedPrefix.length - digest.length - 2);
   return sanitizeBranchId(`${scopedPrefix}-${cleanRef.slice(0, availForRef)}-${digest}`);
 }
 
@@ -323,7 +334,15 @@ export function matchWatchBranchAutoStartRules(
     const targetRef = extractTargetRefByPrefixes(rawText, rule.extractTargetRefPrefixes);
     if (rule.requireTargetRef && !targetRef) continue;
 
-    const branchId = buildDeterministicAutoBranchId(rule.branchIdPrefix, targetRef, input.sessionKey);
+    const watchPaths = interpolateWatchPaths(rule.watchPaths, targetRef);
+    if (rule.watchPaths.length > 0 && watchPaths.length === 0) {
+      Logger.warning(
+        `[WatchBranchAutoStart] 规则 ${rule.id} 的所有 watchPaths 均因 target_ref 缺失或包含非法路径字符被拒绝，已跳过本次自动挂载`,
+      );
+      continue;
+    }
+
+    const branchId = buildDeterministicAutoBranchId(rule.branchIdPrefix, targetRef, input.sessionKey, rule.id);
     const goal = normalizeBoundedText(
       interpolateTemplate(rule.goalTemplate, { targetRef, messageExcerpt }),
       4000,
@@ -332,7 +351,6 @@ export function matchWatchBranchAutoStartRules(
       interpolateTemplate(rule.wakeCondition, { targetRef, messageExcerpt }),
       2000,
     );
-    const watchPaths = interpolateWatchPaths(rule.watchPaths, targetRef);
     const headline = normalizeBoundedText(
       rule.initialHeadlineTemplate
         ? interpolateTemplate(rule.initialHeadlineTemplate, { targetRef, messageExcerpt: '' })

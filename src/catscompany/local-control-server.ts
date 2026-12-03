@@ -455,9 +455,20 @@ export class LocalControlServer {
   private handleGetWatchBranches(searchParams: URLSearchParams, res: http.ServerResponse): void {
     const statusFilter = (searchParams.get('status') || '').trim().toLowerCase();
     const targetRefFilter = (searchParams.get('target_ref') || '').trim();
+    const rawLimit = (searchParams.get('limit') || '').trim();
+    let limit: number | undefined;
+    if (rawLimit) {
+      const parsed = Number.parseInt(rawLimit, 10);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200 || String(parsed) !== rawLimit) {
+        sendJson(res, 400, { ok: false, code: 'VALIDATION_ERROR', error: 'Invalid limit (expected integer 1..200)' });
+        return;
+      }
+      limit = parsed;
+    }
     const filter: WatchBranchLiveSummaryFilter = {
       ...(statusFilter ? { status: statusFilter } : {}),
       ...(targetRefFilter ? { targetRef: targetRefFilter } : {}),
+      ...(limit !== undefined ? { limit } : {}),
     };
     const snapshot = this.getWatchBranchesSummary?.(filter);
     if (!snapshot) {
@@ -471,23 +482,16 @@ export class LocalControlServer {
       });
       return;
     }
-    const branches = snapshot.branches.filter((item) => {
-      if (statusFilter && item.status !== statusFilter) return false;
-      if (targetRefFilter && item.targetRef !== targetRefFilter && item.boardStatus?.targetRef !== targetRefFilter) {
-        return false;
-      }
-      return true;
-    });
     const matchingActiveCount = typeof snapshot.matchingActiveCount === 'number'
       ? snapshot.matchingActiveCount
-      : branches.filter(b => b.status === 'active').length;
+      : snapshot.branches.filter(b => b.status === 'active').length;
     sendJson(res, 200, {
       ok: true,
       schema: snapshot.schema,
       updatedAt: snapshot.updatedAt,
       activeCount: snapshot.activeCount,
       matchingActiveCount,
-      branches,
+      branches: snapshot.branches,
     });
   }
 
