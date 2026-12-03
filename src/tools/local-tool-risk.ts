@@ -49,11 +49,10 @@ const LOW_RISK_TOOLS = new Set([
   'list_watch_branches',
   'stop_watch_branch',
   // Watch Branch internal sandboxed tools (only registered inside WatchBranchSession;
-  // enforce realpath root boundary, secret denylist, and read-only shell guards).
+  // enforce realpath root boundary, secret denylist, and managed attachment isolation).
   'watch_read_file',
   'watch_glob',
   'watch_grep',
-  'watch_shell',
   'branch_sleep',
   'branch_notify_parent',
 ]);

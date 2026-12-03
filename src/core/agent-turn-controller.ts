@@ -508,7 +508,12 @@ export class AgentTurnController {
       });
 
       let result;
+      let watchTurnWindowOpen = false;
       try {
+        if (params.watchBranchRuntime) {
+          params.watchBranchRuntime.beginParentTurn();
+          watchTurnWindowOpen = true;
+        }
         result = await runner.run(
           turnContext.messages,
           this.toRunnerCallbacks(params.callbacks, injectionTiming, params.watchBranchRuntime),
@@ -535,6 +540,10 @@ export class AgentTurnController {
           (error as AgentTurnRunError).partialMessages = partialMessages;
         }
         throw error;
+      } finally {
+        if (watchTurnWindowOpen) {
+          params.watchBranchRuntime?.endParentTurn();
+        }
       }
 
       if (this.options.checkpointCandidateBoundary) {

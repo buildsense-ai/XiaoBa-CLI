@@ -22,6 +22,7 @@ export interface WatchBranchPendingNotification {
 
 export interface WatchBranchRecord {
   version: 1;
+  configVersion: number;
   branchId: string;
   sessionKey: string;
   topic: string;
@@ -40,7 +41,6 @@ export interface WatchBranchRecord {
   skippedCount: number;
   consecutiveFailures: number;
   maxConsecutiveFailures: number;
-  allowShell: boolean;
   watchPaths: string[];
   lastFingerprint?: string;
   wakeupBindingId: string;
@@ -289,6 +289,9 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
 
   return {
     version: 1,
+    configVersion: typeof obj.configVersion === 'number' && Number.isFinite(obj.configVersion) && obj.configVersion >= 1
+      ? Math.floor(obj.configVersion)
+      : 1,
     branchId,
     sessionKey,
     topic,
@@ -315,7 +318,6 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
     maxConsecutiveFailures: typeof obj.maxConsecutiveFailures === 'number' && Number.isFinite(obj.maxConsecutiveFailures) && obj.maxConsecutiveFailures >= 1
       ? Math.floor(obj.maxConsecutiveFailures)
       : DEFAULT_MAX_CONSECUTIVE_FAILURES,
-    allowShell: obj.allowShell === true,
     watchPaths,
     ...(typeof obj.lastFingerprint === 'string' && obj.lastFingerprint ? { lastFingerprint: obj.lastFingerprint } : {}),
     wakeupBindingId: String(obj.wakeupBindingId || `wb:${branchId}`).trim(),

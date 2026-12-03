@@ -260,6 +260,8 @@ export interface WatchBranchToolRuntime {
     | { ok: false; code: string; error: string }
   >;
   stopAll(reason?: string): Promise<number>;
+  beginParentTurn(): void;
+  endParentTurn(): void;
   drainObservations(): import('../core/synthetic-observation').SyntheticObservation[];
   acknowledgeObservations(observationIds: readonly string[]): Promise<void>;
   flushUnconsumedObservations(options?: { stoppedOrCleared?: boolean }): Promise<void>;

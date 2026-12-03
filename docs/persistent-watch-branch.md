@@ -10,18 +10,18 @@ Native, general-purpose long-lived branch runtime for monitoring hours-long exte
    - Runs inside an independent `CreditTaskRuntime.runIndependent(...)` when using CatsCo credit providers.
    - Uses lightweight branch model (`memoryBranch.aiService` when tool-calling-capable) with fallback to primary `aiService`.
 
-2. **Realpath Sandbox & Read-Only Guard (`WatchReadScope` / `evaluateWatchShellCommand`)**
-   - Branch-internal tools (`watch_read_file`, `watch_glob`, `watch_grep`, opt-in `watch_shell`, `branch_sleep`, `branch_notify_parent`) are strictly scoped to `WatchBranchSession` and registered in `LOW_RISK_TOOLS`.
-   - All file/glob/grep accesses resolve `fs.realpathSync` against authorized roots `[workingDirectory, ...watchPaths]`, rejecting URLs, symlink escapes, local cache writes, and sensitive credential files (`.env*`, `control.token`, `.ssh/*`, private keys, internal wakeup/watch state files).
-   - `allow_shell` defaults to `false`; when opted in, `watch_shell` blocks destructive/mutating/submission/redirection/inline-script commands and enforces a `<= 30s` timeout.
+2. **Realpath Sandbox & Read-Only Guard (`WatchReadScope`)**
+   - Branch-internal tools (`watch_read_file`, `watch_glob`, `watch_grep`, `branch_sleep`, `branch_notify_parent`) are strictly scoped to `WatchBranchSession` and registered in `LOW_RISK_TOOLS`. Arbitrary shell execution is intentionally omitted in v1 so Watch Branches remain strictly read-only file/log observers.
+   - All file/glob/grep accesses and change-fingerprint scans resolve `fs.realpathSync` against authorized roots `[workingDirectory, ...watchPaths]`, rejecting URLs, symlink escapes, CatsCo managed attachment/download caches (`tmp/downloads`, `data/attachments`, `PathResolver.getAttachmentsPath()`), and sensitive credential/state files (`.env*`, `control.token`, `.ssh/*`, private keys, internal `catscompany-wakeup` / `watch-branches` state).
 
 3. **Transactional Outbox & Dual-Channel Delivery (`src/core/watch-branch-store.ts`, `src/core/watch-branch-manager.ts`)**
    - State persists atomically to `<data>/watch-branches/state.json` (`0600`, symlink-rejected, corrupt-file backup) with redacted summary snapshot `<data>/watch-branches/live-summary.json`.
    - `pendingNotification` outbox is committed atomically with the check pass result:
-     - **Normal (or idle parent)**: enqueues into shared durable `WakeupStore` + `WakeupDispatcher` (PR `#686`), respecting shared 32-binding quota, strict per-session FIFO, human-message priority, and `/stop`/`/clear` tombstones.
-     - **Urgent while parent turn is actively running**: injects a `SyntheticObservation` via `AgentTurnController` and confirms ONLY when `ConversationRunner` completes a successful model request containing that observation; any unconsumed or crashed urgent event falls back to `WakeupStore` with the exact persisted `eventId` and payload.
+     - **Normal (or idle/post-turn parent)**: enqueues into shared durable `WakeupStore` + `WakeupDispatcher` (PR `#686`), respecting shared 32-binding quota, strict per-session FIFO, human-message priority, bounded retry on `queue_full` or transient store persistence errors, and `/stop`/`/clear` tombstones.
+     - **Urgent while parent `ConversationRunner` turn is actively open (`beginParentTurn`/`endParentTurn`)**: injects a `SyntheticObservation` via `AgentTurnController` and confirms ONLY when `ConversationRunner` completes a successful model request containing that observation; the turn window closes immediately after `runner.run(...)` (before post-turn settlement) and any unconsumed or crashed urgent event falls back to `WakeupStore` with the exact persisted `eventId` and payload.
+   - Mid-pass `start_watch_branch` updates increment `configVersion` and abort any in-flight check pass so stale results never overwrite updated `goal`/`wakeCondition`/`interval`/`watchPaths`.
    - Untrusted external report data is always wrapped inside `<watch_branch_untrusted_report>` by the runtime, and wakeup turns run with `currentUserApprovalInputs: null`.
-   - `reconcileTerminalBindings()` runs on `WakeupDispatcher.onRecordSettled` and startup recovery so terminal branches always release their shared wakeup binding once in-flight records settle.
+   - `reconcileTerminalBindings()` runs on `WakeupDispatcher.onRecordSettled` and startup recovery, and startup recovery also revokes orphaned `watch_branch` bindings left behind by partial crashes or corrupt-state resets. `stop_watch_branch(stop_all=true)` revokes any still-active `watch_branch` bindings for the session, including terminal branches with still-queued final wakeups.
 
 ## Main-Agent Native Tools (`src/tools/watch-branch-tools.ts`)
 

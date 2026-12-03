@@ -12,7 +12,6 @@ function formatBranchLine(rec: WatchBranchRecord): string {
     `- [${rec.status}] ${rec.branchId}`,
     `进度=${rec.checkCount}/${rec.maxChecks}`,
     `间隔=${Math.round(rec.intervalMs / 1000)}s`,
-    `allow_shell=${rec.allowShell}`,
     nextStr,
     `最新状态=${rec.lastStatusSummary || '(无)'}${memoPreview}`,
   ].join(' | ');
@@ -53,10 +52,6 @@ export class StartWatchBranchTool implements Tool {
           type: 'number',
           description: '可选。最大 AI 巡检次数预算（默认 120，上限 500）。',
         },
-        allow_shell: {
-          type: 'boolean',
-          description: '可选。默认 false（仅开放只读文件/目录勘察工具）；如需执行只读命令查询集群或本地状态接口，可显式设为 true（仍禁止任何写/删/提交作业命令）。',
-        },
         watch_paths: {
           type: 'array',
           items: { type: 'string' },
@@ -88,7 +83,6 @@ export class StartWatchBranchTool implements Tool {
       intervalSec: typeof args?.interval_sec === 'number' ? args.interval_sec : undefined,
       maxDurationHours: typeof args?.max_duration_hours === 'number' ? args.max_duration_hours : undefined,
       maxChecks: typeof args?.max_checks === 'number' ? args.max_checks : undefined,
-      allowShell: args?.allow_shell === true,
       watchPaths: Array.isArray(args?.watch_paths) ? args.watch_paths.map((v: unknown) => String(v || '')) : undefined,
       replaceExisting: args?.replace_existing === true,
     }, context.workingDirectory);
@@ -108,7 +102,7 @@ export class StartWatchBranchTool implements Tool {
         res.updated ? `已更新长周期 Watch Branch：${rec.branchId}` : `已启动长周期 Watch Branch：${rec.branchId}`,
         `巡检间隔：${Math.round(rec.intervalMs / 1000)} 秒（下次预计巡检：${new Date(rec.nextCheckAt).toISOString()}）`,
         `预算上限：最多 ${rec.maxChecks} 次 AI 巡检，截止时间 ${new Date(rec.expiresAt).toISOString()}`,
-        `权限模式：${rec.allowShell ? '只读文件 + 受限只读命令 (watch_shell)' : '严格只读文件 (watch_read_file/watch_glob/watch_grep)'}`,
+        '权限模式：严格只读文件沙箱 (watch_read_file/watch_glob/watch_grep)',
         rec.watchPaths.length > 0 ? `监控路径：${rec.watchPaths.join(', ')}` : '',
         '说明：分支将在后台低成本值守，重启自动恢复；用户发送 /stop 或 /clear 会自动终止全部值守分支。',
       ].filter(Boolean).join('\n'),

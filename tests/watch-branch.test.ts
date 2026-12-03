@@ -17,11 +17,11 @@ const { SessionStore } = require('../src/utils/session-store') as typeof import(
 const { SkillManager } = require('../src/skills/skill-manager') as typeof import('../src/skills/skill-manager');
 const { ToolManager } = require('../src/tools/tool-manager') as typeof import('../src/tools/tool-manager');
 const { AgentSession } = require('../src/core/agent-session') as typeof import('../src/core/agent-session');
+const { PathResolver } = require('../src/utils/path-resolver') as typeof import('../src/utils/path-resolver');
 const { WatchBranchStore } = require('../src/core/watch-branch-store') as typeof import('../src/core/watch-branch-store');
 const {
   WatchBranchSession,
   WatchReadScope,
-  evaluateWatchShellCommand,
 } = require('../src/core/watch-branch-session') as typeof import('../src/core/watch-branch-session');
 const {
   WatchBranchManager,
@@ -116,6 +116,15 @@ function createWakeupBridge(
         counts: wakeupStore.getBindingCounts(bindingId),
       };
     },
+    listActiveBindingsBySource: (source, sessionKey) => {
+      return wakeupStore.listBindings(sessionKey)
+        .filter((b) => b.status === 'active' && !wakeupStore.isBindingRevoked(b.bindingId) && b.source === source)
+        .map((b) => ({
+          bindingId: b.bindingId,
+          sessionKey: b.sessionKey,
+          branchId: typeof b.metadata?.branch_id === 'string' ? b.metadata.branch_id : undefined,
+        }));
+    },
     enqueueWakeup: async (input) => {
       const res = await wakeupStore.enqueueWakeup(input);
       switch (res.outcome) {
@@ -149,6 +158,7 @@ test('WatchBranchStore persists atomically, writes redacted live-summary, backs 
   await store.mutate((draft) => {
     draft.branches['wb-active'] = {
       version: 1,
+      configVersion: 1,
       branchId: 'wb-active',
       sessionKey: 'cc_group:grp_secret_123',
       topic: 'grp_secret_123',
@@ -167,7 +177,6 @@ test('WatchBranchStore persists atomically, writes redacted live-summary, backs 
       skippedCount: 0,
       consecutiveFailures: 0,
       maxConsecutiveFailures: 5,
-      allowShell: false,
       watchPaths: [],
       wakeupBindingId: 'wb:wb-active',
       status: 'active',
@@ -189,28 +198,42 @@ test('WatchBranchStore persists atomically, writes redacted live-summary, backs 
   assert.ok(String(summary.branches[0].sessionKeyHash).startsWith('sha256:'));
 });
 
-test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_turn, plus P0-2 realpath sandbox & shell guards', async (t) => {
+test('WatchBranchSession enforces strict-mode finish tools, serial pause_turn, read-only toolset (P0-1), and attachment/realpath sandbox (P0-2)', async (t) => {
   const dir = makeTempDir('xiaoba-wb-session-');
   const workDir = path.join(dir, 'workspace');
   const extraRoot = path.join(dir, 'extra-runs');
   const outsideDir = path.join(dir, 'outside-secret');
+  const downloadsDir = path.join(workDir, 'tmp', 'downloads');
+  const attachmentsDir = path.join(workDir, 'data', 'attachments');
+  const managedAttachmentsDir = PathResolver.getAttachmentsPath();
   fs.mkdirSync(workDir, { recursive: true });
   fs.mkdirSync(extraRoot, { recursive: true });
   fs.mkdirSync(outsideDir, { recursive: true });
+  fs.mkdirSync(downloadsDir, { recursive: true });
+  fs.mkdirSync(attachmentsDir, { recursive: true });
+  fs.mkdirSync(managedAttachmentsDir, { recursive: true });
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   fs.writeFileSync(path.join(workDir, 'status.txt'), 'line1\njob_done=true\n', 'utf-8');
   fs.writeFileSync(path.join(workDir, '.env'), 'SECRET=123\n', 'utf-8');
   fs.writeFileSync(path.join(extraRoot, 'result.json'), '{"verdict":"pass"}\n', 'utf-8');
   fs.writeFileSync(path.join(outsideDir, 'private.txt'), 'OUTSIDE_DATA\n', 'utf-8');
+  fs.writeFileSync(path.join(downloadsDir, 'other-session-attachment.txt'), 'CROSS_SESSION_SECRET_DL\n', 'utf-8');
+  fs.writeFileSync(path.join(attachmentsDir, 'cached-upload.txt'), 'CROSS_SESSION_SECRET_ATT\n', 'utf-8');
+  const managedAttFile = path.join(managedAttachmentsDir, 'managed-secret.txt');
+  fs.writeFileSync(managedAttFile, 'MANAGED_ATTACHMENT_SECRET\n', 'utf-8');
+  t.after(() => fs.rmSync(managedAttFile, { force: true }));
 
-  // Verify WatchReadScope blocks URL, outside path, sensitive file, and symlink escape.
-  const scope = new WatchReadScope(workDir, [extraRoot]);
+  // Verify WatchReadScope blocks URL, outside path, sensitive file, managed attachment caches, and symlink escape.
+  const scope = new WatchReadScope(workDir, [extraRoot, managedAttachmentsDir]);
   assert.equal(scope.resolveAuthorizedPath('status.txt').ok, true);
   assert.equal(scope.resolveAuthorizedPath(path.join(extraRoot, 'result.json')).ok, true);
   assert.equal(scope.resolveAuthorizedPath('https://example.com/a.txt').ok, false);
   assert.equal(scope.resolveAuthorizedPath('.env').ok, false);
   assert.equal(scope.resolveAuthorizedPath(path.join(outsideDir, 'private.txt')).ok, false);
+  assert.equal(scope.resolveAuthorizedPath(path.join(downloadsDir, 'other-session-attachment.txt')).ok, false);
+  assert.equal(scope.resolveAuthorizedPath(path.join(attachmentsDir, 'cached-upload.txt')).ok, false);
+  assert.equal(scope.resolveAuthorizedPath(managedAttFile).ok, false);
 
   // Test symlink escape when OS allows creating file symlinks.
   const symlinkPath = path.join(workDir, 'escape-link.txt');
@@ -225,33 +248,27 @@ test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_t
     assert.equal(scope.resolveAuthorizedPath(symlinkPath).ok, false);
   }
 
-  // Verify read-only shell command guards.
-  assert.equal(evaluateWatchShellCommand('qstat -xml').allowed, true);
-  assert.equal(evaluateWatchShellCommand('python3 /srv/app/inspect_case.py --case mini').allowed, true);
-  assert.equal(evaluateWatchShellCommand('rm -rf /tmp/x').allowed, false);
-  assert.equal(evaluateWatchShellCommand('qsub run.sh').allowed, false);
-  assert.equal(evaluateWatchShellCommand('echo hi > out.txt').allowed, false);
-  assert.equal(evaluateWatchShellCommand('python3 -c "import os"').allowed, false);
-  assert.equal(evaluateWatchShellCommand('curl -X POST http://127.0.0.1:18981/api').allowed, false);
-  assert.equal(evaluateWatchShellCommand('ls $(whoami)').allowed, false);
-
   // Run real WatchBranchSession under BranchSession strict permissionProfile:
-  // Turn 1: inspect files + attempt blocked URL + attempt blocked .env -> all handled cleanly.
+  // Turn 1: assert watch_shell is NOT registered, inspect files, verify glob/grep/read exclude tmp/downloads & data/attachments.
   // Turn 2: emit TWO terminal tools in one response; parallelToolExecution=false + pause_turn must keep ONLY the first!
   const toolResultsSeen: string[] = [];
-  let shellInvoked = '';
+  let registeredToolNames: string[] = [];
   const ai = createScriptedAiService([
-    () => ({
-      content: '',
-      toolCalls: [
-        tc('c1', 'watch_read_file', { path: path.join(extraRoot, 'result.json') }),
-        tc('c2', 'watch_read_file', { path: 'https://example.com/payload.txt' }),
-        tc('c3', 'watch_read_file', { path: '.env' }),
-        tc('c4', 'watch_shell', { command: 'qstat -xml' }),
-        tc('c5', 'watch_shell', { command: 'qsub evil.sh' }),
-      ],
-      usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
-    }),
+    (_messages, tools) => {
+      registeredToolNames = tools.map((t: any) => t.name).sort();
+      return {
+        content: '',
+        toolCalls: [
+          tc('c1', 'watch_read_file', { path: path.join(extraRoot, 'result.json') }),
+          tc('c2', 'watch_read_file', { path: 'https://example.com/payload.txt' }),
+          tc('c3', 'watch_read_file', { path: '.env' }),
+          tc('c4', 'watch_read_file', { path: 'tmp/downloads/other-session-attachment.txt' }),
+          tc('c5', 'watch_glob', { path: '.', pattern: '*.txt' }),
+          tc('c6', 'watch_grep', { path: '.', pattern: 'CROSS_SESSION_SECRET' }),
+        ],
+        usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+      };
+    },
     (messages) => {
       for (const m of messages) {
         if (m.role === 'tool') toolResultsSeen.push(`${m.name}:${String(m.content)}`);
@@ -259,13 +276,13 @@ test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_t
       return {
         content: '',
         toolCalls: [
-          tc('c6', 'branch_notify_parent', {
+          tc('c7', 'branch_notify_parent', {
             urgency: 'normal',
             summary: 'result.json 已通过审核',
             evidence: ['result.json verdict=pass'],
             keep_watching: false,
           }),
-          tc('c7', 'branch_sleep', { memo: 'should not overwrite first decision', status_summary: 'ignored' }),
+          tc('c8', 'branch_sleep', { memo: 'should not overwrite first decision', status_summary: 'ignored' }),
         ],
         usage: { promptTokens: 30, completionTokens: 15, totalTokens: 45 },
       };
@@ -275,6 +292,7 @@ test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_t
   const now = Date.now();
   const record = {
     version: 1 as const,
+    configVersion: 1,
     branchId: 'wb-session-1',
     sessionKey: 'cc_group:grp_s1',
     topic: 'grp_s1',
@@ -293,7 +311,6 @@ test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_t
     skippedCount: 0,
     consecutiveFailures: 0,
     maxConsecutiveFailures: 5,
-    allowShell: true,
     watchPaths: [extraRoot],
     wakeupBindingId: 'wb:wb-session-1',
     status: 'active' as const,
@@ -303,20 +320,22 @@ test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_t
     record,
     aiService: ai,
     logEnabled: false,
-    shellRunner: async (cmd) => {
-      shellInvoked = cmd;
-      return { stdout: '<job_info/>', stderr: '', exitCode: 0, timedOut: false };
-    },
   });
   const decision = await session.runPass();
   assert.ok(decision && decision.kind === 'notify');
   assert.equal(decision.summary, 'result.json 已通过审核');
   assert.equal(decision.keepWatching, false);
-  assert.equal(shellInvoked, 'qstat -xml');
+  // P0-1: watch_shell is never exposed in v1.
+  assert.deepEqual(registeredToolNames, ['branch_notify_parent', 'branch_sleep', 'watch_glob', 'watch_grep', 'watch_read_file']);
   assert.ok(toolResultsSeen.some(s => s.includes('watch_read_file:') && s.includes('pass')));
   assert.ok(toolResultsSeen.some(s => s.includes('严禁读取或下载 URL')));
-  assert.ok(toolResultsSeen.some(s => s.includes('拒绝读取敏感凭据')));
-  assert.ok(toolResultsSeen.some(s => s.includes('禁止提交或取消集群作业')));
+  assert.ok(toolResultsSeen.some(s => s.includes('拒绝访问受管附件缓存、凭据或内部状态路径')));
+  // P0-2: attachment caches never leak via read, glob, or grep.
+  assert.equal(toolResultsSeen.some(s => s.includes('CROSS_SESSION_SECRET')), false);
+  const globAndGrepResults = toolResultsSeen.filter(s => s.startsWith('watch_glob:') || s.startsWith('watch_grep:'));
+  assert.equal(globAndGrepResults.length, 2);
+  assert.equal(globAndGrepResults.some(s => s.includes('other-session-attachment.txt')), false);
+  assert.equal(globAndGrepResults.some(s => s.includes('cached-upload.txt')), false);
   assert.equal(toolResultsSeen.some(s => s.includes('NEEDS_CONFIRMATION')), false);
 
   // Tail reminder pass when first pass omits finish tool.
@@ -339,7 +358,7 @@ test('WatchBranchSession enforces P0-1 strict-mode finish tools & serial pause_t
     },
   ]);
   const tailSession = new WatchBranchSession({
-    record: { ...record, allowShell: false },
+    record,
     aiService: tailAi,
     logEnabled: false,
   });
@@ -392,7 +411,6 @@ test('WatchBranchManager enforces shared quota (P1-2), idle wakeup with untruste
     wakeupBridge: createWakeupBridge(wakeupStore, dispatcher),
     resolveAiService: () => undefined,
     isOperational: () => true,
-    isSessionActivelyRunning: () => false,
     validateRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, 'usr1532'),
     logEnabled: false,
     passExecutor: async (rec) => {
@@ -465,14 +483,12 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
   const wbPath = path.join(dir, 'wb.json');
   const wakeupStore = new WakeupStore({ filePath: wakeupPath });
   const wbStore = new WatchBranchStore({ filePath: wbPath });
-  let parentBusy = true;
 
   const manager = new WatchBranchManager({
     store: wbStore,
     wakeupBridge: createWakeupBridge(wakeupStore),
     resolveAiService: () => undefined,
     isOperational: () => true,
-    isSessionActivelyRunning: () => parentBusy,
     logEnabled: false,
     passExecutor: async () => ({
       kind: 'notify',
@@ -486,7 +502,8 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
   });
   t.after(async () => { await manager.destroy(); });
 
-  // 1) Urgent while parent is busy -> queued in memory, pendingNotification stays persisted until confirmed!
+  // 1) Urgent while parent ConversationRunner turn window is open -> queued in memory, pendingNotification stays persisted until confirmed!
+  manager.beginParentTurn('cc_group:grp_u1');
   await manager.startOrUpdateBranch(
     { sessionKey: 'cc_group:grp_u1', topic: 'grp_u1', workingDirectory: dir },
     { branchId: 'wb-urg-1', goal: 'watch OOM' },
@@ -496,16 +513,18 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
   assert.equal(wakeupStore.getBindingCounts('wb:wb-urg-1').pending, 0);
 
   // Drain into parent turn, then simulate turn crashing BEFORE model request succeeds (no acknowledge call)
-  // -> flushUnconsumedObservationsForSession must fall back to WakeupStore with exact original payload!
+  // -> endParentTurn + flushUnconsumedObservationsForSession must fall back to WakeupStore with exact original payload!
   const drained = manager.drainSessionObservations('cc_group:grp_u1');
   assert.equal(drained.length, 1);
   assert.ok(wbStore.get('wb-urg-1')?.pendingNotification, 'drain alone must NOT clear pendingNotification');
+  manager.endParentTurn('cc_group:grp_u1');
   await manager.flushUnconsumedObservationsForSession('cc_group:grp_u1', { stoppedOrCleared: false });
   assert.equal(wbStore.get('wb-urg-1')?.pendingNotification, undefined);
   assert.equal(wbStore.get('wb-urg-1')?.status, 'completed');
   assert.equal(wakeupStore.getBindingCounts('wb:wb-urg-1').pending, 1);
 
   // 2) Urgent confirmed after model request succeeds -> cleared directly, ZERO duplicate WakeupStore enqueue!
+  manager.beginParentTurn('cc_group:grp_u2');
   await manager.startOrUpdateBranch(
     { sessionKey: 'cc_group:grp_u2', topic: 'grp_u2', workingDirectory: dir },
     { branchId: 'wb-urg-2', goal: 'watch urgent ack' },
@@ -514,6 +533,7 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
   const drained2 = manager.drainSessionObservations('cc_group:grp_u2');
   assert.equal(drained2.length, 1);
   await manager.acknowledgeDeliveredObservations('cc_group:grp_u2', [drained2[0].id!]);
+  manager.endParentTurn('cc_group:grp_u2');
   await manager.flushUnconsumedObservationsForSession('cc_group:grp_u2', { stoppedOrCleared: false });
   assert.equal(wbStore.get('wb-urg-2')?.status, 'completed');
   assert.equal(wbStore.get('wb-urg-2')?.pendingNotification, undefined);
@@ -521,7 +541,8 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
   // Terminal binding cleaned immediately because no wakeup inbox record was queued.
   assert.equal(wakeupStore.getBinding('wb:wb-urg-2')?.status, 'revoked');
 
-  // 3) P1-3: stop_watch_branch mid-turn immediately removes queued urgent observation before drain!
+  // 3) P1-3 (design): stop_watch_branch mid-turn immediately removes queued urgent observation before drain!
+  manager.beginParentTurn('cc_group:grp_u3');
   await manager.startOrUpdateBranch(
     { sessionKey: 'cc_group:grp_u3', topic: 'grp_u3', workingDirectory: dir },
     { branchId: 'wb-urg-stop', goal: 'watch stop mid-turn' },
@@ -529,6 +550,7 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
   await manager.runCheckNow('wb-urg-stop');
   await manager.stopBranch('cc_group:grp_u3', 'wb-urg-stop', 'user_changed_mind');
   const drainedAfterStop = manager.drainSessionObservations('cc_group:grp_u3');
+  manager.endParentTurn('cc_group:grp_u3');
   assert.equal(drainedAfterStop.length, 0);
   assert.equal(wakeupStore.getBindingCounts('wb:wb-urg-stop').pending, 0);
 
@@ -578,7 +600,6 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
     wakeupBridge: createWakeupBridge(wakeupStore2),
     resolveAiService: () => undefined,
     isOperational: () => true,
-    isSessionActivelyRunning: () => false,
     logEnabled: false,
   });
   t.after(async () => { await manager2.destroy(); });
@@ -595,7 +616,7 @@ test('Crash-recovery outbox (P0-3), urgent mid-turn injection & unconsumed fallb
 test('Zero-token watch_paths fingerprint skip + periodic forced AI check, and 3 native main-agent tools end-to-end', async (t) => {
   const dir = makeTempDir('xiaoba-wb-fp-');
   const watchDir = path.join(dir, 'run-case');
-  fs.mkdirSync(watchDir, { recursive: true });
+  fs.mkdirSync(path.join(watchDir, 'tmp', 'downloads'), { recursive: true });
   fs.writeFileSync(path.join(watchDir, 'submission.json'), '{"jobnumber":"100"}', 'utf-8');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -609,7 +630,6 @@ test('Zero-token watch_paths fingerprint skip + periodic forced AI check, and 3 
     wakeupBridge: createWakeupBridge(wakeupStore),
     resolveAiService: () => undefined,
     isOperational: () => true,
-    isSessionActivelyRunning: () => false,
     forceAiEveryNSkips: 2,
     logEnabled: false,
     passExecutor: async (_rec, opts) => {
@@ -632,6 +652,8 @@ test('Zero-token watch_paths fingerprint skip + periodic forced AI check, and 3 
       list: (inc) => manager.listBranches('cc_group:grp_tools', inc),
       stop: (id, reason) => manager.stopBranch('cc_group:grp_tools', id, reason),
       stopAll: (reason) => manager.stopAllForSession('cc_group:grp_tools', (reason as any) || 'manual_stop'),
+      beginParentTurn: () => manager.beginParentTurn('cc_group:grp_tools'),
+      endParentTurn: () => manager.endParentTurn('cc_group:grp_tools'),
       drainObservations: () => manager.drainSessionObservations('cc_group:grp_tools'),
       acknowledgeObservations: (ids) => manager.acknowledgeDeliveredObservations('cc_group:grp_tools', ids),
       flushUnconsumedObservations: (opts) => manager.flushUnconsumedObservationsForSession('cc_group:grp_tools', opts),
@@ -647,7 +669,10 @@ test('Zero-token watch_paths fingerprint skip + periodic forced AI check, and 3 
   await manager.runCheckNow('wb-fp');
   assert.equal(aiPasses, 1);
 
-  // Check 2 & 3 (no file change) -> skipped with zero AI calls!
+  // P0-2: Creating files inside excluded tmp/downloads cache must NOT alter fingerprint or trigger AI check.
+  fs.writeFileSync(path.join(watchDir, 'tmp', 'downloads', 'ignored-attachment.txt'), 'noise', 'utf-8');
+
+  // Check 2 & 3 (no authorized file change) -> skipped with zero AI calls!
   await manager.runCheckNow('wb-fp');
   await manager.runCheckNow('wb-fp');
   assert.equal(aiPasses, 1);
@@ -673,7 +698,7 @@ test('Zero-token watch_paths fingerprint skip + periodic forced AI check, and 3 
   assert.equal(wbStore.get('wb-fp')?.status, 'stopped');
 });
 
-test('AgentSession integrates urgent Watch Branch observation mid-turn and confirms via onSyntheticObservationsDelivered', async (t) => {
+test('AgentSession integrates urgent Watch Branch observation ONLY during active runner turn window (P1-1) and confirms via onSyntheticObservationsDelivered', async (t) => {
   const dir = makeTempDir('xiaoba-wb-agent-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -687,12 +712,11 @@ test('AgentSession integrates urgent Watch Branch observation mid-turn and confi
     wakeupBridge: createWakeupBridge(wakeupStore),
     resolveAiService: () => undefined,
     isOperational: () => true,
-    isSessionActivelyRunning: () => true,
     logEnabled: false,
-    passExecutor: async () => ({
+    passExecutor: async (rec) => ({
       kind: 'notify',
       urgency: 'urgent',
-      summary: 'URGENT_SIGNAL_XYZ: cluster node died',
+      summary: rec.branchId === 'wb-live-urg' ? 'URGENT_SIGNAL_XYZ: cluster node died' : 'POST_TURN_URGENT_ABC',
       evidence: ['node02 down'],
       keepWatching: false,
       nextCheckMs: 60_000,
@@ -705,14 +729,18 @@ test('AgentSession integrates urgent Watch Branch observation mid-turn and confi
     { sessionKey, topic: sessionKey.slice('cc_group:'.length), workingDirectory: dir },
     { branchId: 'wb-live-urg', goal: 'monitor cluster' },
   );
+  await manager.startOrUpdateBranch(
+    { sessionKey, topic: sessionKey.slice('cc_group:'.length), workingDirectory: dir },
+    { branchId: 'wb-post-turn-urg', goal: 'monitor post-turn settlement' },
+  );
 
-  // Trigger urgent alert while parent session is mid-turn (between Turn 1 tool call and Turn 2 model request).
+  // Trigger urgent alert strictly INSIDE Turn 1 (after AgentTurnController called beginParentTurn()),
+  // so Turn 2 drains and sees it in-turn and onSyntheticObservationsDelivered confirms it.
   let sawUrgentInModelMessages = false;
   const ai = createScriptedAiService([
-    (messages) => {
-      if (messages.some((m: any) => String(m.content || '').includes('URGENT_SIGNAL_XYZ'))) {
-        sawUrgentInModelMessages = true;
-      }
+    async () => {
+      // AgentTurnController has opened beginParentTurn() around runner.run().
+      await manager.runCheckNow('wb-live-urg');
       return {
         content: '',
         toolCalls: [tc('tool-list', 'list_watch_branches', {})],
@@ -741,26 +769,157 @@ test('AgentSession integrates urgent Watch Branch observation mid-turn and confi
       { sessionKey, topic: sessionKey.slice('cc_group:'.length), workingDirectory: wd || dir },
       input,
     ),
-    list: (inc) => {
-      // Simulate urgent check finishing right as parent finishes its Turn 1 tool call!
-      void manager.runCheckNow('wb-live-urg');
-      return manager.listBranches(sessionKey, inc);
-    },
+    list: (inc) => manager.listBranches(sessionKey, inc),
     stop: (id, reason) => manager.stopBranch(sessionKey, id, reason),
     stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
+    beginParentTurn: () => manager.beginParentTurn(sessionKey),
+    endParentTurn: () => manager.endParentTurn(sessionKey),
     drainObservations: () => manager.drainSessionObservations(sessionKey),
     acknowledgeObservations: (ids) => manager.acknowledgeDeliveredObservations(sessionKey, ids),
     flushUnconsumedObservations: (opts) => manager.flushUnconsumedObservationsForSession(sessionKey, opts),
   };
 
-  // Pre-stage urgent alert right before Turn 1 so drain happens deterministically before model request.
-  await manager.runCheckNow('wb-live-urg');
   const res = await session.handleMessage('检查一下分支', { watchBranchRuntime });
   assert.ok(res.text.includes('紧急告警'));
   assert.equal(sawUrgentInModelMessages, true);
   assert.equal(wbStore.get('wb-live-urg')?.status, 'completed');
   assert.equal(wbStore.get('wb-live-urg')?.pendingNotification, undefined);
   assert.equal(wakeupStore.getBindingCounts('wb:wb-live-urg').pending, 0);
+
+  // P1-1: Once AgentTurnController closed endParentTurn() (e.g. during post-turn credit settlement),
+  // a new urgent alert MUST route straight into WakeupStore and NEVER trap in memory!
+  await manager.runCheckNow('wb-post-turn-urg');
+  assert.equal(manager.drainSessionObservations(sessionKey).length, 0);
+  assert.equal(wbStore.get('wb-post-turn-urg')?.status, 'completed');
+  assert.equal(wbStore.get('wb-post-turn-urg')?.pendingNotification, undefined);
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-post-turn-urg').pending, 1);
+});
+
+test('WatchBranchManager handles enqueueWakeup throw retry (P1-2), mid-pass update abort/discard (P1-3), orphan binding cleanup on startup (P1-4), and stop_all revoking terminal pending bindings (P1-5)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-r1-fixes-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const wakeupPath = path.join(dir, 'wakeup.json');
+  const wbPath = path.join(dir, 'wb.json');
+  const wakeupStore = new WakeupStore({ filePath: wakeupPath });
+  const wbStore = new WatchBranchStore({ filePath: wbPath });
+
+  // P1-4: Pre-register an orphaned active watch_branch binding not present in WatchBranchStore.
+  await wakeupStore.registerBinding({
+    bindingId: 'wb:wb-orphan-ghost',
+    sessionKey: 'cc_group:grp_orphan',
+    topic: 'grp_orphan',
+    source: 'watch_branch',
+    metadata: { branch_id: 'wb-orphan-ghost' },
+  });
+
+  // P1-2: Inject a transient throw on the first enqueueWakeup call for wb-retry.
+  let throwOnceForRetry = true;
+  const baseBridge = createWakeupBridge(wakeupStore);
+  const flakyBridge: import('../src/core/watch-branch-manager').WatchBranchWakeupBridge = {
+    ...baseBridge,
+    enqueueWakeup: async (input) => {
+      if (input.bindingId === 'wb:wb-retry' && throwOnceForRetry) {
+        throwOnceForRetry = false;
+        throw new Error('EIO simulated transient wakeup store error');
+      }
+      return baseBridge.enqueueWakeup(input);
+    },
+  };
+
+  // P1-3: Deferred slow pass that ignores AbortSignal and returns a stale decision anyway.
+  let slowPassStarted!: () => void;
+  const slowPassStartedPromise = new Promise<void>(resolve => { slowPassStarted = resolve; });
+  let releaseSlowPass!: () => void;
+  const slowPassGate = new Promise<void>(resolve => { releaseSlowPass = resolve; });
+  let observedAbortSignal: AbortSignal | undefined;
+
+  const manager = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: flakyBridge,
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    logEnabled: false,
+    passExecutor: async (rec, opts) => {
+      if (rec.branchId === 'wb-stale') {
+        observedAbortSignal = opts.signal;
+        slowPassStarted();
+        await slowPassGate;
+        // Return a stale terminal notify even though configVersion changed mid-pass!
+        return {
+          kind: 'notify',
+          urgency: 'normal',
+          summary: 'STALE_DECISION_SHOULD_BE_DISCARDED',
+          keepWatching: false,
+          nextCheckMs: 60_000,
+          memo: 'stale memo',
+        };
+      }
+      return {
+        kind: 'notify',
+        urgency: 'normal',
+        summary: `done ${rec.branchId}`,
+        keepWatching: false,
+        nextCheckMs: 60_000,
+        memo: 'finished',
+      };
+    },
+  });
+  t.after(async () => { await manager.destroy(); });
+
+  // Verify P1-4 on recoverOnStartup().
+  const recovery = await manager.recoverOnStartup();
+  assert.ok(recovery.reconciledBindings >= 1);
+  assert.equal(wakeupStore.isBindingRevoked('wb:wb-orphan-ghost'), true);
+
+  // Verify P1-2: enqueueWakeup throw keeps pendingNotification with retryCount=1, then succeeds on retry!
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_retry', topic: 'grp_retry', workingDirectory: dir },
+    { branchId: 'wb-retry', goal: 'retry test' },
+  );
+  await manager.runCheckNow('wb-retry');
+  const afterThrow = wbStore.get('wb-retry');
+  assert.ok(afterThrow?.pendingNotification, 'pendingNotification must survive transient enqueueWakeup throw');
+  assert.equal(afterThrow?.pendingNotification?.retryCount, 1);
+  assert.ok(String(afterThrow?.lastError || '').includes('EIO simulated'));
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-retry').pending, 0);
+
+  // Trigger retry (same persisted eventId) -> succeeds cleanly!
+  await manager.runCheckNow('wb-retry');
+  assert.equal(wbStore.get('wb-retry')?.pendingNotification, undefined);
+  assert.equal(wbStore.get('wb-retry')?.status, 'completed');
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-retry').pending, 1);
+
+  // Verify P1-5: stopAllForSession revokes STILL-ACTIVE binding of already-terminal wb-retry and drops its queued wakeup!
+  await manager.stopAllForSession('cc_group:grp_retry', 'manual_stop');
+  assert.equal(wakeupStore.isBindingRevoked('wb:wb-retry'), true);
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-retry').pending, 0);
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-retry').droppedRevoked, 1);
+
+  // Verify P1-3: mid-pass startOrUpdateBranch aborts in-flight pass & increments configVersion so stale decision is discarded.
+  await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_stale', topic: 'grp_stale', workingDirectory: dir },
+    { branchId: 'wb-stale', goal: 'old goal v1', intervalSec: 60 },
+  );
+  const inFlightPass = manager.runCheckNow('wb-stale');
+  await slowPassStartedPromise;
+
+  const updated = await manager.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_stale', topic: 'grp_stale', workingDirectory: dir },
+    { branchId: 'wb-stale', goal: 'new goal v2', intervalSec: 120 },
+  );
+  assert.equal(updated.ok, true);
+  assert.equal(observedAbortSignal?.aborted, true, 'in-flight pass must be aborted on config update');
+  assert.equal(wbStore.get('wb-stale')?.configVersion, 2);
+
+  releaseSlowPass();
+  await inFlightPass;
+  const afterStale = wbStore.get('wb-stale');
+  assert.equal(afterStale?.status, 'active', 'stale pass must not transition updated branch to completed');
+  assert.equal(afterStale?.goal, 'new goal v2');
+  assert.equal(afterStale?.intervalMs, 120_000);
+  assert.equal(afterStale?.pendingNotification, undefined);
+  assert.equal(wakeupStore.getBindingCounts('wb:wb-stale').pending, 0);
 });
 
 test('CatsCompanyBot initializes WatchBranchManager without HTTP port, handles once-only startup recovery (P2-1), and cascades /stop', async (t) => {
@@ -804,9 +963,17 @@ test('CatsCompanyBot initializes WatchBranchManager without HTTP port, handles o
   assert.equal(bot.watchBranchStartupRecovered, true);
   await bot.recoverAndScheduleWatchBranches();
 
-  // Revoke cascades to both WatchBranchManager and WakeupStore.
+  // Revoke cascades to both WatchBranchManager and WakeupStore for /stop and /clear.
   const revoked = await bot.revokeSessionWakeupBindings('cc_group:grp_bot1', 'stop_task');
   assert.equal(revoked, true);
   assert.equal(bot.getWatchBranchManager().getStore().get('wb-bot-1')?.status, 'stopped');
   assert.equal(bot.getWakeupStore().isBindingRevoked('wb:wb-bot-1'), true);
+
+  const createdForClear = await rt.startOrUpdate({ branchId: 'wb-bot-clear', goal: 'watch clear cascade' }, dir);
+  assert.equal(createdForClear.ok, true);
+  const cleared = await bot.revokeSessionWakeupBindings('cc_group:grp_bot1', 'clear_session');
+  assert.equal(cleared, true);
+  assert.equal(bot.getWatchBranchManager().getStore().get('wb-bot-clear')?.status, 'stopped');
+  assert.equal(bot.getWatchBranchManager().getStore().get('wb-bot-clear')?.stopReason, 'clear_session');
+  assert.equal(bot.getWakeupStore().isBindingRevoked('wb:wb-bot-clear'), true);
 });

@@ -18,7 +18,7 @@ import {
   WatchBranchStore,
   WatchBranchUrgency,
 } from './watch-branch-store';
-import { WatchBranchPassDecision, WatchBranchSession, WatchBranchSessionOptions } from './watch-branch-session';
+import { WatchBranchPassDecision, WatchBranchSession, WatchReadScope } from './watch-branch-session';
 
 export interface WatchBranchWakeupBindingResult {
   ok: boolean;
@@ -40,6 +40,12 @@ export interface WatchBranchWakeupBindingCounts {
   failed: number;
 }
 
+export interface WatchBranchActiveBindingSummary {
+  bindingId: string;
+  sessionKey: string;
+  branchId?: string;
+}
+
 export interface WatchBranchWakeupBridge {
   registerBinding(input: {
     bindingId: string;
@@ -51,6 +57,7 @@ export interface WatchBranchWakeupBridge {
   revokeBinding(bindingId: string, reason: 'stop_task' | 'clear_session' | 'rebind' | 'manual' | 'expired'): Promise<void>;
   isBindingRevoked(bindingId: string): boolean;
   getBindingState(bindingId: string): { active: boolean; counts: WatchBranchWakeupBindingCounts } | null;
+  listActiveBindingsBySource?(source: string, sessionKey?: string): WatchBranchActiveBindingSummary[];
   enqueueWakeup(input: {
     bindingId: string;
     eventId: string;
@@ -76,7 +83,6 @@ export interface StartWatchBranchInput {
   intervalSec?: number;
   maxDurationHours?: number;
   maxChecks?: number;
-  allowShell?: boolean;
   watchPaths?: string[];
   replaceExisting?: boolean;
 }
@@ -86,7 +92,6 @@ export interface WatchBranchManagerOptions {
   wakeupBridge: WatchBranchWakeupBridge;
   resolveAiService: () => AIService | undefined;
   isOperational: () => boolean;
-  isSessionActivelyRunning: (sessionKey: string) => boolean;
   validateRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   maxConcurrentPasses?: number;
   forceAiEveryNSkips?: number;
@@ -96,7 +101,6 @@ export interface WatchBranchManagerOptions {
     record: WatchBranchRecord,
     options: { signal: AbortSignal; changeHint?: string },
   ) => Promise<WatchBranchPassDecision | null>;
-  shellRunner?: WatchBranchSessionOptions['shellRunner'];
   now?: () => number;
 }
 
@@ -117,6 +121,7 @@ const FINGERPRINT_MAX_ENTRIES = 500;
 
 function computeWatchPathsFingerprint(workingDirectory: string, watchPaths: readonly string[]): string | null {
   if (watchPaths.length === 0) return null;
+  const scope = new WatchReadScope(workingDirectory, watchPaths);
   const lines: string[] = [];
   let count = 0;
 
@@ -133,6 +138,9 @@ function computeWatchPathsFingerprint(workingDirectory: string, watchPaths: read
     if (stat.isSymbolicLink()) {
       lines.push(`${rootLabel}:symlink`);
       count += 1;
+      return;
+    }
+    if (scope.isExcluded(target)) {
       return;
     }
     if (stat.isFile()) {
@@ -161,6 +169,7 @@ function computeWatchPathsFingerprint(workingDirectory: string, watchPaths: read
 
   for (const raw of watchPaths) {
     const abs = path.isAbsolute(raw) ? raw : path.resolve(workingDirectory, raw);
+    if (scope.isExcluded(abs)) continue;
     visit(abs, raw, 0);
   }
   return crypto.createHash('sha256').update(lines.join('\n')).digest('hex');
@@ -245,19 +254,18 @@ export class WatchBranchManager {
   private readonly wakeupBridge: WatchBranchWakeupBridge;
   private readonly resolveAiService: () => AIService | undefined;
   private readonly isOperational: () => boolean;
-  private readonly isSessionActivelyRunning: (sessionKey: string) => boolean;
   private readonly validateRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   private readonly maxConcurrentPasses: number;
   private readonly forceAiEveryNSkips: number;
   private readonly logEnabled: boolean;
   private readonly passExecutor?: WatchBranchManagerOptions['passExecutor'];
-  private readonly shellRunner?: WatchBranchSessionOptions['shellRunner'];
   private readonly now: () => number;
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly runningAbortControllers = new Map<string, AbortController>();
   private readonly activePassPromises = new Map<string, Promise<void>>();
   private readonly pendingQueue: string[] = [];
+  private readonly activeObservationTurns = new Map<string, number>();
   private readonly queuedObservationsBySession = new Map<string, QueuedWatchObservation[]>();
   private readonly inFlightObservationsBySession = new Map<string, Map<string, QueuedWatchObservation>>();
   private startupRecovered = false;
@@ -268,14 +276,35 @@ export class WatchBranchManager {
     this.wakeupBridge = options.wakeupBridge;
     this.resolveAiService = options.resolveAiService;
     this.isOperational = options.isOperational;
-    this.isSessionActivelyRunning = options.isSessionActivelyRunning;
     this.validateRoute = options.validateRoute;
     this.maxConcurrentPasses = Math.max(1, options.maxConcurrentPasses ?? DEFAULT_MAX_CONCURRENT_PASSES);
     this.forceAiEveryNSkips = Math.max(1, options.forceAiEveryNSkips ?? DEFAULT_FORCE_AI_EVERY_N_SKIPS);
     this.logEnabled = options.logEnabled !== false;
     this.passExecutor = options.passExecutor;
-    this.shellRunner = options.shellRunner;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  /**
+   * Explicitly opens the mid-turn urgent observation window for a session's active
+   * ConversationRunner turn. Closed in AgentTurnController.finally BEFORE credit
+   * settlement so post-turn billing waits never trap urgent alerts in memory (P1-1).
+   */
+  beginParentTurn(sessionKey: string): void {
+    const count = this.activeObservationTurns.get(sessionKey) ?? 0;
+    this.activeObservationTurns.set(sessionKey, count + 1);
+  }
+
+  endParentTurn(sessionKey: string): void {
+    const count = this.activeObservationTurns.get(sessionKey) ?? 0;
+    if (count <= 1) {
+      this.activeObservationTurns.delete(sessionKey);
+    } else {
+      this.activeObservationTurns.set(sessionKey, count - 1);
+    }
+  }
+
+  private canAcceptUrgentMidTurnObservation(sessionKey: string): boolean {
+    return (this.activeObservationTurns.get(sessionKey) ?? 0) > 0;
   }
 
   getStore(): WatchBranchStore {
@@ -316,8 +345,18 @@ export class WatchBranchManager {
       await this.deliverPendingNotification(rec.branchId, { forceWakeupStore: true });
     }
 
-    // 3) Reconcile terminal bindings left active after crashes or settlement.
-    const reconciled = await this.reconcileTerminalBindings();
+    // 3) Reconcile terminal bindings left active after crashes or settlement,
+    //    plus revoke any orphaned `watch_branch` bindings whose store record never persisted (P1-4).
+    let reconciled = await this.reconcileTerminalBindings();
+    const activeWatchBindings = this.wakeupBridge.listActiveBindingsBySource?.('watch_branch') ?? [];
+    for (const item of activeWatchBindings) {
+      const branchId = item.branchId
+        || (item.bindingId.startsWith('wb:') ? item.bindingId.slice(3) : '');
+      if (!branchId || !this.store.get(branchId)) {
+        await this.wakeupBridge.revokeBinding(item.bindingId, 'manual').catch(() => {});
+        reconciled += 1;
+      }
+    }
 
     // 4) Schedule all still-active branches (adding 1~5s jitter for overdue checks).
     const active = this.store.listActive();
@@ -415,17 +454,20 @@ export class WatchBranchManager {
       if (input.replaceExisting) {
         await this.stopOtherBranchesForSession(ctx.sessionKey, branchId, 'replaced_by_new_watch_branch');
       }
+      // Abort any in-flight pass using the previous configuration so stale
+      // results cannot settle or terminate the newly updated branch (P1-3).
+      this.runningAbortControllers.get(branchId)?.abort();
       const updatedRec = await this.store.mutate((draft) => {
         const cur = draft.branches[branchId];
         if (!cur || cur.status !== 'active') {
           return { result: null as WatchBranchRecord | null, persist: false };
         }
+        cur.configVersion = (cur.configVersion || 1) + 1;
         cur.goal = goal;
         cur.wakeCondition = wakeCondition;
         cur.intervalMs = intervalMs;
         cur.expiresAt = nowMs + durationMs;
         cur.maxChecks = Math.max(cur.checkCount + 1, maxChecks);
-        cur.allowShell = input.allowShell === true;
         cur.watchPaths = watchPaths;
         cur.workingDirectory = ctx.workingDirectory;
         cur.nextCheckAt = nowMs + intervalMs;
@@ -471,7 +513,6 @@ export class WatchBranchManager {
       source: 'watch_branch',
       metadata: {
         branch_id: branchId,
-        allow_shell: input.allowShell === true,
       },
     });
     if (!bindRes.ok) {
@@ -485,6 +526,7 @@ export class WatchBranchManager {
     const initialFingerprint = computeWatchPathsFingerprint(ctx.workingDirectory, watchPaths) ?? undefined;
     const record: WatchBranchRecord = {
       version: 1,
+      configVersion: 1,
       branchId,
       sessionKey: ctx.sessionKey,
       topic: ctx.topic,
@@ -503,7 +545,6 @@ export class WatchBranchManager {
       skippedCount: 0,
       consecutiveFailures: 0,
       maxConsecutiveFailures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
-      allowShell: input.allowShell === true,
       watchPaths,
       ...(initialFingerprint ? { lastFingerprint: initialFingerprint } : {}),
       wakeupBindingId,
@@ -521,7 +562,7 @@ export class WatchBranchManager {
     }
 
     this.armCheckTimer(branchId, record.nextCheckAt);
-    Logger.info(`[${ctx.sessionKey}] 已启动长周期 Watch Branch ${branchId} (interval=${Math.round(intervalMs / 1000)}s, maxChecks=${maxChecks}, allowShell=${record.allowShell})`);
+    Logger.info(`[${ctx.sessionKey}] 已启动长周期 Watch Branch ${branchId} (interval=${Math.round(intervalMs / 1000)}s, maxChecks=${maxChecks})`);
     return { ok: true, record, updated: false };
   }
 
@@ -559,6 +600,7 @@ export class WatchBranchManager {
     const targets = this.store.listForSession(sessionKey, true)
       .filter(rec => rec.status === 'active' || Boolean(rec.pendingNotification));
     let count = 0;
+    const revokedBindingIds = new Set<string>();
     const wakeupReason = reason === 'clear_session'
       ? 'clear_session'
       : reason === 'stop_task'
@@ -570,7 +612,30 @@ export class WatchBranchManager {
       this.runningAbortControllers.get(rec.branchId)?.abort();
       await this.markBranchStoppedInternal(rec.branchId, reason);
       await this.wakeupBridge.revokeBinding(rec.wakeupBindingId, wakeupReason).catch(() => {});
+      revokedBindingIds.add(rec.wakeupBindingId);
       count += 1;
+    }
+    // P1-5: Also revoke any still-active watch_branch bindings for this session
+    // whose branch already reached a terminal state while its final wakeup record
+    // is still pending/deferred in WakeupStore.
+    const remainingActive = this.wakeupBridge.listActiveBindingsBySource?.('watch_branch', sessionKey) ?? [];
+    for (const item of remainingActive) {
+      if (revokedBindingIds.has(item.bindingId)) continue;
+      await this.wakeupBridge.revokeBinding(item.bindingId, wakeupReason).catch(() => {});
+      revokedBindingIds.add(item.bindingId);
+      count += 1;
+    }
+    // Fallback if wakeupBridge does not implement listActiveBindingsBySource: check stored terminal branches too.
+    if (!this.wakeupBridge.listActiveBindingsBySource) {
+      for (const rec of this.store.listForSession(sessionKey, true)) {
+        if (revokedBindingIds.has(rec.wakeupBindingId)) continue;
+        const st = this.wakeupBridge.getBindingState(rec.wakeupBindingId);
+        if (st?.active) {
+          await this.wakeupBridge.revokeBinding(rec.wakeupBindingId, wakeupReason).catch(() => {});
+          revokedBindingIds.add(rec.wakeupBindingId);
+          count += 1;
+        }
+      }
     }
     return count;
   }
@@ -909,10 +974,12 @@ export class WatchBranchManager {
     this.runningAbortControllers.set(branchId, abortController);
     let decision: WatchBranchPassDecision | null = null;
     let passError: string | undefined;
+    let passConfigVersion = record.configVersion || 1;
 
     try {
       const freshRecord = this.store.get(branchId);
       if (!freshRecord || freshRecord.status !== 'active') return;
+      passConfigVersion = freshRecord.configVersion || 1;
       if (this.passExecutor) {
         decision = await this.passExecutor(freshRecord, {
           signal: abortController.signal,
@@ -925,7 +992,6 @@ export class WatchBranchManager {
           signal: abortController.signal,
           logEnabled: this.logEnabled,
           changeHint,
-          shellRunner: this.shellRunner,
         });
         decision = await session.runPass();
       }
@@ -940,9 +1006,13 @@ export class WatchBranchManager {
 
     if (abortController.signal.aborted || this.shuttingDown) return;
 
-    // Re-check branch & binding state after async pass (handles concurrent /stop).
+    // Re-check branch, configVersion & binding state after async pass (handles concurrent /stop or update).
     const postRecord = this.store.get(branchId);
     if (!postRecord || postRecord.status !== 'active') return;
+    if ((postRecord.configVersion || 1) !== passConfigVersion) {
+      Logger.info(`[WatchBranch ${branchId}] 忽略已过期配置版本 (${passConfigVersion} -> ${postRecord.configVersion}) 的巡检结果`);
+      return;
+    }
     if (this.wakeupBridge.isBindingRevoked(postRecord.wakeupBindingId)) {
       await this.markBranchStoppedInternal(branchId, 'binding_revoked_during_pass');
       return;
@@ -1098,8 +1168,8 @@ export class WatchBranchManager {
     }
 
     const pending = record.pendingNotification;
-    // Channel 1: urgent notification while parent turn is actively executing.
-    if (!options.forceWakeupStore && pending.urgency === 'urgent' && this.isSessionActivelyRunning(record.sessionKey)) {
+    // Channel 1: urgent notification ONLY while parent ConversationRunner turn is open (P1-1).
+    if (!options.forceWakeupStore && pending.urgency === 'urgent' && this.canAcceptUrgentMidTurnObservation(record.sessionKey)) {
       const obs = buildUrgentSyntheticObservation(record, pending);
       const list = this.queuedObservationsBySession.get(record.sessionKey) ?? [];
       if (!list.some(item => item.observationId === obs.id)) {
@@ -1115,26 +1185,33 @@ export class WatchBranchManager {
       return;
     }
 
-    // Channel 2: durable WakeupStore.
+    // Channel 2: durable WakeupStore (with retry on transient persist throw — P1-2).
     const severity = pending.kind === 'failed'
       ? 'error'
       : pending.kind === 'expired' || pending.urgency === 'urgent'
         ? 'warning'
         : 'info';
 
-    const res = await this.wakeupBridge.enqueueWakeup({
-      bindingId: record.wakeupBindingId,
-      eventId: pending.eventId,
-      kind: `watch_branch_${pending.kind}`,
-      severity,
-      summary: pending.summary,
-      prompt: pending.prompt,
-      metadata: {
-        branch_id: record.branchId,
-        urgency: pending.urgency,
-        target_status: pending.targetStatus,
-      },
-    });
+    let res: WatchBranchWakeupEnqueueResult;
+    try {
+      res = await this.wakeupBridge.enqueueWakeup({
+        bindingId: record.wakeupBindingId,
+        eventId: pending.eventId,
+        kind: `watch_branch_${pending.kind}`,
+        severity,
+        summary: pending.summary,
+        prompt: pending.prompt,
+        metadata: {
+          branch_id: record.branchId,
+          urgency: pending.urgency,
+          target_status: pending.targetStatus,
+        },
+      });
+    } catch (enqueueErr: any) {
+      Logger.warning(`[WatchBranch ${branchId}] 写入 WakeupStore 失败，将保留原事件并退避重试: ${enqueueErr?.message || enqueueErr}`);
+      await this.schedulePendingNotificationRetry(branchId, pending, `wakeup_enqueue_error:${enqueueErr?.message || enqueueErr}`);
+      return;
+    }
 
     if (res.status === 'accepted' || res.status === 'duplicate') {
       await this.commitNotificationDelivered(branchId, pending.eventId);
@@ -1148,34 +1225,7 @@ export class WatchBranchManager {
     }
 
     if (res.status === 'queue_full') {
-      const nextRetryCount = pending.retryCount + 1;
-      if (nextRetryCount > MAX_QUEUE_FULL_RETRIES) {
-        Logger.warning(`[WatchBranch ${branchId}] Wakeup 收件箱持续已满，放弃重投事件 ${pending.eventId}`);
-        await this.store.mutate((draft) => {
-          const cur = draft.branches[branchId];
-          if (!cur || cur.pendingNotification?.eventId !== pending.eventId) return { result: false, persist: false };
-          cur.pendingNotification = undefined;
-          cur.status = 'failed';
-          cur.lastError = 'wakeup_inbox_full_exhausted';
-          cur.updatedAt = this.now();
-          return { result: true, persist: true };
-        });
-        await this.reconcileTerminalBindings();
-        return;
-      }
-      const backoff = Math.min(MAX_QUEUE_FULL_RETRY_MS, BASE_QUEUE_FULL_RETRY_MS * (2 ** Math.min(4, nextRetryCount - 1)));
-      const nextRetryAt = this.now() + backoff;
-      await this.store.mutate((draft) => {
-        const cur = draft.branches[branchId];
-        if (!cur || !cur.pendingNotification || cur.pendingNotification.eventId !== pending.eventId) {
-          return { result: false, persist: false };
-        }
-        cur.pendingNotification.retryCount = nextRetryCount;
-        cur.pendingNotification.nextRetryAt = nextRetryAt;
-        cur.updatedAt = this.now();
-        return { result: true, persist: true };
-      });
-      this.armPendingRetryTimer(branchId, nextRetryAt);
+      await this.schedulePendingNotificationRetry(branchId, pending, 'wakeup_inbox_full_exhausted');
       return;
     }
 
@@ -1197,6 +1247,42 @@ export class WatchBranchManager {
     }
   }
 
+  private async schedulePendingNotificationRetry(
+    branchId: string,
+    pending: WatchBranchPendingNotification,
+    exhaustedError: string,
+  ): Promise<void> {
+    const nextRetryCount = pending.retryCount + 1;
+    if (nextRetryCount > MAX_QUEUE_FULL_RETRIES) {
+      Logger.warning(`[WatchBranch ${branchId}] 待交付事件 ${pending.eventId} 重试耗尽 (${exhaustedError})`);
+      await this.store.mutate((draft) => {
+        const cur = draft.branches[branchId];
+        if (!cur || cur.pendingNotification?.eventId !== pending.eventId) return { result: false, persist: false };
+        cur.pendingNotification = undefined;
+        cur.status = 'failed';
+        cur.lastError = normalizeBoundedText(exhaustedError, 512);
+        cur.updatedAt = this.now();
+        return { result: true, persist: true };
+      }).catch(() => {});
+      await this.reconcileTerminalBindings();
+      return;
+    }
+    const backoff = Math.min(MAX_QUEUE_FULL_RETRY_MS, BASE_QUEUE_FULL_RETRY_MS * (2 ** Math.min(4, nextRetryCount - 1)));
+    const nextRetryAt = this.now() + backoff;
+    await this.store.mutate((draft) => {
+      const cur = draft.branches[branchId];
+      if (!cur || !cur.pendingNotification || cur.pendingNotification.eventId !== pending.eventId) {
+        return { result: false, persist: false };
+      }
+      cur.pendingNotification.retryCount = nextRetryCount;
+      cur.pendingNotification.nextRetryAt = nextRetryAt;
+      cur.lastError = normalizeBoundedText(exhaustedError, 512);
+      cur.updatedAt = this.now();
+      return { result: true, persist: true };
+    }).catch(() => {});
+    this.armPendingRetryTimer(branchId, nextRetryAt);
+  }
+
   private async commitNotificationDelivered(branchId: string, eventId: string): Promise<void> {
     const updated = await this.store.mutate((draft) => {
       const cur = draft.branches[branchId];
@@ -1204,8 +1290,12 @@ export class WatchBranchManager {
         return { result: null as WatchBranchRecord | null, persist: false };
       }
       const targetStatus = cur.pendingNotification.targetStatus;
+      const pendingKind = cur.pendingNotification.kind;
       cur.pendingNotification = undefined;
       cur.status = targetStatus;
+      if (pendingKind !== 'failed') {
+        cur.lastError = undefined;
+      }
       cur.updatedAt = this.now();
       return { result: { ...cur, watchPaths: [...cur.watchPaths] }, persist: true };
     });

@@ -5618,6 +5618,21 @@ export class CatsCompanyBot {
           counts: this.wakeupStore.getBindingCounts(bindingId),
         };
       },
+      listActiveBindingsBySource: (source, sessionKey) => {
+        if (!this.wakeupStore) return [];
+        const store = this.wakeupStore;
+        return store.listBindings(sessionKey)
+          .filter((binding) => (
+            binding.status === 'active'
+            && !store.isBindingRevoked(binding.bindingId)
+            && binding.source === source
+          ))
+          .map((binding) => ({
+            bindingId: binding.bindingId,
+            sessionKey: binding.sessionKey,
+            branchId: typeof binding.metadata?.branch_id === 'string' ? binding.metadata.branch_id : undefined,
+          }));
+      },
       enqueueWakeup: async (input) => {
         if (!this.wakeupStore) {
           return { status: 'binding_not_found', error: 'WakeupStore 未初始化' };
@@ -5698,10 +5713,6 @@ export class CatsCompanyBot {
           return this.runtime?.services?.aiService;
         },
         isOperational: () => !this.shuttingDown && this.connectorReady,
-        isSessionActivelyRunning: (sessionKey) => {
-          const peeked = this.sessionManager?.peek?.(sessionKey);
-          return Boolean(peeked?.isBusy?.());
-        },
         validateRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
       });
     } catch (error: any) {
@@ -5724,6 +5735,8 @@ export class CatsCompanyBot {
       list: (includeRecent) => manager.listBranches(sessionKey, includeRecent),
       stop: (branchId, reason) => manager.stopBranch(sessionKey, branchId, reason),
       stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
+      beginParentTurn: () => manager.beginParentTurn(sessionKey),
+      endParentTurn: () => manager.endParentTurn(sessionKey),
       drainObservations: () => manager.drainSessionObservations(sessionKey),
       acknowledgeObservations: (observationIds) => manager.acknowledgeDeliveredObservations(sessionKey, observationIds),
       flushUnconsumedObservations: (options) => manager.flushUnconsumedObservationsForSession(sessionKey, options),
