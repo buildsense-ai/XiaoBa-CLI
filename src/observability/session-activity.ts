@@ -333,6 +333,9 @@ export function normalizeActivitySource(runtimeObservationSource?: string): Sess
   if (!runtimeObservationSource) return 'user';
   const normalized = String(runtimeObservationSource).trim().toLowerCase();
   if (!normalized) return 'user';
+  if (normalized === 'external_wakeup' || normalized.startsWith('external_wakeup:')) {
+    return 'branch_wakeup';
+  }
   if (KNOWN_SOURCES.has(normalized as SessionActivitySource)) {
     return normalized as SessionActivitySource;
   }

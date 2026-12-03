@@ -427,7 +427,8 @@ export class WatchBranchManager {
     const nowMs = this.now();
     const state = this.getOrCreateParentActivity(sessionKey);
     state.lastTurnEndedAt = nowMs;
-    const isSelfExcitationSource = state.lastTurnSource === 'branch_wakeup' || state.lastTurnSource === 'runtime_observation';
+    const src = state.lastTurnSource || '';
+    const isSelfExcitationSource = src === 'branch_wakeup' || src === 'runtime_observation' || src.startsWith('external_wakeup:');
     if (meta?.outcome) {
       state.lastTurnOutcome = meta.outcome;
       if (meta.outcome === 'failed' || meta.outcome === 'cancelled') {
@@ -539,8 +540,9 @@ export class WatchBranchManager {
     // Use state-transition semantics (busy + abnormal outcome counter) instead of raw turn timestamps or queue
     // counts, and ignore self-excitation turns (branch_wakeup / runtime_observation) unless they fail/cancel,
     // so routine chat and branch wakeups preserve zero-token disk skips and full maxChecks budget (P1-3).
+    const src = activity?.lastTurnSource || '';
     const isSelfExcitationActive = inParentTurn && (
-      activity?.lastTurnSource === 'branch_wakeup' || activity?.lastTurnSource === 'runtime_observation'
+      src === 'branch_wakeup' || src === 'runtime_observation' || src.startsWith('external_wakeup:')
     );
     const effectiveBusy = Boolean((runtimeInfo?.busy || inParentTurn) && !isSelfExcitationActive);
     return [
@@ -1285,11 +1287,18 @@ export class WatchBranchManager {
       }
       const parentSig = this.computeParentStateSignature(postFpRecord.sessionKey);
       const combinedFp = `${pathFp ?? 'none'}|p:${parentSig}`;
+      const [prevPathFp = '', prevParentSig] = (postFpRecord.lastFingerprint || '').split('|p:');
+      const [prevBusy = '0', , prevAbnormalSeq = '0'] = (prevParentSig || '').split(':');
+      const [curBusy = '0', , curAbnormalSeq = '0'] = parentSig.split(':');
+      const pathUnchanged = postFpRecord.watchPaths.length > 0 && pathFp !== null && prevPathFp === pathFp;
+      // Only bust zero-token skip for parent transitions on abnormal turn end (failed/cancelled) or when an
+      // already-observed busy parent transitions back to idle (1 -> 0); transient 0 -> 1 mid-turn chat overlap
+      // with unchanged disk keeps skipping so chat density never drains maxChecks (P2-5).
+      const parentSkipBust = curAbnormalSeq !== prevAbnormalSeq || (prevBusy === '1' && curBusy === '0');
       const canSkipZeroToken = (
-        postFpRecord.watchPaths.length > 0
-        && pathFp !== null
+        pathUnchanged
         && postFpRecord.checkCount > 0
-        && postFpRecord.lastFingerprint === combinedFp
+        && !parentSkipBust
         && postFpRecord.skippedCount < this.forceAiEveryNSkips
       );
       if (canSkipZeroToken) {
