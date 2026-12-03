@@ -1,7 +1,6 @@
-import * as fs from 'fs';
-import * as path from 'path';
 import { Logger } from '../utils/logger';
 import { PathResolver } from '../utils/path-resolver';
+import { FileReceiptEntryStore, type ReceiptEntryStore } from './receipt-store';
 
 /**
  * Cats HPC 后台任务回执路由。
@@ -49,83 +48,20 @@ export interface ConsumedComputeTaskReceipt {
 }
 
 /**
- * 待回执登记的持久化接口。
+ * 待回执登记的持久化接口（一条一个文件，见 receipt-store.ts）。
  *
  * 登记只活在内存里时，进程在「报价之后、回执之前」重启，就会把回执当成未登记丢掉，
  * 只在日志里留一行「忽略算力回执」。落盘让重启后仍能认领；过期条目加载时直接丢弃。
- *
- * 接口按「一条一个文件」设计（upsert/remove 单条），这样同一台机器上多个 bot 进程
- * 共用一个 data 目录也不会互相覆盖对方的登记。
  */
-export interface PendingComputeTaskStore {
-  load(): PendingComputeTask[];
-  upsert(entry: PendingComputeTask): void;
-  remove(quoteId: string): void;
-}
+export type PendingComputeTaskStore = ReceiptEntryStore<PendingComputeTask>;
 
-const PENDING_STATE_VERSION = 1;
-
-/** 把 quote_id 收敛成安全文件名（平台给的是 `hpc_<hex>`，这里只做兜底）。 */
-function pendingFileName(quoteId: string): string {
-  return `${quoteId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 120)}.json`;
-}
-
-export class FilePendingComputeTaskStore implements PendingComputeTaskStore {
-  private readonly dir: string;
-
+export class FilePendingComputeTaskStore extends FileReceiptEntryStore<PendingComputeTask> {
   constructor(dir?: string) {
-    this.dir = dir || PathResolver.getDataPath('catscompany-compute-receipts', 'pending');
-  }
-
-  load(): PendingComputeTask[] {
-    let names: string[];
-    try {
-      names = fs.readdirSync(this.dir);
-    } catch (err: any) {
-      if (err?.code !== 'ENOENT') {
-        Logger.warning(`[ComputeReceipt] 读取待回执登记目录失败: ${err?.message || err}`);
-      }
-      return [];
-    }
-    const entries: PendingComputeTask[] = [];
-    for (const name of names) {
-      if (!name.endsWith('.json')) continue;
-      try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(this.dir, name), 'utf8')) as {
-          version?: number;
-          entry?: PendingComputeTask;
-        };
-        if (parsed?.version !== PENDING_STATE_VERSION) continue;
-        const entry = parsed.entry;
-        if (!entry || typeof entry.quoteId !== 'string' || entry.quoteId.length === 0) continue;
-        entries.push(entry);
-      } catch (err: any) {
-        Logger.warning(`[ComputeReceipt] 读取待回执登记失败: ${name} ${err?.message || err}`);
-      }
-    }
-    return entries;
-  }
-
-  upsert(entry: PendingComputeTask): void {
-    try {
-      fs.mkdirSync(this.dir, { recursive: true });
-      const file = path.join(this.dir, pendingFileName(entry.quoteId));
-      const tmp = `${file}.tmp-${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify({ version: PENDING_STATE_VERSION, entry }), 'utf8');
-      fs.renameSync(tmp, file);
-    } catch (err: any) {
-      Logger.warning(`[ComputeReceipt] 写入待回执登记失败: ${err?.message || err}`);
-    }
-  }
-
-  remove(quoteId: string): void {
-    try {
-      fs.unlinkSync(path.join(this.dir, pendingFileName(quoteId)));
-    } catch (err: any) {
-      if (err?.code !== 'ENOENT') {
-        Logger.warning(`[ComputeReceipt] 删除待回执登记失败: ${err?.message || err}`);
-      }
-    }
+    super(
+      dir || PathResolver.getDataPath('catscompany-compute-receipts', 'pending'),
+      entry => entry.quoteId,
+      '待回执登记',
+    );
   }
 }
 

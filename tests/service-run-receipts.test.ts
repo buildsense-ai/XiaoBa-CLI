@@ -1,10 +1,15 @@
 import { describe, test } from 'node:test';
 import * as assert from 'node:assert';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import {
+  FilePendingServiceRunStore,
   ServiceRunReceiptRouter,
   buildServiceRunReceiptPrompt,
   buildServiceRunReceiptSummary,
   type PendingServiceRun,
+  type PendingServiceRunStore,
 } from '../src/catscompany/service-run-receipts';
 
 describe('ServiceRunReceiptRouter', () => {
@@ -162,5 +167,85 @@ describe('buildServiceRunReceiptSummary', () => {
     });
     assert.match(failed, /失败（failed）/);
     assert.match(failed, /错误：endpoint 超时/);
+  });
+});
+
+/** 用内存 Map 模拟「一条一个文件」的落盘状态。 */
+class MemoryServiceStore implements PendingServiceRunStore {
+  readonly entries = new Map<string, PendingServiceRun>();
+
+  constructor(initial: PendingServiceRun[] = []) {
+    for (const entry of initial) this.entries.set(entry.runId, { ...entry });
+  }
+
+  load(): PendingServiceRun[] {
+    return [...this.entries.values()].map(entry => ({ ...entry }));
+  }
+
+  upsert(entry: PendingServiceRun): void {
+    this.entries.set(entry.runId, { ...entry });
+  }
+
+  remove(runId: string): void {
+    this.entries.delete(runId);
+  }
+}
+
+describe('服务回执登记持久化', () => {
+  test('认领后登记留在磁盘上，重启能重放，complete() 才删', () => {
+    const store = new MemoryServiceStore();
+    const before = new ServiceRunReceiptRouter(1_000, 4_096, () => 100, () => store);
+    before.track({
+      runId: 'run_persist_1',
+      serviceSessionId: 'svc',
+      toolName: 'catsco_codex',
+      conversationSessionKey: 'k',
+      conversationTopic: 'p2p_1_2',
+      actorUserId: 'usr1',
+    });
+    assert.equal(store.entries.size, 1);
+
+    const consumed = before.consume({ receipt_id: 'srcp_1', run_id: 'run_persist_1', status: 'completed' });
+    assert.ok(consumed);
+    assert.equal(store.entries.size, 1);
+    assert.equal(store.entries.get('run_persist_1')?.claimed?.receipt.receipt_id, 'srcp_1');
+    // 已认领的不会再被认领一次。
+    assert.equal(before.consume({ receipt_id: 'srcp_1_dup', run_id: 'run_persist_1', status: 'completed' }), null);
+
+    const after = new ServiceRunReceiptRouter(1_000, 4_096, () => 200, () => store);
+    const replay = after.claimedTasks();
+    assert.equal(replay.length, 1);
+    assert.equal(replay[0].receipt.receipt_id, 'srcp_1');
+    assert.equal(replay[0].run.conversationTopic, 'p2p_1_2');
+
+    after.complete('run_persist_1');
+    assert.equal(store.entries.size, 0);
+    assert.equal(new ServiceRunReceiptRouter(1_000, 4_096, () => 300, () => store).claimedTasks().length, 0);
+  });
+
+  test('FilePendingServiceRunStore 一条一个文件：多进程共目录不互相覆盖，坏文件只跳过自己', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-service-receipts-'));
+    try {
+      const store = new FilePendingServiceRunStore(dir);
+      const a: PendingServiceRun = { runId: 'run_a', serviceSessionId: '', toolName: 't', trackedAt: 5 };
+      const b: PendingServiceRun = { runId: 'run_b', serviceSessionId: '', toolName: 't', trackedAt: 6 };
+      store.upsert(a);
+      store.upsert(b);
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['run_a.json', 'run_b.json']);
+      assert.deepEqual(store.load().map(entry => entry.runId).sort(), ['run_a', 'run_b']);
+
+      const other = new FilePendingServiceRunStore(dir);
+      other.upsert({ runId: 'run_c', serviceSessionId: '', toolName: 't', trackedAt: 7 });
+      assert.equal(store.load().length, 3);
+
+      store.remove('run_a');
+      assert.equal(fs.existsSync(path.join(dir, 'run_a.json')), false);
+      assert.doesNotThrow(() => store.remove('run_missing'));
+
+      fs.writeFileSync(path.join(dir, 'run_bad.json'), '{not json', 'utf8');
+      assert.deepEqual(store.load().map(entry => entry.runId).sort(), ['run_b', 'run_c']);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

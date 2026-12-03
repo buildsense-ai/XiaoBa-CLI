@@ -6,6 +6,7 @@ import * as path from 'path';
 import { CatsCompanyBot } from '../src/catscompany';
 import { BUSY_MESSAGE } from '../src/core/agent-session';
 import { computeTaskReceiptRouter } from '../src/catscompany/compute-task-receipts';
+import { serviceRunReceiptRouter } from '../src/catscompany/service-run-receipts';
 
 // 回执单例第一次用到登记时才解析数据目录，所以这里必须在任何 track() 之前设好，
 // 免得测试把 pending 文件写进仓库。
@@ -188,7 +189,7 @@ test('重启后重放已认领但没跑完的回执，说完就删登记', async
   });
   assert.equal(computeTaskReceiptRouter.claimedTasks().length, 1);
 
-  await (bot as any).replayPendingComputeReceipts();
+  await (bot as any).replayPendingReceipts();
 
   assert.deepEqual(replies, ['模型已经总结完毕']);
   assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
@@ -211,4 +212,47 @@ test('回执回合被判为「没有可见回复」时补投摘要，不留静�
   assert.equal(replies.length, 1);
   assert.match(replies[0], /算力任务结束：已完成（completed）/);
   assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+});
+
+test('暂停态收到服务 run 回执：摘要 + 运行时反馈，登记清掉', async (t) => {
+  const { bot, replies, feedback } = harness(t, { paused: true });
+  const runId = 'run_paused_1';
+  serviceRunReceiptRouter.track({
+    runId,
+    serviceSessionId: 'svc',
+    toolName: 'catsco_codex',
+    conversationSessionKey: SESSION_KEY,
+    conversationTopic: TOPIC,
+    actorUserId: '38',
+  });
+
+  await (bot as any).handleServiceRunReceipt({ receipt_id: 'srcp_paused_1', run_id: runId, status: 'completed' });
+
+  assert.equal(replies.length, 1);
+  assert.match(replies[0], /后台任务结束：已完成（completed）/);
+  // 摘要不能把「去调 catsco_run_status」这句模型指令发给用户。
+  assert.doesNotMatch(replies[0], /catsco_run_status/);
+  assert.equal(feedback.length, 1);
+  assert.equal(feedback[0].source, 'platform_receipt');
+  assert.equal(serviceRunReceiptRouter.pendingCount, 0);
+});
+
+test('重启后重放已认领的服务回执，说完就删登记', async (t) => {
+  const { bot, replies } = harness(t);
+  const runId = 'run_replay_1';
+  serviceRunReceiptRouter.track({
+    runId,
+    serviceSessionId: 'svc',
+    toolName: 'catsco_codex',
+    conversationSessionKey: SESSION_KEY,
+    conversationTopic: TOPIC,
+    actorUserId: '38',
+  });
+  serviceRunReceiptRouter.consume({ receipt_id: 'srcp_replay_1', run_id: runId, status: 'completed' });
+  assert.equal(serviceRunReceiptRouter.claimedTasks().length, 1);
+
+  await (bot as any).replayPendingReceipts();
+
+  assert.deepEqual(replies, ['模型已经总结完毕']);
+  assert.equal(serviceRunReceiptRouter.claimedTasks().length, 0);
 });
