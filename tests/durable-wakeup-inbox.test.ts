@@ -1323,3 +1323,71 @@ test('Monday round-2 regressions: busy deferrals do not burn dispatch attempts &
   assert.equal(n3Body.code, 'BINDING_REVOKED');
   assert.equal(n3Body.revokeReason, 'stop_task');
 });
+
+test('算力回执可以起新的 credit 任务（completed 后不再静默丢弃）', async (t) => {
+  const actions: Array<{ action: string; task_id: string }> = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      actions.push({ action: body.action, task_id: body.task_id });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        enabled: true,
+        allowed: true,
+        task_id: body.task_id,
+        state: body.action === 'finish' ? 'completed' : 'running',
+        spendable_units: 10,
+        debt_units: 0,
+      }));
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = (server.address() as any).port;
+  const creditConfig = {
+    catsCoRelay: true,
+    apiUrl: `http://127.0.0.1:${port}/v1`,
+    apiKey: 'cc-test-key',
+    model: 'test-model',
+  };
+
+  const sessionKey = `cc_group:compute-receipt-${randomUUID()}`;
+  const aiService = new AIService(creditConfig as any);
+  (aiService as any).chatStream = async () => ({
+    text: 'task-finished',
+    toolCalls: [],
+    stopReason: 'end_turn',
+    usage: { promptTokens: 5, completionTokens: 3, totalTokens: 8 },
+  });
+  const session = new AgentSession(sessionKey, createStubServices(aiService));
+  t.after(() => {
+    SessionStore.getInstance().deleteSession(sessionKey);
+  });
+
+  // 用户那一轮先跑完，credit 任务进入 completed —— 回执总是晚于这一步。
+  const first = await session.handleMessage('提交算力任务');
+  assert.equal(first.taskOutcome, 'completed');
+  assert.equal((session as any).creditTask?.snapshot?.state, 'completed');
+
+  // 不带放行时保持子智能体去重语义：当作已完成任务的回声丢弃。
+  const dropped = await session.handleRuntimeObservation('算力任务 hpc_test 已完成', {
+    source: 'compute_task_receipt',
+  });
+  assert.equal(dropped.text, '');
+  assert.equal(dropped.visibleToUser, false);
+
+  // 平台回执放行后必须起一个新的 credit 任务并产出可见回复。
+  const woken = await session.handleRuntimeObservation('算力任务 hpc_test 已完成', {
+    source: 'compute_task_receipt',
+    allowNewRootCreditTask: true,
+  });
+  assert.equal(woken.taskOutcome, 'completed');
+  assert.equal(woken.visibleToUser, true);
+  // 正文取决于模型桩，关键是「有可见输出」且确实开了新任务。
+  assert.ok(woken.text.length > 0);
+  const starts = actions.filter(a => a.action === 'start').map(a => a.task_id);
+  assert.equal(starts.length, 2);
+  assert.notEqual(starts[0], starts[1]);
+});
