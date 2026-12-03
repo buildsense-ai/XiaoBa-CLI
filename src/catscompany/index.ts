@@ -132,9 +132,11 @@ import {
   type TaskControlResultReceipt,
 } from './task-controls';
 import {
+  buildServiceRunReceiptBusySummary,
   buildServiceRunReceiptPrompt,
   buildServiceRunReceiptSummary,
   serviceRunReceiptRouter,
+  type ConsumedServiceRunReceipt,
   type ServiceRunReceipt,
 } from './service-run-receipts';
 import {
@@ -209,6 +211,8 @@ interface QueuedMessage {
   fallbackSummary?: string;
   /** 算力回执对应的报价；回合真正跑完后据此删除磁盘登记。 */
   computeQuoteId?: string;
+  /** 服务 run 回执对应的 run；回合真正跑完后据此删除磁盘登记。 */
+  serviceRunId?: string;
 }
 
 /**
@@ -994,7 +998,7 @@ export class CatsCompanyBot {
       });
       // 重启前已经拿到回执、但还没把结果说出去的那几步，连上后再补说一次。
       // 放在 ready 之后：补说要往对话里发消息，没有连接就没意义。
-      void this.replayPendingComputeReceipts().catch((error: any) => {
+      void this.replayPendingReceipts().catch((error: any) => {
         Logger.warning(`待回执重放失败: ${error?.message || error}`);
       });
       void this.recoverAndScheduleExternalWakeups().catch((error: any) => {
@@ -4085,25 +4089,42 @@ export class CatsCompanyBot {
       Logger.info(`[CatsCompany] 忽略服务回执（未登记或重复投递）: run=${receipt?.run_id || '-'}`);
       return;
     }
-    const sessionKey = consumed.run.conversationSessionKey;
-    const topic = consumed.run.conversationTopic || '';
-    const senderId = consumed.run.actorUserId;
-    const label = `run=${consumed.run.runId}`;
+    await this.deliverServiceRunReceipt(consumed);
+  }
+
+  /**
+   * 把已认领的服务 run 回执投出去：暂停态直接给用户摘要，否则排队唤醒原会话。
+   * 完成语义与算力回执一致：回合真的跑完才由 `finishReceiptTurn()` 删掉磁盘登记。
+   */
+  private async deliverServiceRunReceipt(
+    consumed: ConsumedServiceRunReceipt,
+    options: { replayed?: boolean } = {},
+  ): Promise<void> {
+    const { run, receipt } = consumed;
+    const sessionKey = run.conversationSessionKey;
+    const topic = run.conversationTopic || '';
+    const senderId = run.actorUserId;
+    const label = `run=${run.runId}`;
     if (!sessionKey || !senderId || !topic) {
       Logger.warning(
         `[CatsCompany] 服务回执缺少会话/发送者，无法唤醒: ${label} ` +
         `session=${sessionKey || '-'} sender=${senderId || '-'}`,
       );
+      serviceRunReceiptRouter.complete(run.runId);
       return;
     }
     const summary = buildServiceRunReceiptSummary(consumed);
-    if (await this.replyReceiptWhilePaused(sessionKey, topic, summary, label)) return;
+    if (await this.replyReceiptWhilePaused(sessionKey, topic, summary, label)) {
+      serviceRunReceiptRouter.complete(run.runId);
+      return;
+    }
     Logger.info(
-      `[CatsCompany] 服务回执唤醒会话: ${label} status=${receipt.status || '-'} ` +
-      `tool=${consumed.run.toolName || '-'}`,
+      `[CatsCompany] 服务回执唤醒会话${options.replayed ? '（重启后重放）' : ''}: ${label} ` +
+      `status=${receipt.status || '-'} tool=${run.toolName || '-'}`,
     );
     this.enqueueServiceRunReceiptTurn(sessionKey, topic, senderId, buildServiceRunReceiptPrompt(consumed), 'service_run_receipt', {
-      fallbackSummary: summary,
+      fallbackSummary: buildServiceRunReceiptBusySummary(consumed),
+      serviceRunId: run.runId,
     });
     await this.drainMessageQueue(sessionKey);
   }
@@ -4122,7 +4143,7 @@ export class CatsCompanyBot {
    *
    * 登记（磁盘上的 pending 文件）只有在「回合真的跑完」或「明显投不出去」时才由
    * `complete()` 删除；`drainMessageQueue` 里的各条丢弃路径负责调用它，进程中途死掉
-   * 则留给下次启动的 `replayPendingComputeReceipts()`。
+   * 则留给下次启动的 `replayPendingReceipts()`。
    */
   private async deliverComputeTaskReceipt(
     consumed: ConsumedComputeTaskReceipt,
@@ -4157,21 +4178,37 @@ export class CatsCompanyBot {
   /**
    * 重启后把「结果已经到手、话还没说出去」的回执补说一次。
    *
-   * 只处理 claimed 的登记；跑完或判定投不出去的登记已经被 `complete()` 删掉。
+   * 两种回执（算力 / 服务 run）共用同一套 claim 语义：只处理 claimed 的登记，
+   * 跑完或判定投不出去的登记已经被 `complete()` 删掉。
    * 重复风险：进程在「回复已发出、complete 还没执行」的瞬间死掉，这里会补说一次。
    * 宁可重复一句结果，也不让用户永远等不到。
    */
-  private async replayPendingComputeReceipts(): Promise<void> {
-    const pending = computeTaskReceiptRouter.claimedTasks();
-    if (pending.length === 0) return;
-    Logger.info(`[CatsCompany] 有 ${pending.length} 条算力回执在重启前没说完，开始重放`);
-    for (const consumed of pending) {
+  private async replayPendingReceipts(): Promise<void> {
+    const compute = computeTaskReceiptRouter.claimedTasks();
+    const service = serviceRunReceiptRouter.claimedTasks();
+    if (compute.length > 0) {
+      Logger.info(`[CatsCompany] 有 ${compute.length} 条算力回执在重启前没说完，开始重放`);
+    }
+    if (service.length > 0) {
+      Logger.info(`[CatsCompany] 有 ${service.length} 条服务回执在重启前没说完，开始重放`);
+    }
+    for (const consumed of compute) {
       if (this.shuttingDown) return;
       try {
         await this.deliverComputeTaskReceipt(consumed, { replayed: true });
       } catch (err: any) {
         Logger.warning(
           `[CatsCompany] 重放算力回执失败: quote=${consumed.task.quoteId} err=${err?.message || err}`,
+        );
+      }
+    }
+    for (const consumed of service) {
+      if (this.shuttingDown) return;
+      try {
+        await this.deliverServiceRunReceipt(consumed, { replayed: true });
+      } catch (err: any) {
+        Logger.warning(
+          `[CatsCompany] 重放服务回执失败: run=${consumed.run.runId} err=${err?.message || err}`,
         );
       }
     }
@@ -4218,12 +4255,12 @@ export class CatsCompanyBot {
   }
 
   /**
-   * 这条队列消息如果是算力回执，回合已经跑完 → 删掉磁盘登记，避免重启后重放。
+   * 这条队列消息如果是平台回执，回合已经跑完 → 删掉磁盘登记，避免重启后重放。
    * 关机/销毁导致的丢弃不要调用：那种情况要留着，下次启动补说。
    */
-  private finishComputeReceiptTurn(msg: QueuedMessage): void {
-    if (!msg.computeQuoteId) return;
-    computeTaskReceiptRouter.complete(msg.computeQuoteId);
+  private finishReceiptTurn(msg: QueuedMessage): void {
+    if (msg.computeQuoteId) computeTaskReceiptRouter.complete(msg.computeQuoteId);
+    if (msg.serviceRunId) serviceRunReceiptRouter.complete(msg.serviceRunId);
   }
 
   private enqueueServiceRunReceiptTurn(
@@ -4232,7 +4269,7 @@ export class CatsCompanyBot {
     senderId: string,
     text: string,
     source: QueuedMessage['source'] = 'service_run_receipt',
-    extras: { fallbackSummary?: string; computeQuoteId?: string } = {},
+    extras: { fallbackSummary?: string; computeQuoteId?: string; serviceRunId?: string } = {},
   ): void {
     const queue = this.messageQueue.get(sessionKey) ?? [];
     queue.push({
@@ -4245,6 +4282,7 @@ export class CatsCompanyBot {
       source,
       ...(extras.fallbackSummary ? { fallbackSummary: extras.fallbackSummary } : {}),
       ...(extras.computeQuoteId ? { computeQuoteId: extras.computeQuoteId } : {}),
+      ...(extras.serviceRunId ? { serviceRunId: extras.serviceRunId } : {}),
       clearGeneration: this.getSessionClearGeneration(sessionKey),
       stopGeneration: this.getSessionStopGeneration(sessionKey),
     });
@@ -5228,7 +5266,7 @@ export class CatsCompanyBot {
       if (queue.length === 0) this.messageQueue.delete(sessionKey);
       Logger.info(`[${sessionKey}] 丢弃 stop 前已入队的旧消息`);
       // 用户按了 stop / clear：这条回执不再补说，删掉磁盘登记，别在重启后再冒出来。
-      this.finishComputeReceiptTurn(msg);
+      this.finishReceiptTurn(msg);
       await this.drainMessageQueue(sessionKey);
       return;
     }
@@ -5237,7 +5275,7 @@ export class CatsCompanyBot {
       if (queue.length === 0) this.messageQueue.delete(sessionKey);
       Logger.info(`[${sessionKey}] 丢弃 clear 前已入队的旧消息`);
       // 用户按了 clear：这条回执不再补说，删掉磁盘登记。
-      this.finishComputeReceiptTurn(msg);
+      this.finishReceiptTurn(msg);
       await this.drainMessageQueue(sessionKey);
       return;
     }
@@ -5425,7 +5463,7 @@ export class CatsCompanyBot {
             } else {
               Logger.warning(`[${sessionKey}] 回执缺少摘要兜底文本，放弃本次唤醒: source=${msg.source}`);
             }
-            this.finishComputeReceiptTurn(msg);
+            this.finishReceiptTurn(msg);
           } else {
             const pending = this.messageQueue.get(sessionKey) ?? [];
             pending.unshift(msg);
@@ -5462,7 +5500,7 @@ export class CatsCompanyBot {
           }
           this.finishConversationTask(sessionKey, task, this.taskStatusForResult(result, replyDelivered));
           // 回合真的跑完了（哪怕 session 静默丢弃、回复失败），登记可以删了。
-          this.finishComputeReceiptTurn(msg);
+          this.finishReceiptTurn(msg);
           if (msg.source === 'subagent_feedback') {
             subAgentManager.markResultObservationHandledForParent(sessionKey, msg.userMessage as string);
           }
@@ -5477,7 +5515,7 @@ export class CatsCompanyBot {
           state: 'cancelled',
           summary: '任务已停止',
         });
-        this.finishComputeReceiptTurn(msg);
+        this.finishReceiptTurn(msg);
       } else if (this.shuttingDown) {
         // Shutdown fence: destroy() 已开始时不再重试或发送错误提示，避免越过
         // 销毁边界继续产生副作用。
@@ -5496,7 +5534,7 @@ export class CatsCompanyBot {
           });
           Logger.error(`[${sessionKey}] 队列消息连续执行失败，停止重试: ${err?.message || err}`);
         // 连续失败已放弃：删掉磁盘登记，避免下次启动重放同一条失败回执。
-        this.finishComputeReceiptTurn(msg);
+        this.finishReceiptTurn(msg);
         if (msg.source === 'subagent_feedback') {
           const pending = this.messageQueue.get(sessionKey) ?? [];
           pending.unshift({ ...msg, attempts, deliveryOnly: true });
