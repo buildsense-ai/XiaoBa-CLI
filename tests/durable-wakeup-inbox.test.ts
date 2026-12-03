@@ -560,6 +560,14 @@ test('AgentSession.handleExternalWakeup opens a fresh root credit task after com
   assert.equal(pausedRes.status, 'deferred_paused');
   assert.equal((session as any).creditTask, pausedTask);
   assert.equal(pausedTask.snapshot.state, 'paused');
+  // 平台回执靠这个判据决定「不唤醒、直接投摘要」，所以要能随状态收放：
+  // 暂停或结算未完成时为 true，恢复执行后必须回到 false。
+  assert.equal(session.isCreditTaskPaused(), true);
+  pausedTask.snapshot.state = 'running';
+  pausedTask.snapshot.finishPending = true;
+  assert.equal(session.isCreditTaskPaused(), true);
+  pausedTask.snapshot.finishPending = false;
+  assert.equal(session.isCreditTaskPaused(), false);
 
   // 4. When credit task is running, handleExternalWakeup defers as deferred_busy
   const runningTask = new CreditTaskRuntime(creditConfig as any);

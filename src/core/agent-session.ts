@@ -761,6 +761,17 @@ export class AgentSession {
     return this.sessionTurnLogger.recordInputReceipt(content, metadata);
   }
 
+  /**
+   * 当前会话是否停在暂停态（额度/402 暂停，或结算未完成）。
+   *
+   * 暂停态下 runtime observation 一律返回暂停提示而不执行，平台回执
+   * （算力/服务 run）因此拿不到模型回合。调用方据此改成直接给用户一条
+   * 可读摘要，既不打断暂停中的任务，也不把回执悄悄丢掉。
+   */
+  isCreditTaskPaused(): boolean {
+    const snapshot = this.creditTask?.snapshot;
+    return !!snapshot && (snapshot.state === 'paused' || snapshot.finishPending === true);
+  }
   async handleMessage(
     text: string | import('../types').ContentBlock[],
     callbacksOrOptions?: SessionCallbacks | HandleMessageOptions,
