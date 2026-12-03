@@ -138,6 +138,7 @@ import {
 } from './service-run-receipts';
 import {
   buildComputeTaskReceiptPrompt,
+  buildComputeTaskReceiptSummary,
   computeTaskReceiptRouter,
   type ConsumedComputeTaskReceipt,
 } from './compute-task-receipts';
@@ -4102,10 +4103,41 @@ export class CatsCompanyBot {
       Logger.warning(`[CatsCompany] 算力回执缺少会话/发送者，无法唤醒: quote=${consumed.task.quoteId}`);
       return;
     }
+    if (this.isSessionCreditTaskPaused(sessionKey)) {
+      // 暂停态（额度/402）下 runtime observation 起不了回合，回执留在队列里
+      // 只会被暂停提示顶掉。改成直接把用户可读摘要发出去，暂停中的任务保持原样。
+      Logger.info(
+        `[CatsCompany] 会话处于暂停态，算力回执改为直接投递摘要: quote=${consumed.task.quoteId} ` +
+        `status=${receipt.status || receipt.state || '-'}`,
+      );
+      try {
+        await this.sender.reply(topic, buildComputeTaskReceiptSummary(consumed));
+      } catch (err: any) {
+        Logger.warning(
+          `[CatsCompany] 暂停态算力回执摘要投递失败: quote=${consumed.task.quoteId} err=${err?.message || err}`,
+        );
+      }
+      return;
+    }
     const text = buildComputeTaskReceiptPrompt(consumed);
     Logger.info(`[CatsCompany] 算力回执唤醒会话: quote=${consumed.task.quoteId} status=${receipt.status || receipt.state || '-'}`);
     this.enqueueServiceRunReceiptTurn(sessionKey, topic, senderId, text, 'compute_task_receipt');
     await this.drainMessageQueue(sessionKey);
+  }
+
+  /**
+   * 会话当前是否停在暂停态。
+   *
+   * 暂停状态随 credit task 快照落盘，getOrCreate 会把快照读回来，
+   * 所以进程重启后同样判断得准。检查失败按「未暂停」处理，让回执走正常唤醒路径。
+   */
+  private isSessionCreditTaskPaused(sessionKey: string): boolean {
+    try {
+      return this.sessionManager.getOrCreate(sessionKey).isCreditTaskPaused();
+    } catch (err: any) {
+      Logger.warning(`[${sessionKey}] 检查会话暂停态失败，按未暂停处理: ${err?.message || err}`);
+      return false;
+    }
   }
 
   private enqueueServiceRunReceiptTurn(
@@ -5202,7 +5234,10 @@ export class CatsCompanyBot {
       if (stopGeneration !== this.getSessionStopGeneration(sessionKey)) return;
       if (shouldProcess) {
         // Shutdown barrier: destroy() may have started while queued work ran.
-        if (this.shuttingDown) return;
+        if (this.shuttingDown) {
+          Logger.info(`[${sessionKey}] destroy 已开始，丢弃已出队的 ${msg.source} 消息（未执行）`);
+          return;
+        }
         if (msg.source === 'user') {
           task = this.beginConversationTask(
             sessionKey,
