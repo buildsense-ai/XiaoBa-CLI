@@ -150,6 +150,21 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   session_busy: '该会话已有进行中的运行：请等待其完成，或先用「catsco_run_status」查询进度；若是新任务，请不带 session_id 重新调用。',
   run_id_required: '缺少 run_id 参数。',
   run_not_found: '未找到该 run（可能已过期，或不属于当前账号）。',
+  // —— Cats 算力（catsco_compute）——
+  // 平台把码和说明分开给（「码: 说明」）；这里只负责「码」的兜底话术，
+  // 说明里更精确的字段级信息由 mapToolErrorMessage 追加。
+  invalid_compute_task: '报价参数不合法：先用 action=catalog 查规格和 max_nodes_per_task，wall_seconds 必须是 60 的整数倍；workload.command 不能为空，image 只能取 catalog.images 里的引用或共享盘上预置的 .sif。',
+  invalid_compute_arguments: '算力工具参数不合法：action 只能是 catalog / preview / quote / status / confirm，task 按工具 schema 填写。',
+  invalid_compute_requirements: '资源需求写法不合法：logical_cpus 与 memory_mib 必须大于 0，topology 只能是 independent_shards 或 distributed。',
+  no_priced_compute_shape: '当前 catalog 里没有能满足这个需求的规格：先 action=catalog 看可用规格的 CPU/内存上限，再按规格重新报价。',
+  compute_quote_unavailable: '暂时无法生成报价（平台侧写入失败）。稍等重试；连续失败就告诉用户暂不可用。',
+  compute_quote_expired: '报价已过期（有效期约 5 分钟）：重新 action=quote 生成新报价，不要拿旧 quote_id 去 confirm。',
+  compute_quote_mismatch: '确认参数与报价不一致：confirm 必须回传 quote 结果里的 max_units，同一笔报价只能确认一次。',
+  compute_task_not_found: '找不到这个报价或任务：确认 quote_id 是否正确、是否属于当前账号；过期报价请重新报价。',
+  compute_task_unavailable: '算力服务当前不可用（平台侧未就绪或未配置）。告诉用户稍后再试，不要反复重试。',
+  compute_credit_insufficient: '积分不足，预占不了这笔上限：告诉用户余额不够，可以减小节点数或时限后重新报价。',
+  compute_action_required: '缺少 action：catsco_compute 需要 action=catalog / preview / quote / status / confirm。',
+  bot_not_owned_by_caller: '上报的 bot 不属于当前登录账号，平台拒绝了这次调用。',
 };
 
 export class CatsCoMcpToolBridge {
@@ -736,11 +751,18 @@ function toArgsRecord(args: unknown): Record<string, unknown> {
   return { input: args };
 }
 
- export function parseComputeTaskQuoteId(structured: unknown): string | null {
-   if (!isRecord(structured) || typeof structured.quote_id !== 'string') return null;
-   const quoteId = structured.quote_id.trim();
-   return /^hpc_[0-9a-f]{32}$/.test(quoteId) ? quoteId : null;
- }
+export function parseComputeTaskQuoteId(structured: unknown): string | null {
+  if (!isRecord(structured) || typeof structured.quote_id !== 'string') return null;
+  const quoteId = structured.quote_id.trim();
+  if (quoteId.length === 0) return null;
+  // 平台文档承诺的形状。形状对不上时**留一条日志**：否则平台改一次 id 长度，
+  // 客户端就会静默失去「认领回执」的能力，线上只表现为「用户等不到结果」。
+  if (!/^hpc_[0-9a-f]{32}$/.test(quoteId)) {
+    Logger.warning(`算力报价 id 形状与约定不符，未登记待回执: ${quoteId.slice(0, 32)}`);
+    return null;
+  }
+  return quoteId;
+}
 
 /** 解析平台 envelope（structuredContent）；形状不符时返回 null。 */
 export function parseServiceRunEnvelope(structured: unknown): ServiceRunEnvelopeView | null {
@@ -867,7 +889,11 @@ function isUnknownToolError(error: any): boolean {
 
 export function mapToolErrorMessage(code: string, detail = ''): string {
   const mapped = TOOL_ERROR_MESSAGES[code];
-  if (mapped) return mapped;
+  if (mapped) {
+    // 服务端「码: 说明」里的说明不能吞掉：策展文案讲「该怎么办」，服务端说明
+    // 讲「哪个字段不对」，两句都要，否则参数校验失败对模型等于没有信息。
+    return detail ? `${mapped}（服务端说明：${detail}）` : mapped;
+  }
   return detail ? `远端 Agent 返回错误（${code}）：${detail}` : `远端工具返回错误：${code}`;
 }
 

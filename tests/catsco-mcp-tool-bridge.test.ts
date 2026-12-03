@@ -8,7 +8,8 @@ import {
   type McpBridgeEndpoint,
   type McpBridgeToolInfo,
 } from '../src/mcp/mcp-tool-bridge';
-import { parseComputeTaskQuoteId } from '../src/mcp/mcp-tool-bridge';
+import { mapToolErrorMessage, parseComputeTaskQuoteId } from '../src/mcp/mcp-tool-bridge';
+import { Logger } from '../src/utils/logger';
 import type { ToolExecutionContext } from '../src/types/tool';
 import { BotCallReplyTracker } from '../src/catscompany/bot-call-reply-tracker';
 
@@ -1322,4 +1323,48 @@ test('parseComputeTaskQuoteId 只接受稳定的 HPC quote_id', () => {
   assert.equal(parseComputeTaskQuoteId({ quote_id: 'hpc_0123456789abcdef0123456789abcdef' }), 'hpc_0123456789abcdef0123456789abcdef');
   assert.equal(parseComputeTaskQuoteId({ quote_id: 'hpc_invalid' }), null);
   assert.equal(parseComputeTaskQuoteId({ quote_id: 123 }), null);
+});
+
+test('算力错误码 + 服务端说明：两句都要，不能把字段级原因吞掉', () => {
+  const bare = mapToolErrorMessage('invalid_compute_task');
+  assert.match(bare, /报价参数不合法/);
+  assert.match(bare, /catalog/);
+
+  const withDetail = mapToolErrorMessage('invalid_compute_task', 'wall_seconds 必须是 60 的整数倍（收到 90）');
+  assert.match(withDetail, /报价参数不合法/);
+  assert.match(withDetail, /服务端说明：wall_seconds 必须是 60 的整数倍（收到 90）/);
+
+  // 老行为不变：没映射的码照样带码和说明。
+  assert.equal(mapToolErrorMessage('weird_code'), '远端工具返回错误：weird_code');
+  assert.match(mapToolErrorMessage('weird_code', '细节'), /weird_code.*细节/);
+});
+
+test('算力错误码覆盖：确认/过期/积分不足都有可操作话术', () => {
+  for (const code of [
+    'compute_quote_expired',
+    'compute_quote_mismatch',
+    'compute_credit_insufficient',
+    'compute_task_not_found',
+    'compute_task_unavailable',
+    'no_priced_compute_shape',
+    'bot_not_owned_by_caller',
+  ]) {
+    const text = mapToolErrorMessage(code);
+    assert.doesNotMatch(text, /^远端工具返回错误/, `${code} 没有策展文案`);
+  }
+});
+
+test('quote_id 形状不符时留日志，不静默失去认领能力', () => {
+  const warnings: string[] = [];
+  const original = Logger.warning;
+  Logger.warning = (message: string) => { warnings.push(message); };
+  try {
+    assert.equal(parseComputeTaskQuoteId({ quote_id: 'hpc_invalid' }), null);
+    assert.equal(parseComputeTaskQuoteId({ quote_id: 'hpc_0123456789abcdef0123456789abcdef' }),
+      'hpc_0123456789abcdef0123456789abcdef');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /id 形状与约定不符/);
+  } finally {
+    Logger.warning = original;
+  }
 });
