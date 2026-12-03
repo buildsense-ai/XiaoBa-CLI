@@ -347,7 +347,7 @@ async function walkAuthorizedFilesAsync(
   truncated: boolean;
 }> {
   const maxDepth = options?.maxDepth ?? 6;
-  const maxVisitedEntries = options?.maxVisitedEntries ?? 5000;
+  const maxVisitedEntries = options?.maxVisitedEntries;
   const matchPredicate = options?.matchPredicate;
   const signal = options?.signal;
   const deadlineAt = options?.deadlineAt ?? (Date.now() + TOOL_SCAN_DEADLINE_MS);
@@ -394,10 +394,12 @@ async function walkAuthorizedFilesAsync(
         break;
       }
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
-      visitedEntries += 1;
-      if (visitedEntries > maxVisitedEntries) {
-        truncated = true;
-        break;
+      if (typeof maxVisitedEntries === 'number') {
+        visitedEntries += 1;
+        if (visitedEntries > maxVisitedEntries) {
+          truncated = true;
+          break;
+        }
       }
       const fullPath = path.join(realDir, entry.name);
       if (await scope.isExcludedAsync(fullPath)) continue;
@@ -683,6 +685,7 @@ export class WatchBranchSession extends BranchSession {
         const pattern = String(args?.pattern || '**/*').trim();
         const regex = globPatternToRegex(pattern);
         const walk = await walkAuthorizedFilesAsync(resolved.realPath, this.readScope, MAX_GLOB_RESULTS, {
+          maxVisitedEntries: 5000,
           matchPredicate: (relPath, baseName) => regex.test(relPath) || regex.test(baseName),
           signal: this.abortSignal,
           deadlineAt: Date.now() + TOOL_SCAN_DEADLINE_MS,

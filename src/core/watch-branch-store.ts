@@ -94,10 +94,17 @@ export interface WatchBranchLiveSummaryItem {
   updatedAt: number;
 }
 
+export interface WatchBranchLiveSummaryFilter {
+  status?: string;
+  targetRef?: string;
+  limit?: number;
+}
+
 export interface WatchBranchLiveSummarySnapshot {
   schema: 'xiaoba.watch_branches.v1';
   updatedAt: string;
   activeCount: number;
+  matchingActiveCount?: number;
   branches: WatchBranchLiveSummaryItem[];
 }
 
@@ -554,10 +561,37 @@ export class WatchBranchStore {
     return result;
   }
 
-  buildLiveSummarySnapshot(state: WatchBranchStoreStateV1 = this.state): WatchBranchLiveSummarySnapshot {
-    const items: WatchBranchLiveSummaryItem[] = Object.values(state.branches)
-      .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 50)
+  buildLiveSummarySnapshot(
+    state: WatchBranchStoreStateV1 = this.state,
+    filter?: WatchBranchLiveSummaryFilter,
+  ): WatchBranchLiveSummarySnapshot {
+    const allRecords = Object.values(state.branches);
+    const activeCount = allRecords.filter(r => r.status === 'active').length;
+    const statusFilter = (filter?.status || '').trim().toLowerCase();
+    const targetRefFilter = (filter?.targetRef || '').trim();
+    const limit = typeof filter?.limit === 'number' && Number.isFinite(filter.limit) && filter.limit > 0
+      ? Math.min(200, Math.floor(filter.limit))
+      : 50;
+
+    const filtered = allRecords.filter((rec) => {
+      if (statusFilter && rec.status !== statusFilter) return false;
+      if (targetRefFilter && rec.targetRef !== targetRefFilter && rec.boardStatus?.targetRef !== targetRefFilter) {
+        return false;
+      }
+      return true;
+    });
+    const matchingActiveCount = filtered.filter(r => r.status === 'active').length;
+
+    // Sort active branches ahead of terminal history so active watchers are never crowded out by recent terminal records.
+    const sorted = filtered.sort((a, b) => {
+      const aActive = a.status === 'active' ? 1 : 0;
+      const bActive = b.status === 'active' ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return b.updatedAt - a.updatedAt;
+    });
+
+    const items: WatchBranchLiveSummaryItem[] = sorted
+      .slice(0, limit)
       .map(rec => ({
         branchId: rec.branchId,
         sessionKeyHash: hashSessionKeyForSummary(rec.sessionKey),
@@ -573,11 +607,11 @@ export class WatchBranchStore {
         ...(rec.boardStatus ? { boardStatus: cloneBoardStatus(rec.boardStatus) } : {}),
         updatedAt: rec.updatedAt,
       }));
-    const activeCount = Object.values(state.branches).filter(r => r.status === 'active').length;
     return {
       schema: 'xiaoba.watch_branches.v1',
       updatedAt: new Date().toISOString(),
       activeCount,
+      ...(filter ? { matchingActiveCount } : {}),
       branches: items,
     };
   }

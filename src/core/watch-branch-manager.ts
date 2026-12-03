@@ -1390,8 +1390,12 @@ export class WatchBranchManager {
           updatedAt: doneAt,
         };
       }
+      const prevPhase = cur.boardStatus?.phase;
+      const nextPhase = fallbackPhase === 'completed' || !prevPhase || prevPhase === 'starting'
+        ? fallbackPhase
+        : prevPhase;
       return {
-        phase: cur.boardStatus?.phase || fallbackPhase,
+        phase: nextPhase,
         headline: normalizeBoundedText(fallbackHeadline, 240),
         ...(cur.boardStatus?.currentStep ? { currentStep: cur.boardStatus.currentStep } : {}),
         ...(cur.boardStatus?.parentState ? { parentState: cur.boardStatus.parentState } : {}),

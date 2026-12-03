@@ -39,6 +39,7 @@ export interface WatchBranchAutoStartConfigV1 {
 
 export interface WatchBranchAutoStartInput {
   userText: string;
+  sessionKey?: string;
   artifactContextRef?: string;
   artifactTaskRef?: string;
   dispatchedAsTool?: boolean;
@@ -241,21 +242,29 @@ export function extractTargetRefByPrefixes(
   return undefined;
 }
 
-export function buildDeterministicAutoBranchId(prefix: string, targetRef?: string): string {
+export function buildDeterministicAutoBranchId(
+  prefix: string,
+  targetRef?: string,
+  sessionKey?: string,
+): string {
   const safePrefix = sanitizeBranchId(prefix);
+  const sessionTag = sessionKey
+    ? crypto.createHash('sha256').update(sessionKey, 'utf8').digest('hex').slice(0, 8)
+    : undefined;
+  const scopedPrefix = sessionTag ? `${safePrefix}-${sessionTag}` : safePrefix;
   if (!targetRef) {
     const suffix = crypto.randomBytes(6).toString('hex');
-    const base = safePrefix.slice(0, Math.max(1, 64 - suffix.length - 1));
+    const base = scopedPrefix.slice(0, Math.max(1, 64 - suffix.length - 1));
     return sanitizeBranchId(`${base}-${suffix}`);
   }
   const cleanRef = targetRef.replace(/[^A-Za-z0-9._:-]/g, '_');
-  const direct = `${safePrefix}-${cleanRef}`;
+  const direct = `${scopedPrefix}-${cleanRef}`;
   if (direct.length <= 64) {
     return sanitizeBranchId(direct);
   }
-  const digest = crypto.createHash('sha256').update(targetRef, 'utf8').digest('hex').slice(0, 10);
-  const availForRef = Math.max(1, 64 - safePrefix.length - digest.length - 2);
-  return sanitizeBranchId(`${safePrefix}-${cleanRef.slice(0, availForRef)}-${digest}`);
+  const digest = crypto.createHash('sha256').update(`${sessionKey || ''}:${targetRef}`, 'utf8').digest('hex').slice(0, 10);
+  const availForRef = Math.max(1, 64 - scopedPrefix.length - digest.length - 2);
+  return sanitizeBranchId(`${scopedPrefix}-${cleanRef.slice(0, availForRef)}-${digest}`);
 }
 
 function interpolateTemplate(
@@ -314,7 +323,7 @@ export function matchWatchBranchAutoStartRules(
     const targetRef = extractTargetRefByPrefixes(rawText, rule.extractTargetRefPrefixes);
     if (rule.requireTargetRef && !targetRef) continue;
 
-    const branchId = buildDeterministicAutoBranchId(rule.branchIdPrefix, targetRef);
+    const branchId = buildDeterministicAutoBranchId(rule.branchIdPrefix, targetRef, input.sessionKey);
     const goal = normalizeBoundedText(
       interpolateTemplate(rule.goalTemplate, { targetRef, messageExcerpt }),
       4000,

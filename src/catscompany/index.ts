@@ -5847,6 +5847,7 @@ export class CatsCompanyBot {
     const userText = this.extractPlainTextForWatchAutoStart(params.userMessage);
     const matched = matchWatchBranchAutoStartRules(this.watchBranchAutoStartRules, {
       userText,
+      sessionKey: params.sessionKey,
       artifactContextRef: params.artifactContextRef,
       artifactTaskRef: params.artifactTaskRef,
       dispatchedAsTool: params.dispatchedAsTool,
@@ -5874,22 +5875,30 @@ export class CatsCompanyBot {
         continue;
       }
 
-      const res = await this.watchBranchManager.startOrUpdateBranch(
-        { sessionKey: params.sessionKey, topic: params.topic, workingDirectory },
-        {
-          branchId: item.branchId,
-          goal: item.goal,
-          wakeCondition: item.wakeCondition,
-          intervalSec: item.intervalSec,
-          initialDelaySec: item.initialDelaySec,
-          maxDurationHours: item.maxDurationHours,
-          maxChecks: item.maxChecks,
-          watchPaths: item.watchPaths,
-          replaceExisting: item.replaceExisting,
-          targetRef: item.targetRef,
-          initialBoardStatus: item.initialBoardStatus,
-        },
-      );
+      let res: Awaited<ReturnType<WatchBranchManager['startOrUpdateBranch']>>;
+      try {
+        res = await this.watchBranchManager.startOrUpdateBranch(
+          { sessionKey: params.sessionKey, topic: params.topic, workingDirectory },
+          {
+            branchId: item.branchId,
+            goal: item.goal,
+            wakeCondition: item.wakeCondition,
+            intervalSec: item.intervalSec,
+            initialDelaySec: item.initialDelaySec,
+            maxDurationHours: item.maxDurationHours,
+            maxChecks: item.maxChecks,
+            watchPaths: item.watchPaths,
+            replaceExisting: item.replaceExisting,
+            targetRef: item.targetRef,
+            initialBoardStatus: item.initialBoardStatus,
+          },
+        );
+      } catch (error: any) {
+        Logger.warning(
+          `[${params.sessionKey}] 入口自动挂载 Watch Branch 异常，已降级继续主回合 (rule=${item.ruleId}, branch=${item.branchId}): ${error?.message || error}`,
+        );
+        continue;
+      }
       if (!res.ok) {
         Logger.warning(
           `[${params.sessionKey}] 入口自动挂载 Watch Branch 失败 (rule=${item.ruleId}, branch=${item.branchId}): ${res.code} ${res.error}`,
@@ -5997,7 +6006,7 @@ export class CatsCompanyBot {
         tokenFilePath,
         validateBindingRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
         getSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
-        getWatchBranchesSummary: () => this.watchBranchManager?.getStore().buildLiveSummarySnapshot() ?? null,
+        getWatchBranchesSummary: (filter) => this.watchBranchManager?.getStore().buildLiveSummarySnapshot(undefined, filter) ?? null,
         onWakeupAccepted: (binding) => {
           if (!this.shuttingDown && this.connectorReady) {
             this.wakeupDispatcher?.scheduleSession(binding.sessionKey);
