@@ -3,6 +3,8 @@ import * as assert from 'node:assert';
 import {
   ServiceRunReceiptRouter,
   buildServiceRunReceiptPrompt,
+  buildServiceRunReceiptSummary,
+  type PendingServiceRun,
 } from '../src/catscompany/service-run-receipts';
 
 describe('ServiceRunReceiptRouter', () => {
@@ -85,7 +87,7 @@ describe('buildServiceRunReceiptPrompt', () => {
     trackedAt: 0,
   };
 
-  test('completed：标注后台完成并要求继续推进', () => {
+  test('completed：说明回执不含结果正文，要求按 run_id 取结果', () => {
     const text = buildServiceRunReceiptPrompt({
       receipt: { receipt_id: 'r', run_id: 'run_1', status: 'completed' },
       run: baseRun,
@@ -94,7 +96,10 @@ describe('buildServiceRunReceiptPrompt', () => {
     assert.match(text, /catsco_codex/);
     assert.match(text, /run_1/);
     assert.match(text, /completed/);
-    assert.match(text, /继续推进/);
+    assert.match(text, /没有结果正文/);
+    assert.match(text, /catsco_run_status/);
+    // 早先这里写「结果如下：」后面却没有任何内容，模型只能编。
+    assert.doesNotMatch(text, /结果如下/);
   });
 
   test('awaiting_input：转述问题', () => {
@@ -119,5 +124,43 @@ describe('buildServiceRunReceiptPrompt', () => {
   test('未知状态：说明进展，不崩', () => {
     const text = buildServiceRunReceiptPrompt({ receipt: { status: 'weird' }, run: baseRun });
     assert.match(text, /weird/);
+  });
+});
+
+describe('buildServiceRunReceiptSummary', () => {
+  const run: PendingServiceRun = {
+    runId: 'run_1',
+    serviceSessionId: 'svc',
+    toolName: 'catsco_codex',
+    conversationSessionKey: 'k',
+    conversationTopic: 'p2p_1_2',
+    actorUserId: 'usr1',
+    trackedAt: 0,
+  };
+
+  test('暂停态摘要是给用户看的状态，不含模型指令原文', () => {
+    const text = buildServiceRunReceiptSummary({
+      receipt: { run_id: 'run_1', status: 'completed' },
+      run: { ...run },
+    });
+    assert.match(text, /后台任务结束：已完成（completed）/);
+    assert.match(text, /run_1/);
+    assert.match(text, /暂停状态/);
+    assert.doesNotMatch(text, /请调用 catsco_run_status/);
+    assert.doesNotMatch(text, /请把这个问题转述给用户/);
+  });
+
+  test('awaiting_input 摘要带出问题，failed 摘要带出错误', () => {
+    const ask = buildServiceRunReceiptSummary({
+      receipt: { run_id: 'run_2', status: 'awaiting_input', question: '要哪个月的数据？' },
+      run: { ...run },
+    });
+    assert.match(ask, /需要你补充：要哪个月的数据/);
+    const failed = buildServiceRunReceiptSummary({
+      receipt: { run_id: 'run_3', status: 'failed', error: 'endpoint 超时' },
+      run: { ...run },
+    });
+    assert.match(failed, /失败（failed）/);
+    assert.match(failed, /错误：endpoint 超时/);
   });
 });

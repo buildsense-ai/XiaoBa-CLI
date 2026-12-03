@@ -6,6 +6,7 @@ import * as path from 'path';
 import {
   ComputeTaskReceiptRouter,
   FilePendingComputeTaskStore,
+  buildComputeTaskReceiptBusySummary,
   buildComputeTaskReceiptPrompt,
   buildComputeTaskReceiptSummary,
   type PendingComputeTask,
@@ -41,6 +42,9 @@ describe('ComputeTaskReceiptRouter', () => {
       quote_id: 'hpc_quote_1',
       status: 'completed',
     }), null);
+    // 已认领但回合还没跑完：登记仍在（这样崩溃后能重放），但不会被再次认领。
+    assert.equal(router.pendingCount, 1);
+    router.complete('hpc_quote_1');
     assert.equal(router.pendingCount, 0);
   });
 
@@ -113,21 +117,29 @@ describe('buildComputeTaskReceiptPrompt', () => {
   });
 });
 
-/** 用内存数组模拟落盘状态，便于验证「重启后重新加载」。 */
+/** 用内存 Map 模拟「一条一个文件」的落盘状态，便于验证重启后的加载与认领。 */
 class MemoryPendingStore implements PendingComputeTaskStore {
-  constructor(public entries: PendingComputeTask[] = []) {}
+  readonly entries = new Map<string, PendingComputeTask>();
 
-  load(): PendingComputeTask[] {
-    return this.entries.map(entry => ({ ...entry }));
+  constructor(initial: PendingComputeTask[] = []) {
+    for (const entry of initial) this.entries.set(entry.quoteId, { ...entry });
   }
 
-  save(entries: PendingComputeTask[]): void {
-    this.entries = entries.map(entry => ({ ...entry }));
+  load(): PendingComputeTask[] {
+    return [...this.entries.values()].map(entry => ({ ...entry }));
+  }
+
+  upsert(entry: PendingComputeTask): void {
+    this.entries.set(entry.quoteId, { ...entry });
+  }
+
+  remove(quoteId: string): void {
+    this.entries.delete(quoteId);
   }
 }
 
 describe('待回执登记持久化', () => {
-  test('登记落盘后进程重启仍能认领，消费后立即从磁盘移除', () => {
+  test('认领后登记留在磁盘上，重启能重放，complete() 才删', () => {
     const store = new MemoryPendingStore();
     const before = new ComputeTaskReceiptRouter(1_000, 4_096, () => 100, () => store);
     before.track({
@@ -136,24 +148,51 @@ describe('待回执登记持久化', () => {
       conversationTopic: 'p2p_38_982',
       actorUserId: '38',
     });
-    assert.equal(store.entries.length, 1);
+    assert.equal(store.entries.size, 1);
 
-    // 新进程：内存登记为空，只能靠磁盘找回。
-    const after = new ComputeTaskReceiptRouter(1_000, 4_096, () => 200, () => store);
-    const consumed = after.consume({ receipt_id: 'ctr_restart', quote_id: 'hpc_restart', status: 'completed' });
+    const consumed = before.consume({
+      receipt_id: 'ctr_restart',
+      quote_id: 'hpc_restart',
+      status: 'completed',
+      charged_units: 42,
+    });
     assert.ok(consumed);
-    assert.equal(consumed!.task.conversationTopic, 'p2p_38_982');
-    assert.equal(consumed!.task.actorUserId, '38');
-    assert.deepEqual(store.entries, []);
+    // 认领不删登记，而且回执本体一起落盘 —— 这是崩溃后能补说的前提。
+    assert.equal(store.entries.size, 1);
+    assert.equal(store.entries.get('hpc_restart')?.claimed?.receipt.receipt_id, 'ctr_restart');
+
+    // 新进程：内存为空，只能靠磁盘找回。
+    const after = new ComputeTaskReceiptRouter(1_000, 4_096, () => 200, () => store);
+    const replay = after.claimedTasks();
+    assert.equal(replay.length, 1);
+    assert.equal(replay[0].receipt.receipt_id, 'ctr_restart');
+    assert.equal(replay[0].task.conversationTopic, 'p2p_38_982');
+    assert.equal(replay[0].task.actorUserId, '38');
+
+    after.complete('hpc_restart');
+    assert.equal(store.entries.size, 0);
+    assert.equal(new ComputeTaskReceiptRouter(1_000, 4_096, () => 300, () => store).claimedTasks().length, 0);
   });
 
-  test('加载时直接丢弃已过期的登记', () => {
+  test('同一条回执只认领一次，未认领的登记不进重放列表', () => {
+    const store = new MemoryPendingStore();
+    const router = new ComputeTaskReceiptRouter(1_000, 4_096, () => 100, () => store);
+    router.track({ quoteId: 'hpc_once' });
+    router.track({ quoteId: 'hpc_untouched' });
+    assert.ok(router.consume({ receipt_id: 'r_once', quote_id: 'hpc_once' }));
+    assert.equal(router.consume({ receipt_id: 'r_again', quote_id: 'hpc_once' }), null);
+    const replay = router.claimedTasks();
+    assert.deepEqual(replay.map(item => item.task.quoteId), ['hpc_once']);
+  });
+
+  test('加载时丢弃过期登记，并把它的文件删掉', () => {
     const store = new MemoryPendingStore([
       { quoteId: 'hpc_stale', toolName: 'catsco_compute', trackedAt: 10 },
       { quoteId: 'hpc_fresh', toolName: 'catsco_compute', trackedAt: 450 },
     ]);
     const router = new ComputeTaskReceiptRouter(100, 4_096, () => 500, () => store);
     assert.equal(router.pendingCount, 1);
+    assert.equal(store.entries.has('hpc_stale'), false);
     assert.equal(router.consume({ receipt_id: 'r_stale', quote_id: 'hpc_stale' }), null);
     assert.ok(router.consume({ receipt_id: 'r_fresh', quote_id: 'hpc_fresh' }));
   });
@@ -175,23 +214,35 @@ describe('待回执登记持久化', () => {
     }
   });
 
-  test('FilePendingComputeTaskStore 原子写往返，坏文件读成空表不抛错', () => {
+  test('FilePendingComputeTaskStore 一条一个文件：多进程共目录不互相覆盖，坏文件只跳过自己', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-compute-receipts-'));
     try {
-      const file = path.join(dir, 'pending.json');
-      const store = new FilePendingComputeTaskStore(file);
-      const entry: PendingComputeTask = { quoteId: 'hpc_file', toolName: 'catsco_compute', trackedAt: 5 };
-      store.save([entry]);
-      assert.deepEqual(store.load(), [entry]);
+      const store = new FilePendingComputeTaskStore(dir);
+      const a: PendingComputeTask = { quoteId: 'hpc_a', toolName: 'catsco_compute', trackedAt: 5 };
+      const b: PendingComputeTask = { quoteId: 'hpc_b', toolName: 'catsco_compute', trackedAt: 6 };
+      store.upsert(a);
+      store.upsert(b);
       // tmp 文件必须已经 rename 掉，不留在目录里。
-      assert.deepEqual(fs.readdirSync(dir), ['pending.json']);
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['hpc_a.json', 'hpc_b.json']);
+      assert.deepEqual(store.load().map(entry => entry.quoteId).sort(), ['hpc_a', 'hpc_b']);
+
+      // 模拟同一台机器上的另一个 bot 进程：它写自己的登记，不会覆盖别人的。
+      const other = new FilePendingComputeTaskStore(dir);
+      other.upsert({ quoteId: 'hpc_c', toolName: 'catsco_compute', trackedAt: 7 });
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['hpc_a.json', 'hpc_b.json', 'hpc_c.json']);
+      assert.equal(store.load().length, 3);
+
+      store.remove('hpc_a');
+      assert.equal(fs.existsSync(path.join(dir, 'hpc_a.json')), false);
+      assert.doesNotThrow(() => store.remove('hpc_missing'));
 
       const warnings: string[] = [];
       const original = Logger.warning;
       Logger.warning = (message: string) => { warnings.push(message); };
       try {
-        fs.writeFileSync(file, '{not json', 'utf8');
-        assert.deepEqual(store.load(), []);
+        fs.writeFileSync(path.join(dir, 'hpc_bad.json'), '{not json', 'utf8');
+        const loaded = store.load();
+        assert.deepEqual(loaded.map(entry => entry.quoteId).sort(), ['hpc_b', 'hpc_c']);
         assert.ok(warnings.some(line => line.includes('读取待回执登记失败')));
       } finally {
         Logger.warning = original;
@@ -246,5 +297,25 @@ describe('buildComputeTaskReceiptSummary', () => {
     assert.match(text, /错误：Slurm job failed/);
     assert.match(text, /TAIL_MARKER/);
     assert.ok(text.length < 2_000, `摘要不该原样带出 2KB 输出，实际 ${text.length} 字`);
+  });
+});
+
+describe('buildComputeTaskReceiptBusySummary', () => {
+  test('会话忙碌兜底：给结果但不提暂停，也不会带上模型指令', () => {
+    const text = buildComputeTaskReceiptBusySummary({
+      receipt: {
+        quote_id: 'hpc_busy',
+        status: 'completed',
+        charged_units: 2_000_000,
+        progress: { output: 'done' },
+      },
+      task: { quoteId: 'hpc_busy', toolName: 'catsco_compute', trackedAt: 0 },
+    });
+    assert.match(text, /已完成（completed）/);
+    assert.match(text, /实际扣费 2\.00 积分/);
+    assert.match(text, /done/);
+    assert.match(text, /会话正忙/);
+    assert.doesNotMatch(text, /暂停/);
+    assert.doesNotMatch(text, /请把最终结果和实际扣费简要告知用户/);
   });
 });

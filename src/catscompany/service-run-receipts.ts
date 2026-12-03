@@ -146,8 +146,10 @@ export function buildServiceRunReceiptPrompt(consumed: ConsumedServiceRunReceipt
   const tool = run.toolName || 'catsco_agent';
   const head = `（后台任务回执：工具 ${tool}，run ${run.runId}，状态 ${status}）`;
   if (status === 'completed') {
-    return `${head}\n后台任务已经完成，结果如下（可能包含用户还没看到的产出）：\n` +
-      `${receipt.error ? '' : ''}请基于该结果继续推进当前任务，并简要说明结论。`;
+    // 回执只带状态，不带结果正文（平台 §生命周期回执：payload 里只有 status/question/error）。
+    // 早先这里写「结果如下：」后面却什么都没有，模型会照着编一段总结。
+    return `${head}\n后台任务已经完成，但回执里没有结果正文。` +
+      `请调用 catsco_run_status（run_id 用上面的 ${run.runId}）取回结果，再向用户简要说明结论。`;
   }
   if (status === 'awaiting_input') {
     const question = String(receipt.question || '').trim();
@@ -157,4 +159,38 @@ export function buildServiceRunReceiptPrompt(consumed: ConsumedServiceRunReceipt
     return `${head}\n后台任务失败：${String(receipt.error || '未知原因')}\n请告知用户失败原因，并给出是否重试的建议。`;
   }
   return `${head}\n请结合该状态向用户说明当前进展。`;
+}
+
+const SERVICE_RUN_STATUS_TEXT: Record<string, string> = {
+  completed: '已完成',
+  awaiting_input: '需要你补充信息',
+  failed: '失败',
+  cancelled: '已取消',
+  canceled: '已取消',
+};
+
+/** 状态的中英对照标签，用户可读。 */
+export function serviceRunStatusLabel(status: string): string {
+  return SERVICE_RUN_STATUS_TEXT[status] ? `${SERVICE_RUN_STATUS_TEXT[status]}（${status}）` : status;
+}
+
+/**
+ * 用户可读的回执摘要：会话处于暂停态时直接投递。
+ *
+ * 和算力回执不同，服务 run 的终态正文不在回执里，摘要只能给状态和错误；
+ * 绝不能把 buildServiceRunReceiptPrompt 的模型指令原文发给用户。
+ */
+export function buildServiceRunReceiptSummary(consumed: ConsumedServiceRunReceipt): string {
+  const { receipt, run } = consumed;
+  const status = String(receipt.status || 'unknown').trim() || 'unknown';
+  const lines: string[] = [`后台任务结束：${serviceRunStatusLabel(status)}（run ${run.runId}）。`];
+  const question = String(receipt.question || '').trim();
+  if (question) lines.push(`需要你补充：${question.length > 500 ? `${question.slice(0, 500)}…` : question}`);
+  const error = String(receipt.error || '').trim();
+  if (error) lines.push(`错误：${error.length > 500 ? `${error.slice(0, 500)}…` : error}`);
+  if (status === 'completed') {
+    lines.push('回执不包含结果正文，恢复会话后我可以把结果取回来。');
+  }
+  lines.push('会话现在是暂停状态，原任务没有被唤醒。要继续的话，恢复会话后再问我。');
+  return lines.join('\n');
 }
