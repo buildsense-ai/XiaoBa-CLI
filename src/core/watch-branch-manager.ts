@@ -136,6 +136,8 @@ interface ParentSessionActivityState {
   lastTurnEndedAt?: number;
   lastTurnOutcome?: 'completed' | 'failed' | 'cancelled';
   lastTurnSource?: string;
+  fingerprintOutcome: 'ok' | 'failed' | 'cancelled';
+  abnormalOutcomeSeq: number;
   activeTools: Map<string, { toolName: string; toolCategory: string; startedAt: number }>;
   recentEvents: WatchBranchParentActivityEvent[];
   updatedAt: number;
@@ -377,6 +379,8 @@ export class WatchBranchManager {
       }
     }
     const created: ParentSessionActivityState = {
+      fingerprintOutcome: 'ok',
+      abnormalOutcomeSeq: 0,
       activeTools: new Map(),
       recentEvents: [],
       updatedAt: this.now(),
@@ -423,8 +427,15 @@ export class WatchBranchManager {
     const nowMs = this.now();
     const state = this.getOrCreateParentActivity(sessionKey);
     state.lastTurnEndedAt = nowMs;
+    const isSelfExcitationSource = state.lastTurnSource === 'branch_wakeup' || state.lastTurnSource === 'runtime_observation';
     if (meta?.outcome) {
       state.lastTurnOutcome = meta.outcome;
+      if (meta.outcome === 'failed' || meta.outcome === 'cancelled') {
+        state.abnormalOutcomeSeq += 1;
+        state.fingerprintOutcome = meta.outcome;
+      } else if (!isSelfExcitationSource) {
+        state.fingerprintOutcome = 'ok';
+      }
     }
     if ((this.activeObservationTurns.get(sessionKey) ?? 0) === 0) {
       state.activeTools.clear();
@@ -524,14 +535,18 @@ export class WatchBranchManager {
   private computeParentStateSignature(sessionKey: string): string {
     const runtimeInfo = this.getParentSessionStatus?.(sessionKey);
     const inParentTurn = this.canAcceptUrgentMidTurnObservation(sessionKey);
-    const busy = Boolean(runtimeInfo?.busy || inParentTurn);
     const activity = this.parentActivityBySession.get(sessionKey);
+    // Use state-transition semantics (busy + abnormal outcome counter) instead of raw turn timestamps or queue
+    // counts, and ignore self-excitation turns (branch_wakeup / runtime_observation) unless they fail/cancel,
+    // so routine chat and branch wakeups preserve zero-token disk skips and full maxChecks budget (P1-3).
+    const isSelfExcitationActive = inParentTurn && (
+      activity?.lastTurnSource === 'branch_wakeup' || activity?.lastTurnSource === 'runtime_observation'
+    );
+    const effectiveBusy = Boolean((runtimeInfo?.busy || inParentTurn) && !isSelfExcitationActive);
     return [
-      busy ? '1' : '0',
-      String(runtimeInfo?.queuedUserMessages ?? 0),
-      String(activity?.lastTurnStartedAt ?? 0),
-      String(activity?.lastTurnEndedAt ?? 0),
-      activity?.lastTurnOutcome || '',
+      effectiveBusy ? '1' : '0',
+      activity?.fingerprintOutcome || 'ok',
+      String(activity?.abnormalOutcomeSeq ?? 0),
     ].join(':');
   }
 

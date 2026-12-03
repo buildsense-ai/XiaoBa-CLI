@@ -2007,5 +2007,62 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
   assert.ok(String(hintsByBranch.get('wb-empty-wp')?.[1] || '').includes('watch_parent_status'));
   assert.ok(String(hintsByBranch.get('wb-huge-wp')?.[1] || '').includes('watch_parent_status'));
   assert.equal(wbStore2.get('wb-empty-wp')?.boardStatus?.parentState, 'last_turn_failed', 'P2-1: failed parent turn must reflect in derived parentState');
+
+  // P1-3: Routine completed user turns & branch_wakeup turns MUST preserve zero-token disk skips (no budget drain or self-excitation),
+  // while an unexpected failure between checks MUST still immediately bust the skip cache!
+  const stableDir = path.join(dir, 'stable-disk');
+  fs.mkdirSync(stableDir, { recursive: true });
+  fs.writeFileSync(path.join(stableDir, 'job.status'), 'running\n', 'utf-8');
+  let p13AiPasses = 0;
+  const wakeupStore3 = new WakeupStore({ filePath: path.join(dir, 'wakeup3.json') });
+  const wbStore3 = new WatchBranchStore({ filePath: path.join(dir, 'wb3.json') });
+  const mgr3 = new WatchBranchManager({
+    store: wbStore3,
+    wakeupBridge: createWakeupBridge(wakeupStore3),
+    resolveAiService: () => undefined,
+    isOperational: () => true,
+    forceAiEveryNSkips: 5,
+    logEnabled: false,
+    passExecutor: async () => {
+      p13AiPasses += 1;
+      return { kind: 'sleep', nextCheckMs: 60_000, memo: `pass-${p13AiPasses}`, statusSummary: 'waiting' };
+    },
+  });
+  t.after(async () => { await mgr3.destroy(); });
+
+  const sk3 = 'cc_group:grp_p13';
+  await mgr3.startOrUpdateBranch(
+    { sessionKey: sk3, topic: 'grp_p13', workingDirectory: dir },
+    { branchId: 'wb-p13', goal: 'preserve zero-token skips during chat', watchPaths: [stableDir], maxChecks: 120 },
+  );
+  // Initial baseline check (checkCount=1)
+  await mgr3.runCheckNow('wb-p13');
+  assert.equal(p13AiPasses, 1);
+
+  // 5 completed routine user turns between checks with unchanged disk -> ALL 5 MUST zero-token skip!
+  for (let i = 0; i < 5; i += 1) {
+    mgr3.beginParentTurn(sk3, { source: 'user' });
+    mgr3.endParentTurn(sk3, { outcome: 'completed' });
+    await mgr3.runCheckNow('wb-p13');
+  }
+  assert.equal(p13AiPasses, 1, 'P1-3: 5 routine completed user turns with unchanged disk must not trigger extra AI passes');
+  assert.equal(wbStore3.get('wb-p13')?.checkCount, 1);
+  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 5);
+
+  // 10 branch_wakeup turns completing cleanly -> only periodic forceAiEveryNSkips (every 6th check), ZERO self-excitation!
+  const beforeWakeups = p13AiPasses;
+  for (let i = 0; i < 10; i += 1) {
+    mgr3.beginParentTurn(sk3, { source: 'branch_wakeup' });
+    mgr3.endParentTurn(sk3, { outcome: 'completed' });
+    await mgr3.runCheckNow('wb-p13');
+  }
+  assert.ok(p13AiPasses - beforeWakeups <= 2, `P1-3: branch_wakeup turns must not self-excite (expected <=2 forced passes across 10 checks, got ${p13AiPasses - beforeWakeups})`);
+
+  // Failure between checks MUST immediately bust skip cache!
+  const beforeFailure = p13AiPasses;
+  mgr3.beginParentTurn(sk3, { source: 'user' });
+  mgr3.endParentTurn(sk3, { outcome: 'failed' });
+  await mgr3.runCheckNow('wb-p13');
+  assert.equal(p13AiPasses, beforeFailure + 1, 'P1-3: abnormal parent turn failure must immediately trigger inspection');
 });
 

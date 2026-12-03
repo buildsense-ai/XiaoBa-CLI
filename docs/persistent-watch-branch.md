@@ -23,7 +23,7 @@ Native, general-purpose long-lived branch runtime for monitoring hours-long exte
    - `LocalControlServer` exposes authenticated read-only `GET /v1/watch-branches` (supporting `?status=`, `?target_ref=`, and `?limit=1..200`, filtered before slicing and never leaking raw `sessionKey`/`topic`).
    - `CatsCompanyBot` supports opt-in T=0 ingress auto-attach via `XIAOBA_WATCH_BRANCH_AUTO_START_CONFIG` (`src/core/watch-branch-auto-start.ts`), spawning/reusing session-scoped deterministic Watch Branches right before authenticated human user turns (with safe single-segment `{{target_ref}}` path substitution, terminal `-r<N>` re-arming, `/stop`/`/clear` race guards, failure isolation, and `runtimeFeedback` carrying `branch_id`).
 
-3. **Transactional Outbox & Dual-Channel Delivery (`src/core/watch-branch-store.ts`, `src/core/watch-branch-manager.ts`)**
+4. **Transactional Outbox & Dual-Channel Delivery (`src/core/watch-branch-store.ts`, `src/core/watch-branch-manager.ts`)**
    - State persists atomically to `<data>/watch-branches/state.json` (`0600`, symlink-rejected, corrupt-file backup) with redacted summary snapshot `<data>/watch-branches/live-summary.json`.
    - `pendingNotification` outbox is committed atomically with the check pass result:
      - **Normal (or idle/post-turn parent)**: enqueues into shared durable `WakeupStore` + `WakeupDispatcher` (PR `#686`), respecting shared 32-binding quota, strict per-session FIFO, human-message priority, bounded retry on `queue_full` or transient store persistence errors, and `/stop`/`/clear` tombstones.
