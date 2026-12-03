@@ -5232,6 +5232,11 @@ export class CatsCompanyBot {
               ? msg.source
               : 'subagent_result',
             suppressFinalResponse: suppressSubAgentFinalResponse,
+            // 平台回执总是晚于用户那一轮结束。不放行「新的 credit 任务」的话，
+            // session 会把它当作已完成任务的 observation 回声静默丢弃（子智能体
+            // 去重逻辑），用户在对话里永远等不到 agent 自己开口。
+            allowNewRootCreditTask: msg.source === 'compute_task_receipt'
+              || msg.source === 'service_run_receipt',
             executionScope: msg.executionScope,
             localDeviceGrant: this.localDeviceGrant,
             watchBranchRuntime: this.buildWatchBranchToolRuntime(sessionKey, msg.topic),
@@ -5305,6 +5310,10 @@ export class CatsCompanyBot {
               replyDelivered = false;
               Logger.warning(`队列消息回复发送失败: ${err.message}`);
             }
+          } else {
+            // 平台事件（回执）被 session 判为“已完成”时曾经完全静默地消失，
+            // 排查时只能靠猜。这里至少留下一条可检索的记录。
+            Logger.info(`[${sessionKey}] 队列消息未产生可见回复: source=${msg.source || 'user'}`);
           }
           this.finishConversationTask(sessionKey, task, this.taskStatusForResult(result, replyDelivered));
           if (msg.source === 'subagent_feedback') {

@@ -263,6 +263,14 @@ export interface HandleRuntimeObservationOptions extends HandleMessageOptions {
   source?: string;
   /** 为 true 时，observation 仍进入主会话处理和历史，但本轮最终文本不外发给用户。 */
   suppressFinalResponse?: boolean;
+  /**
+   * 平台触发的系统事件（算力/服务终态回执）允许起**新的** credit 任务。
+   *
+   * 默认的防重逻辑把「上一个 credit 任务已 completed」时的 observation 当作已完成
+   * 任务的回声直接丢弃——这对子智能体结果是对的，但回执总是晚于用户那一轮结束，
+   * 于是被静默吃掉：用户永远等不到 agent 自己开口。外部唤醒走的也是这条放行。
+   */
+  allowNewRootCreditTask?: boolean;
 }
 
 /** 命令处理结果 */
@@ -771,7 +779,14 @@ export class AgentSession {
     options: HandleRuntimeObservationOptions = {},
   ): Promise<HandleMessageResult> {
     const { source = 'runtime_observation', ...handleOptions } = options;
-    return this.handleInput(text, handleOptions, source, options.suppressFinalResponse === true);
+    return this.handleInput(
+      text,
+      handleOptions,
+      source,
+      options.suppressFinalResponse === true,
+      undefined,
+      options.allowNewRootCreditTask === true,
+    );
   }
 
   /**
