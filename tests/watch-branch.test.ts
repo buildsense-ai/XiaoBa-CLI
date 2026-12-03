@@ -2016,6 +2016,7 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
   fs.mkdirSync(stableDir, { recursive: true });
   fs.writeFileSync(path.join(stableDir, 'job.status'), 'running\n', 'utf-8');
   let p13AiPasses = 0;
+  const p13Hints: Array<string | undefined> = [];
   const wakeupStore3 = new WakeupStore({ filePath: path.join(dir, 'wakeup3.json') });
   const wbStore3 = new WatchBranchStore({ filePath: path.join(dir, 'wb3.json') });
   const mgr3 = new WatchBranchManager({
@@ -2025,8 +2026,9 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
     isOperational: () => true,
     forceAiEveryNSkips: 1000,
     logEnabled: false,
-    passExecutor: async () => {
+    passExecutor: async (_rec, opts) => {
       p13AiPasses += 1;
+      p13Hints.push(opts.changeHint);
       return { kind: 'sleep', nextCheckMs: 60_000, memo: `pass-${p13AiPasses}`, statusSummary: 'waiting' };
     },
   });
@@ -2042,16 +2044,15 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
   await mgr3.runCheckNow('wb-p13');
   assert.equal(p13AiPasses, 1);
 
-  // P1-3 + P2-5: 5 routine user turns (including mid-turn overlaps!) on unchanged disk -> ALL zero-token skip!
+  // P1-3: 5 routine completed user turns BETWEEN checks on unchanged disk -> ALL 5 zero-token skip!
   for (let i = 0; i < 5; i += 1) {
     mgr3.beginParentTurn(sk3, { source: 'user' });
-    await mgr3.runCheckNow('wb-p13'); // mid-turn overlap (0 -> 1)
     mgr3.endParentTurn(sk3, { outcome: 'completed' });
-    await mgr3.runCheckNow('wb-p13'); // post-turn idle
+    await mgr3.runCheckNow('wb-p13');
   }
-  assert.equal(p13AiPasses, 1, 'P1-3/P2-5: routine user turns & mid-turn overlaps on unchanged disk must not trigger extra AI passes');
+  assert.equal(p13AiPasses, 1, 'P1-3: 5 routine completed user turns between checks must not trigger extra AI passes');
   assert.equal(wbStore3.get('wb-p13')?.checkCount, 1);
-  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 10);
+  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 5);
 
   // P1-4: 10 real AgentSession.handleExternalWakeup({ source: 'watch_branch' }) turns, probing BOTH mid-turn & post-turn!
   const wakeupRt: import('../types/tool').WatchBranchToolRuntime = {
@@ -2088,12 +2089,27 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
   assert.equal(mgr3.getParentStatusSnapshot(sk3).lastTurnSource, 'branch_wakeup', 'P1-4: handleExternalWakeup(source=watch_branch) must normalize to branch_wakeup');
   assert.equal(p13AiPasses, 1, 'P1-4: 10 real handleExternalWakeup mid-turn + post-turn checks must produce 0 extra AI passes');
   assert.equal(wbStore3.get('wb-p13')?.checkCount, 1);
-  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 30);
+  assert.equal(wbStore3.get('wb-p13')?.skippedCount, 25);
+
+  // P1-5 + P2-5 + P2-6: Mid-turn user overlap skips 0->1 AND 1->1 (recording busy='1'), then ONCE the turn
+  // completes (1->0), the next check MUST bust skip cache with a watch_parent_status changeHint!
+  mgr3.beginParentTurn(sk3, { source: 'user' });
+  await mgr3.runCheckNow('wb-p13'); // 0 -> 1: skips, records busy='1'
+  await mgr3.runCheckNow('wb-p13'); // 1 -> 1: still skips while turn stays in progress
+  assert.equal(p13AiPasses, 1, 'P2-5: mid-turn busy checks (0->1 and 1->1) must stay zero-token skipped');
+  assert.ok(String(wbStore3.get('wb-p13')?.lastFingerprint || '').endsWith('|p:1:ok:0'), 'P1-5: mid-turn skip must persist observed busy state');
+  mgr3.endParentTurn(sk3, { outcome: 'completed' });
+  await mgr3.runCheckNow('wb-p13'); // 1 -> 0: MUST bust cache immediately and emit watch_parent_status hint!
+  assert.equal(p13AiPasses, 2, 'P1-5/P2-6: completion after observed busy turn (1->0) must immediately trigger inspection');
+  assert.ok(String(p13Hints[1] || '').includes('watch_parent_status'), 'P1-5/P2-6: completion hint must point to watch_parent_status');
+  await mgr3.runCheckNow('wb-p13'); // subsequent idle check returns to zero-token skip
+  assert.equal(p13AiPasses, 2);
 
   // Failure between checks MUST immediately bust skip cache!
   mgr3.beginParentTurn(sk3, { source: 'user' });
   mgr3.endParentTurn(sk3, { outcome: 'failed' });
   await mgr3.runCheckNow('wb-p13');
-  assert.equal(p13AiPasses, 2, 'P1-3: abnormal parent turn failure must immediately trigger inspection');
+  assert.equal(p13AiPasses, 3, 'P1-3: abnormal parent turn failure must immediately trigger inspection');
+  assert.ok(String(p13Hints[2] || '').includes('watch_parent_status'));
 });
 

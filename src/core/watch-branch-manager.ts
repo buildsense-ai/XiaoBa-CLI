@@ -1309,6 +1309,9 @@ export class WatchBranchManager {
             return { result: false, persist: false };
           }
           cur.skippedCount += 1;
+          // Persist observed parent busy state ('1') even while skipping 0 -> 1 so the subsequent
+          // busy -> idle (1 -> 0) completion transition is detected once the turn finishes (P1-5).
+          cur.lastFingerprint = combinedFp;
           cur.lastCheckAt = nowMs;
           cur.nextCheckAt = nextCheckAt;
           cur.updatedAt = nowMs;
