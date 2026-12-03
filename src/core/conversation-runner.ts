@@ -137,6 +137,8 @@ const TOOL_PRELUDE_PROGRESS_PATTERN =
  */
 export interface RunnerCallbacks {
   onWikiInjection?: (injection: WikiInjectionDisplay) => void;
+  /** Called right after a model request containing synthetic observations succeeds. */
+  onSyntheticObservationsDelivered?: (observationIds: string[]) => void | Promise<void>;
   /** 流式文本片段 */
   onText?: (text: string) => void;
   /** 模型在工具调用前给出的用户可见中途文本 */
@@ -669,6 +671,18 @@ export class ConversationRunner {
           this.runObservation(() => callbacks?.onWikiInjection?.(injection));
         }
         response = await this.requestModelResponse(requestMessages, requestTools, turns, callbacks);
+        if (callbacks?.onSyntheticObservationsDelivered) {
+          const deliveredObservationIds = requestMessages
+            .filter(m => m.role === 'tool' && typeof m.syntheticObservationId === 'string' && m.syntheticObservationId)
+            .map(m => m.syntheticObservationId as string);
+          if (deliveredObservationIds.length > 0) {
+            try {
+              await callbacks.onSyntheticObservationsDelivered(deliveredObservationIds);
+            } catch (obsErr: any) {
+              Logger.warning(`[${this.sessionLabel}Turn ${turns}] synthetic observation ack failed: ${obsErr?.message || obsErr}`);
+            }
+          }
+        }
         if (manualCreditResume) {
           if (restoreProviderReplayToolCalls(response.content || '', this.buildRestorableReplayToolNameSet(requestTools)).toolCalls.length) {
             throw currentCreditTask()!.pause('恢复请求返回了文本形式的工具回放，未执行');

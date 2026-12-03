@@ -229,6 +229,8 @@ export interface HandleMessageOptions {
   skipMemoryBranch?: boolean;
   /** Durable external wakeup inbox record ID for crash-idempotent recovery. */
   wakeupRecordId?: string;
+  /** Session-scoped Watch Branch tool & urgent-observation runtime. */
+  watchBranchRuntime?: import('../types/tool').WatchBranchToolRuntime;
 }
 
 export interface HandleExternalWakeupOptions extends HandleMessageOptions {
@@ -1080,6 +1082,7 @@ export class AgentSession {
       let activityScopeId: string | undefined;
       let skipMemoryBranch: boolean | undefined;
       let wakeupRecordId: string | undefined;
+      let watchBranchRuntime: import('../types/tool').WatchBranchToolRuntime | undefined;
 
       if (callbacksOrOptions) {
         if (
@@ -1105,6 +1108,7 @@ export class AgentSession {
           || 'activityScopeId' in callbacksOrOptions
           || 'skipMemoryBranch' in callbacksOrOptions
           || 'wakeupRecordId' in callbacksOrOptions
+          || 'watchBranchRuntime' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
           const opts = callbacksOrOptions as HandleMessageOptions;
@@ -1133,6 +1137,7 @@ export class AgentSession {
           activityScopeId = opts.activityScopeId;
           skipMemoryBranch = opts.skipMemoryBranch;
           wakeupRecordId = opts.wakeupRecordId;
+          watchBranchRuntime = opts.watchBranchRuntime;
         } else {
           // 旧签名 SessionCallbacks
           callbacks = callbacksOrOptions as SessionCallbacks;
@@ -1274,6 +1279,7 @@ export class AgentSession {
             activityScopeId,
             skipMemoryBranch,
             wakeupRecordId,
+            watchBranchRuntime,
             deferActivityTurnEnd: true,
           });
           finishDeferredActivityTurn = result.finishActivityTurn;

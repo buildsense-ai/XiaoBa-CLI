@@ -30,6 +30,8 @@ import {
 } from './local-control-server';
 import { WakeupDispatcher, type WakeupDispatchOutcome } from './wakeup-dispatcher';
 import { WakeupStore, validateCatsCoWakeupRoute, type WakeupInboxRecord, type WakeupRevokeReason } from './wakeup-store';
+import { WatchBranchManager, type WatchBranchWakeupBridge } from '../core/watch-branch-manager';
+import { WatchBranchStore } from '../core/watch-branch-store';
 import {
   clearInterruptedTurn as clearInterruptedTurnMarker,
   classifyShutdownReason,
@@ -58,7 +60,7 @@ import { SubAgentManager } from '../core/sub-agent-manager';
 import { currentCreditTask } from '../core/credit-task-runtime';
 import { shouldSuppressSubAgentObservationReply } from '../core/sub-agent-observation';
 import type { SubAgentInfo } from '../core/sub-agent-session';
-import { ChannelCallbacks, CurrentUserApprovalInput, DeviceRpcTransport, GroupRosterEntry, TargetRoutes, ThinToolRpcTransport, ToolErrorCode, ToolExecutionConfirmationRequest, ToolExecutionConfirmationResult, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
+import { ChannelCallbacks, CurrentUserApprovalInput, DeviceRpcTransport, GroupRosterEntry, TargetRoutes, ThinToolRpcTransport, ToolErrorCode, ToolExecutionConfirmationRequest, ToolExecutionConfirmationResult, ToolExecutionContext, ToolExecutionResult, WatchBranchToolRuntime } from '../types/tool';
 import { ContentBlock } from '../types';
 import type { PendingUserInput, TaskFollowupProvider } from '../core/conversation-runner';
 import type { StreamRetryInfo } from '../providers/provider';
@@ -803,6 +805,8 @@ export class CatsCompanyBot {
   private wakeupDispatcher?: WakeupDispatcher;
   private localControlServer?: LocalControlServer;
   private wakeupStartupRecovered = false;
+  private watchBranchManager?: WatchBranchManager;
+  private watchBranchStartupRecovered = false;
 
   constructor(config: CatsCompanyConfig) {
     this.localControlConfig = config.localControl;
@@ -949,6 +953,7 @@ export class CatsCompanyBot {
     // 加载 skills
     await this.runtime.loadSkills();
     await this.startLocalControlIfConfigured();
+    this.initWatchBranchManager();
 
     // 注册事件
     this.bot.on('ready', (info: { uid: string; name: string }) => {
@@ -979,6 +984,9 @@ export class CatsCompanyBot {
       });
       void this.recoverAndScheduleExternalWakeups().catch((error: any) => {
         Logger.warning(`外部唤醒队列恢复失败: ${error?.message || error}`);
+      });
+      void this.recoverAndScheduleWatchBranches().catch((error: any) => {
+        Logger.warning(`长周期 Watch Branch 恢复失败: ${error?.message || error}`);
       });
     });
 
@@ -2736,6 +2744,7 @@ export class CatsCompanyBot {
           artifactTaskRef: msg.artifactTaskRef,
           skillConnectorGrants: msg.skillConnectorGrants,
           localDeviceGrant: this.localDeviceGrant,
+          watchBranchRuntime: this.buildWatchBranchToolRuntime(key, msg.topic),
           deviceGrants: msg.deviceGrants,
           deviceSelection: msg.deviceSelection,
           targetRoutes: msg.targetRoutes,
@@ -5225,6 +5234,7 @@ export class CatsCompanyBot {
             suppressFinalResponse: suppressSubAgentFinalResponse,
             executionScope: msg.executionScope,
             localDeviceGrant: this.localDeviceGrant,
+            watchBranchRuntime: this.buildWatchBranchToolRuntime(sessionKey, msg.topic),
             deviceSelection: msg.deviceSelection,
             targetRoutes: msg.targetRoutes,
             deviceRpc: this.buildDeviceRpcTransport(),
@@ -5239,6 +5249,7 @@ export class CatsCompanyBot {
             artifactTaskRef: msg.artifactTaskRef,
             skillConnectorGrants: msg.skillConnectorGrants,
             localDeviceGrant: this.localDeviceGrant,
+            watchBranchRuntime: this.buildWatchBranchToolRuntime(sessionKey, msg.topic),
             deviceGrants: msg.deviceGrants,
             deviceSelection: msg.deviceSelection,
             targetRoutes: msg.targetRoutes,
@@ -5480,10 +5491,17 @@ export class CatsCompanyBot {
   }
 
   /**
-   * Returns the active durable WakeupStore when local control is configured.
+   * Returns the active durable WakeupStore when local control or Watch Branch runtime is initialized.
    */
   getWakeupStore(): WakeupStore | undefined {
     return this.wakeupStore;
+  }
+
+  /**
+   * Returns the active persistent WatchBranchManager when initialized.
+   */
+  getWatchBranchManager(): WatchBranchManager | undefined {
+    return this.watchBranchManager;
   }
 
   private getLocalControlSessionStatus(sessionKey: string): LocalControlSessionStatus {
@@ -5505,14 +5523,239 @@ export class CatsCompanyBot {
     sessionKey: string,
     reason: WakeupRevokeReason,
   ): Promise<boolean> {
-    if (!this.wakeupStore) return true;
-    try {
-      await this.wakeupStore.revokeBindingsForSession(sessionKey, reason);
-      return true;
-    } catch (error: any) {
-      Logger.warning(`[${sessionKey}] 撤销外部唤醒绑定持久化失败 (${reason}): ${error?.message || error}`);
-      return false;
+    let ok = true;
+    if (this.watchBranchManager) {
+      try {
+        await this.watchBranchManager.stopAllForSession(
+          sessionKey,
+          reason === 'clear_session' ? 'clear_session' : 'stop_task',
+        );
+      } catch (error: any) {
+        ok = false;
+        Logger.warning(`[${sessionKey}] 停止长周期 Watch Branch 失败 (${reason}): ${error?.message || error}`);
+      }
     }
+    if (this.wakeupStore) {
+      try {
+        await this.wakeupStore.revokeBindingsForSession(sessionKey, reason);
+      } catch (error: any) {
+        ok = false;
+        Logger.warning(`[${sessionKey}] 撤销外部唤醒绑定持久化失败 (${reason}): ${error?.message || error}`);
+      }
+    }
+    return ok;
+  }
+
+  private createWakeupDispatcher(store: WakeupStore, deferRetryMs?: number): WakeupDispatcher {
+    return new WakeupDispatcher({
+      store,
+      isOperational: () => !this.shuttingDown && this.connectorReady,
+      isSessionBlocked: (sessionKey) => (
+        Boolean(this.sessionForkController?.isLocked(sessionKey))
+        || (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0
+      ),
+      dispatchRecord: (record) => this.dispatchExternalWakeupRecord(record),
+      defaultDeferRetryMs: deferRetryMs,
+      onError: (error: any) => {
+        Logger.warning(`[CatsCompany] 外部唤醒调度异常: ${error?.message || error}`);
+      },
+      onRecordSettled: async (record) => {
+        await this.watchBranchManager?.reconcileTerminalBindings(record);
+      },
+    });
+  }
+
+  private createWatchBranchWakeupBridge(): WatchBranchWakeupBridge {
+    return {
+      registerBinding: async (input) => {
+        if (!this.wakeupStore) {
+          return { ok: false, code: 'WAKEUP_UNAVAILABLE', error: 'WakeupStore 未初始化' };
+        }
+        const res = await this.wakeupStore.registerBinding({
+          bindingId: input.bindingId,
+          sessionKey: input.sessionKey,
+          topic: input.topic,
+          source: input.source,
+          metadata: input.metadata,
+        });
+        if (res.outcome === 'created' || res.outcome === 'updated') {
+          return { ok: true };
+        }
+        if (res.outcome === 'limit_exceeded') {
+          return {
+            ok: false,
+            code: 'LIMIT_EXCEEDED',
+            error: `共享唤醒绑定数已达上限 (${res.maxActiveBindings})`,
+          };
+        }
+        if (res.outcome === 'revoked_conflict') {
+          return {
+            ok: false,
+            code: 'BINDING_REVOKED',
+            error: `唤醒绑定 ${input.bindingId} 已被撤销 (${res.revokeReason || 'revoked'})`,
+          };
+        }
+        return {
+          ok: false,
+          code: 'BINDING_CONFLICT',
+          error: `唤醒绑定 ${input.bindingId} 与其他会话路由冲突`,
+        };
+      },
+      revokeBinding: async (bindingId, reason) => {
+        if (!this.wakeupStore) return;
+        await this.wakeupStore.revokeBinding(bindingId, reason);
+      },
+      isBindingRevoked: (bindingId) => {
+        if (!this.wakeupStore) return false;
+        return this.wakeupStore.isBindingRevoked(bindingId);
+      },
+      getBindingState: (bindingId) => {
+        if (!this.wakeupStore) return null;
+        const binding = this.wakeupStore.getBinding(bindingId);
+        if (!binding) return null;
+        return {
+          active: binding.status === 'active' && !this.wakeupStore.isBindingRevoked(bindingId),
+          counts: this.wakeupStore.getBindingCounts(bindingId),
+        };
+      },
+      listActiveBindingsBySource: (source, sessionKey) => {
+        if (!this.wakeupStore) return [];
+        const store = this.wakeupStore;
+        return store.listBindings(sessionKey)
+          .filter((binding) => (
+            binding.status === 'active'
+            && !store.isBindingRevoked(binding.bindingId)
+            && binding.source === source
+          ))
+          .map((binding) => ({
+            bindingId: binding.bindingId,
+            sessionKey: binding.sessionKey,
+            branchId: typeof binding.metadata?.branch_id === 'string' ? binding.metadata.branch_id : undefined,
+          }));
+      },
+      enqueueWakeup: async (input) => {
+        if (!this.wakeupStore) {
+          return { status: 'binding_not_found', error: 'WakeupStore 未初始化' };
+        }
+        const res = await this.wakeupStore.enqueueWakeup({
+          bindingId: input.bindingId,
+          eventId: input.eventId,
+          kind: input.kind,
+          severity: input.severity,
+          summary: input.summary,
+          prompt: input.prompt,
+          metadata: input.metadata,
+        });
+        switch (res.outcome) {
+          case 'accepted':
+            return { status: 'accepted' };
+          case 'duplicate':
+            return { status: 'duplicate' };
+          case 'not_found':
+            return { status: 'binding_not_found', error: 'binding_not_found' };
+          case 'revoked':
+            return { status: 'binding_revoked', error: res.revokeReason || 'binding_revoked' };
+          case 'queue_full':
+            return { status: 'queue_full', error: `inbox full (${res.maxPendingInbox})` };
+          case 'terminal_duplicate':
+            return { status: 'conflict', error: `event_id already terminal (${res.record.status})` };
+          case 'conflict':
+            return { status: 'conflict', error: 'event_id payload conflict' };
+        }
+      },
+      scheduleSession: (sessionKey) => {
+        if (!this.shuttingDown && this.connectorReady) {
+          this.wakeupDispatcher?.scheduleSession(sessionKey);
+        }
+      },
+    };
+  }
+
+  private initWatchBranchManager(options?: { storeFilePath?: string }): void {
+    if (this.watchBranchManager) return;
+    try {
+      if (!this.wakeupStore || !this.wakeupDispatcher) {
+        const envCfg = (() => {
+          try {
+            return resolveLocalControlEnvConfig();
+          } catch {
+            return { enabled: false };
+          }
+        })();
+        const store = new WakeupStore({
+          filePath: this.localControlConfig?.storeFilePath ?? envCfg.storeFilePath,
+          ...(typeof (this.localControlConfig?.maxDispatchAttempts ?? envCfg.maxDispatchAttempts) === 'number'
+            ? { maxDispatchAttempts: this.localControlConfig?.maxDispatchAttempts ?? envCfg.maxDispatchAttempts }
+            : {}),
+          ...(typeof (this.localControlConfig?.maxDeferrals ?? envCfg.maxDeferrals) === 'number'
+            ? { maxDeferrals: this.localControlConfig?.maxDeferrals ?? envCfg.maxDeferrals }
+            : {}),
+        });
+        const dispatcher = this.createWakeupDispatcher(
+          store,
+          this.localControlConfig?.deferRetryMs ?? envCfg.deferRetryMs,
+        );
+        this.wakeupStore = store;
+        this.wakeupDispatcher = dispatcher;
+      }
+
+      const branchStore = new WatchBranchStore({
+        ...(options?.storeFilePath ? { filePath: options.storeFilePath } : {}),
+      });
+      this.watchBranchManager = new WatchBranchManager({
+        store: branchStore,
+        wakeupBridge: this.createWatchBranchWakeupBridge(),
+        resolveAiService: () => {
+          const branchAi = this.runtime?.services?.memoryBranch?.aiService;
+          if (branchAi && typeof branchAi.isToolCallingSupported === 'function' && branchAi.isToolCallingSupported()) {
+            return branchAi;
+          }
+          return this.runtime?.services?.aiService;
+        },
+        isOperational: () => !this.shuttingDown && this.connectorReady,
+        validateRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
+      });
+    } catch (error: any) {
+      Logger.warning(`[CatsCompany] 初始化 WatchBranchManager 失败，已降级关闭长周期巡检分支: ${error?.message || error}`);
+      this.watchBranchManager = undefined;
+    }
+  }
+
+  private buildWatchBranchToolRuntime(sessionKey: string, topic: string): WatchBranchToolRuntime | undefined {
+    const manager = this.watchBranchManager;
+    if (!manager) return undefined;
+    const resolveWorkingDir = () => (
+      this.runtime?.profile?.workingDirectory || process.cwd()
+    );
+    return {
+      startOrUpdate: (input, workingDirectory) => manager.startOrUpdateBranch(
+        { sessionKey, topic, workingDirectory: workingDirectory || resolveWorkingDir() },
+        input,
+      ),
+      list: (includeRecent) => manager.listBranches(sessionKey, includeRecent),
+      stop: (branchId, reason) => manager.stopBranch(sessionKey, branchId, reason),
+      stopAll: (reason) => manager.stopAllForSession(sessionKey, (reason as any) || 'manual_stop'),
+      beginParentTurn: () => manager.beginParentTurn(sessionKey),
+      endParentTurn: () => manager.endParentTurn(sessionKey),
+      drainObservations: () => manager.drainSessionObservations(sessionKey),
+      acknowledgeObservations: (observationIds) => manager.acknowledgeDeliveredObservations(sessionKey, observationIds),
+      flushUnconsumedObservations: (options) => manager.flushUnconsumedObservationsForSession(sessionKey, options),
+    };
+  }
+
+  private async recoverAndScheduleWatchBranches(): Promise<void> {
+    if (!this.watchBranchManager || this.shuttingDown) return;
+    if (!this.watchBranchStartupRecovered) {
+      this.watchBranchStartupRecovered = true;
+      const stats = await this.watchBranchManager.recoverOnStartup();
+      if (stats.recoveredActive > 0 || stats.replayedNotifications > 0 || stats.reconciledBindings > 0) {
+        Logger.info(
+          `[CatsCompany] 启动恢复长周期 Watch Branch: active=${stats.recoveredActive}, replayed=${stats.replayedNotifications}, reconciled=${stats.reconciledBindings}`,
+        );
+      }
+      return;
+    }
+    this.watchBranchManager.scheduleAllActive();
   }
 
   private async startLocalControlIfConfigured(): Promise<void> {
@@ -5550,19 +5793,7 @@ export class CatsCompanyBot {
         ...(typeof maxDispatchAttempts === 'number' ? { maxDispatchAttempts } : {}),
         ...(typeof maxDeferrals === 'number' ? { maxDeferrals } : {}),
       });
-      const dispatcher = new WakeupDispatcher({
-        store,
-        isOperational: () => !this.shuttingDown && this.connectorReady,
-        isSessionBlocked: (sessionKey) => (
-          Boolean(this.sessionForkController?.isLocked(sessionKey))
-          || (this.messageQueue?.get(sessionKey)?.length ?? 0) > 0
-        ),
-        dispatchRecord: (record) => this.dispatchExternalWakeupRecord(record),
-        defaultDeferRetryMs: deferRetryMs,
-        onError: (error: any) => {
-          Logger.warning(`[CatsCompany] 外部唤醒调度异常: ${error?.message || error}`);
-        },
-      });
+      const dispatcher = this.createWakeupDispatcher(store, deferRetryMs);
 
       const server = new LocalControlServer({
         port: port!,
@@ -5682,6 +5913,9 @@ export class CatsCompanyBot {
           wakeupRecordId: record.id,
           callbacks,
           channel: this.buildChannel(topic, { sessionKey }),
+          localDeviceGrant: this.localDeviceGrant,
+          currentUserApprovalInputs: null,
+          watchBranchRuntime: this.buildWatchBranchToolRuntime(sessionKey, topic),
         });
 
         if (wakeupResult.status === 'deferred_busy' || wakeupResult.status === 'deferred_paused') {
@@ -5789,7 +6023,10 @@ export class CatsCompanyBot {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
     this.connectorReady = false;
-    // 先停止本地唤醒控制面与调度器，拒绝新外部唤醒进入后再排空在飞任务。
+    // 先停止长周期 Watch Branch、本地唤醒控制面与调度器，拒绝新外部唤醒进入后再排空在飞任务。
+    const watchBranchClosePromise = this.watchBranchManager?.destroy(2000).catch((error: any) => {
+      Logger.warning(`关闭长周期 Watch Branch 管理器失败: ${error?.message || error}`);
+    });
     this.wakeupDispatcher?.stop();
     const controlClosePromise = this.localControlServer?.close().catch((error: any) => {
       Logger.warning(`关闭本地唤醒控制面失败: ${error?.message || error}`);
@@ -5819,6 +6056,7 @@ export class CatsCompanyBot {
     // cloud restore / hydration) that resume after shutdown cannot start the
     // model (review 2026-08-05).
     await this.waitForActiveHandlersToQuiesce();
+    await watchBranchClosePromise;
     await this.wakeupDispatcher?.waitForIdle(1500);
     await controlClosePromise;
     await this.wakeupStore?.flush().catch(() => undefined);
