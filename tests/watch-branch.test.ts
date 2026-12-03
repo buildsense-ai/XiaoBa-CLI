@@ -205,7 +205,7 @@ test('WatchBranchSession enforces strict-mode finish tools, serial pause_turn, r
   const outsideDir = path.join(dir, 'outside-secret');
   const downloadsDir = path.join(workDir, 'tmp', 'downloads');
   const attachmentsDir = path.join(workDir, 'data', 'attachments');
-  const managedAttachmentsDir = PathResolver.getAttachmentsPath();
+  const managedAttachmentsDir = PathResolver.getAttachmentsPath('catscompany');
   fs.mkdirSync(workDir, { recursive: true });
   fs.mkdirSync(extraRoot, { recursive: true });
   fs.mkdirSync(outsideDir, { recursive: true });
@@ -264,7 +264,7 @@ test('WatchBranchSession enforces strict-mode finish tools, serial pause_turn, r
           tc('c3', 'watch_read_file', { path: '.env' }),
           tc('c4', 'watch_read_file', { path: 'tmp/downloads/other-session-attachment.txt' }),
           tc('c5', 'watch_glob', { path: '.', pattern: '*.txt' }),
-          tc('c6', 'watch_grep', { path: '.', pattern: 'CROSS_SESSION_SECRET' }),
+          tc('c6', 'watch_grep', { path: '.', query: 'CROSS_SESSION_SECRET' }),
         ],
         usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
       };
@@ -331,11 +331,15 @@ test('WatchBranchSession enforces strict-mode finish tools, serial pause_turn, r
   assert.ok(toolResultsSeen.some(s => s.includes('严禁读取或下载 URL')));
   assert.ok(toolResultsSeen.some(s => s.includes('拒绝访问受管附件缓存、凭据或内部状态路径')));
   // P0-2: attachment caches never leak via read, glob, or grep.
-  assert.equal(toolResultsSeen.some(s => s.includes('CROSS_SESSION_SECRET')), false);
-  const globAndGrepResults = toolResultsSeen.filter(s => s.startsWith('watch_glob:') || s.startsWith('watch_grep:'));
-  assert.equal(globAndGrepResults.length, 2);
-  assert.equal(globAndGrepResults.some(s => s.includes('other-session-attachment.txt')), false);
-  assert.equal(globAndGrepResults.some(s => s.includes('cached-upload.txt')), false);
+  assert.equal(toolResultsSeen.some(s => s.includes('CROSS_SESSION_SECRET_DL') || s.includes('CROSS_SESSION_SECRET_ATT')), false);
+  const globResult = toolResultsSeen.find(s => s.startsWith('watch_glob:'));
+  const grepResult = toolResultsSeen.find(s => s.startsWith('watch_grep:'));
+  assert.ok(globResult && globResult.includes('status.txt'));
+  assert.equal(globResult.includes('other-session-attachment.txt'), false);
+  assert.equal(globResult.includes('cached-upload.txt'), false);
+  assert.ok(grepResult && grepResult.includes('未在') && grepResult.includes('中找到匹配'));
+  assert.equal(grepResult.includes('other-session-attachment.txt'), false);
+  assert.equal(grepResult.includes('cached-upload.txt'), false);
   assert.equal(toolResultsSeen.some(s => s.includes('NEEDS_CONFIRMATION')), false);
 
   // Tail reminder pass when first pass omits finish tool.

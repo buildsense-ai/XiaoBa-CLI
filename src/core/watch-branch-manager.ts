@@ -135,12 +135,12 @@ function computeWatchPathsFingerprint(workingDirectory: string, watchPaths: read
       count += 1;
       return;
     }
+    if (scope.isExcluded(target)) {
+      return;
+    }
     if (stat.isSymbolicLink()) {
       lines.push(`${rootLabel}:symlink`);
       count += 1;
-      return;
-    }
-    if (scope.isExcluded(target)) {
       return;
     }
     if (stat.isFile()) {
@@ -454,9 +454,6 @@ export class WatchBranchManager {
       if (input.replaceExisting) {
         await this.stopOtherBranchesForSession(ctx.sessionKey, branchId, 'replaced_by_new_watch_branch');
       }
-      // Abort any in-flight pass using the previous configuration so stale
-      // results cannot settle or terminate the newly updated branch (P1-3).
-      this.runningAbortControllers.get(branchId)?.abort();
       const updatedRec = await this.store.mutate((draft) => {
         const cur = draft.branches[branchId];
         if (!cur || cur.status !== 'active') {
@@ -477,6 +474,9 @@ export class WatchBranchManager {
       if (!updatedRec) {
         return { ok: false, code: 'BRANCH_TERMINAL', error: `分支 ${branchId} 已结束，无法更新` };
       }
+      // Abort any in-flight pass AFTER persisting the new configVersion so a
+      // transient store write failure never cancels an otherwise healthy pass (P1-3).
+      this.runningAbortControllers.get(branchId)?.abort();
       this.armCheckTimer(branchId, updatedRec.nextCheckAt);
       return { ok: true, record: updatedRec, updated: true };
     }

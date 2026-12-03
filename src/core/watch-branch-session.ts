@@ -99,7 +99,9 @@ function buildExcludedManagedDirs(workingDirectory: string): string[] {
   const candidates = [
     path.resolve(workingDirectory, 'tmp', 'downloads'),
     path.resolve(workingDirectory, 'data', 'attachments'),
+    path.resolve(workingDirectory, 'data', 'attachments', 'catscompany'),
     PathResolver.getAttachmentsPath(),
+    PathResolver.getAttachmentsPath('catscompany'),
     path.resolve(PathResolver.getRuntimeDataRoot(), 'tmp', 'downloads'),
     PathResolver.getDataPath('catscompany-wakeup'),
     PathResolver.getDataPath('watch-branches'),
@@ -159,8 +161,11 @@ export class WatchReadScope {
     this.roots = roots;
   }
 
-  isExcluded(realPath: string): boolean {
-    return isWatchPathExcluded(realPath, this.excludedDirs);
+  isExcluded(targetPath: string): boolean {
+    if (isWatchPathExcluded(targetPath, this.excludedDirs)) return true;
+    const real = safeRealpath(targetPath);
+    if (real && real !== targetPath && isWatchPathExcluded(real, this.excludedDirs)) return true;
+    return false;
   }
 
   resolveAuthorizedPath(inputPath: string): { ok: true; realPath: string } | { ok: false; error: string } {
@@ -176,7 +181,7 @@ export class WatchReadScope {
     if (!real) {
       return { ok: false, error: `路径不存在或无法解析: ${raw}` };
     }
-    if (this.isExcluded(real)) {
+    if (this.isExcluded(candidate) || this.isExcluded(real)) {
       return { ok: false, error: `拒绝访问受管附件缓存、凭据或内部状态路径: ${raw}` };
     }
     if (!this.roots.some(root => isPathInsideRoot(real, root))) {
@@ -245,6 +250,7 @@ function walkAuthorizedFiles(
       if (results.length >= maxFiles) break;
       if (entry.name === 'node_modules' || entry.name === '.git') continue;
       const fullPath = path.join(realDir, entry.name);
+      if (scope.isExcluded(fullPath)) continue;
       const realEntry = safeRealpath(fullPath);
       if (!realEntry) continue;
       if (scope.isExcluded(realEntry)) continue;
