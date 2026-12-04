@@ -2172,10 +2172,12 @@ test('SendFileTool includes attachment URL and Size when channel.sendFile return
   assert.equal(meta.size, 18);
 });
 
-test('WatchBranchProbes: fail-closed config loader, anti-injection validator, session call cap, untrusted framing & external_poll skip bypass', async () => {
+test('WatchBranchProbes: fail-closed config loader, linear-time NFA anti-ReDoS, anti-injection validator, UTF-8 safe truncation, session call cap, untrusted framing & external_poll skip bypass', async () => {
   const {
     loadWatchBranchProbeConfig,
     validateAndRenderWatchBranchProbe,
+    truncateProbeOutput,
+    compileLinearRegex,
   } = require('../src/core/watch-branch-probes') as typeof import('../src/core/watch-branch-probes');
   const dir = makeTempDir('xiaoba-wb-probes-');
   const cfgPath = path.join(dir, 'probes.json');
@@ -2202,10 +2204,24 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
         commandTemplate: 'echo {{undeclared}}',
       },
       {
-        id: 'invalid_regex',
-        description: 'Catastrophic regex rejected',
+        id: 'invalid_lookahead',
+        description: 'Unsupported non-regular lookahead rejected',
         execution: 'local',
-        parameters: { x: { required: true, pattern: '(a+)+$' } },
+        parameters: { x: { required: true, pattern: '^(?=abc)abc$' } },
+        commandTemplate: 'echo {{x}}',
+      },
+      {
+        id: 'invalid_backref',
+        description: 'Unsupported backreference rejected',
+        execution: 'local',
+        parameters: { x: { required: true, pattern: '^([a-z]+)\\1$' } },
+        commandTemplate: 'echo {{x}}',
+      },
+      {
+        id: 'invalid_state_explosion',
+        description: 'Excessive NFA state expansion rejected',
+        execution: 'local',
+        parameters: { x: { required: true, pattern: '^([a-z]{50}){20}$' } },
         commandTemplate: 'echo {{x}}',
       },
       {
@@ -2221,6 +2237,49 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
   const probes = loadWatchBranchProbeConfig(cfgPath);
   assert.equal(probes.length, 1, 'only valid probe template should load');
   assert.equal(probes[0].id, 'sge_job_status');
+
+  // [Critical 1] Linear-time Thompson NFA guarantees zero event-loop hang on classic ReDoS patterns
+  const redosPatterns = ['^(a|aa)+$', '^([a-z0-9]{1,2})+$', '^(a+)+$'];
+  const hostileInput = `${'a'.repeat(199)}.`;
+  for (const pat of redosPatterns) {
+    const matcher = compileLinearRegex(pat);
+    assert.ok(matcher, `linear NFA must compile ${pat}`);
+    const t0 = Date.now();
+    assert.equal(matcher!.test(hostileInput), false, `must reject mismatch for ${pat}`);
+    assert.equal(matcher!.test('a'.repeat(40)), true, `must accept match for ${pat}`);
+    assert.ok(Date.now() - t0 < 50, `linear NFA must finish in <50ms for ${pat}`);
+  }
+  // End-to-end validator check with ReDoS-prone operator regex via loadWatchBranchProbeConfig
+  const redosCfgPath = path.join(dir, 'redos-probes.json');
+  fs.writeFileSync(redosCfgPath, JSON.stringify({
+    version: 1,
+    probes: [{
+      id: 'redos_probe',
+      description: 'ReDoS safety test',
+      execution: 'local',
+      parameters: { val: { required: true, pattern: '^(a|aa)+$' } },
+      commandTemplate: 'echo -- {{val}}',
+    }],
+  }), 'utf-8');
+  const redosProbes = loadWatchBranchProbeConfig(redosCfgPath);
+  assert.equal(redosProbes.length, 1);
+  const tRedos = Date.now();
+  const redosRes = validateAndRenderWatchBranchProbe(redosProbes[0], { val: hostileInput });
+  assert.equal(redosRes.ok, false);
+  assert.ok(Date.now() - tRedos < 50, 'validateAndRenderWatchBranchProbe must not hang on 200-char ReDoS input');
+
+  // [Minor 5] UTF-8 boundary-safe truncation must never produce U+FFFD replacement characters on CJK output
+  const cjk = '中文巡检日志输出测试'.repeat(60); // 1800 UTF-8 bytes (> 512)
+  const cjkTrunc = truncateProbeOutput(cjk, 513); // intentionally mid-codepoint byte offset
+  assert.equal(cjkTrunc.truncated, true);
+  assert.equal(cjkTrunc.output.includes('\uFFFD'), false, 'UTF-8 truncation must not split multi-byte characters');
+
+  // [Important 4] Risk classification for watch_run_probe: low in WatchBranchSession/CatsCo, medium+confirm on CLI
+  assert.equal(classifyLocalToolRisk('watch_run_probe', {}, { surface: 'agent', permissionProfile: 'strict', workingDirectory: dir }).requiresConfirmation, false);
+  assert.equal(classifyLocalToolRisk('watch_run_probe', {}, { surface: 'catscompany', permissionProfile: 'strict', workingDirectory: dir }).requiresConfirmation, false);
+  const cliProbeRisk = classifyLocalToolRisk('watch_run_probe', {}, { surface: 'cli', permissionProfile: 'strict', workingDirectory: dir });
+  assert.equal(cliProbeRisk.requiresConfirmation, true);
+  assert.equal(cliProbeRisk.risk, 'medium');
 
   // Symlink config must fail closed
   const symPath = path.join(dir, 'probes-link.json');
@@ -2241,11 +2300,15 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
     assert.equal(okRender.command, 'qstat -j 62280 || qacct -j 62280 # /share/home/hhhong1/yunzhun-rna-seq/runs/MiniDemo/qc0_qc');
   }
 
-  // Injection & unsafe value rejections
+  // Injection, leading-dash option injection [Important 3] & unsafe value rejections
   const badCases = [
     { job_id: '62280; rm -rf /' },
     { job_id: '62280$(whoami)' },
     { job_id: '62280`id`' },
+    { job_id: '-rf' },
+    { job_id: '--force' },
+    { job_id: '-delete' },
+    { job_id: '62280', cluster_work: '-rf' },
     { job_id: '62280', cluster_work: '/share/home/hhhong1/../etc/passwd' },
     { job_id: '62280', cluster_work: 'http://evil.example/x' },
     { job_id: '62280', extra_param: '123' },
@@ -2255,6 +2318,21 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
   for (const params of badCases) {
     const r = validateAndRenderWatchBranchProbe(probes[0], params);
     assert.equal(r.ok, false, `must reject unsafe/invalid params: ${JSON.stringify(params)}`);
+  }
+  // Even without a per-parameter regex, global safe-token invariant must reject leading-dash flags
+  const noRegexProbe: import('../src/core/watch-branch-probes').WatchBranchProbeTemplate = {
+    id: 'no_regex',
+    description: 'test',
+    execution: 'local',
+    timeoutSec: 10,
+    maxOutputBytes: 1024,
+    parameters: { arg: { required: true, maxLength: 64 } },
+    commandTemplate: 'ls -- {{arg}}',
+  };
+  for (const flag of ['-rf', '--force', '-delete', '--follow']) {
+    const res = validateAndRenderWatchBranchProbe(noRegexProbe, { arg: flag });
+    assert.equal(res.ok, false, `global safe-token invariant must reject leading dash flag ${flag}`);
+    assert.equal(res.errorCode, 'UNSAFE_PROBE_PARAM');
   }
 
   // WatchBranchSession watch_run_probe: framing, closing-tag escape, truncation, 4-call cap, external_poll
@@ -2531,6 +2609,36 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
   assert.equal(rpcCalls.length, 1);
   assert.equal(rpcCalls[0].target_device_id, 'device_b1b81eb27fce');
   assert.equal(rpcCalls[0].grant_id, 'grant-david-1');
+
+  // [Important 2] An ordinary grantless follow-up message from David MUST NOT destroy active branch device context!
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [],
+  });
+  assert.equal(bot.sessionWatchDeviceContexts.has(davidGrantKey), true, 'active branch must keep device context across grantless follow-up turn');
+  const probeAfterGrantless = await bot.executeWatchBranchProbe({
+    branchId: 'wb-david',
+    sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(probeAfterGrantless.ok, true, 'probe must still succeed after grantless follow-up');
+
+  // [Minor 3] Unknown or mismatched branchId must be rejected by executeWatchBranchProbe.
+  const badBranchRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-nonexistent',
+    sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(badBranchRes.ok, false);
+  assert.equal(badBranchRes.errorCode, 'DEVICE_UNAVAILABLE');
 
   // Legacy branch without deviceGrantSessionKey fails closed on session_device probe & wakeup.
   const legacyRes = await bot.executeWatchBranchProbe({

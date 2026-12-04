@@ -68,27 +68,397 @@ const MAX_PARAM_PATTERN_LEN = 160;
 
 const SAFE_PROBE_ID_RE = /^[A-Za-z0-9._:-]{1,48}$/;
 const SAFE_PARAM_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
-// Strictly prohibits spaces, quotes, colons (URLs/PS providers), shell metacharacters, control chars, and backticks.
+// Strictly prohibits leading dashes (blocks CLI option/flag injection like -rf or --force),
+// spaces, quotes, colons (URLs/PS providers), shell metacharacters, control chars, and backticks.
 // Permits safe identifiers, numeric IDs, and POSIX relative/absolute paths without traversal.
-const SAFE_PROBE_PARAM_VALUE_RE = /^[A-Za-z0-9._/-]{1,200}$/;
+const SAFE_PROBE_PARAM_VALUE_RE = /^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}$/;
 const PLACEHOLDER_RE = /\{\{([A-Za-z][A-Za-z0-9_]{0,31})\}\}/g;
+const MAX_NFA_STATES = 512;
+const MAX_QUANTIFIER_BOUND = 200;
+
+type CharPred = (code: number) => boolean;
+
+type RegexAst =
+  | { kind: 'empty' }
+  | { kind: 'anchor'; anchor: 'start' | 'end' }
+  | { kind: 'char'; pred: CharPred }
+  | { kind: 'concat'; items: RegexAst[] }
+  | { kind: 'alt'; branches: RegexAst[] }
+  | { kind: 'repeat'; node: RegexAst; min: number; max: number | null };
+
+interface NfaState {
+  kind: 'epsilon' | 'anchor_start' | 'anchor_end' | 'char' | 'accept';
+  out1: number;
+  out2: number;
+  pred?: CharPred;
+}
+
+export interface LinearRegexMatcher {
+  test(input: string): boolean;
+}
+
+function isDigit(c: number): boolean { return c >= 48 && c <= 57; }
+function isWord(c: number): boolean {
+  return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+function isSpace(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+}
+
+function parseLinearRegexAst(pattern: string): RegexAst | null {
+  let pos = 0;
+  const len = pattern.length;
+
+  const parseEscapePred = (inClass: boolean): { pred?: CharPred; charCode?: number } | null => {
+    if (pos >= len) return null;
+    const ch = pattern[pos++];
+    // Reject backreferences (\1..\9) and word-boundary/named-ref assertions (\b, \B, \k, \p, \P).
+    if (ch >= '1' && ch <= '9') return null;
+    if (ch === 'b' || ch === 'B' || ch === 'k' || ch === 'p' || ch === 'P' || ch === 'u' || ch === 'x' || ch === 'c') {
+      return null;
+    }
+    if (ch === 'd') return { pred: isDigit };
+    if (ch === 'D') return { pred: (c) => !isDigit(c) };
+    if (ch === 'w') return { pred: isWord };
+    if (ch === 'W') return { pred: (c) => !isWord(c) };
+    if (ch === 's') return { pred: isSpace };
+    if (ch === 'S') return { pred: (c) => !isSpace(c) };
+    if (ch === 'n') return { charCode: 10, pred: (c) => c === 10 };
+    if (ch === 'r') return { charCode: 13, pred: (c) => c === 13 };
+    if (ch === 't') return { charCode: 9, pred: (c) => c === 9 };
+    const code = ch.charCodeAt(0);
+    if (!inClass && /[A-Za-z]/.test(ch)) {
+      return null;
+    }
+    return { charCode: code, pred: (c) => c === code };
+  };
+
+  const parseCharClass = (): RegexAst | null => {
+    pos++; // consume '['
+    let negated = false;
+    if (pos < len && pattern[pos] === '^') {
+      negated = true;
+      pos++;
+    }
+    const preds: CharPred[] = [];
+    let first = true;
+    while (pos < len && (first || pattern[pos] !== ']')) {
+      first = false;
+      let startCode: number | undefined;
+      let startPred: CharPred | undefined;
+      if (pattern[pos] === '\\') {
+        pos++;
+        const esc = parseEscapePred(true);
+        if (!esc) return null;
+        startCode = esc.charCode;
+        startPred = esc.pred;
+      } else {
+        startCode = pattern.charCodeAt(pos++);
+        const fixed = startCode;
+        startPred = (c) => c === fixed;
+      }
+      if (startCode !== undefined && pos + 1 < len && pattern[pos] === '-' && pattern[pos + 1] !== ']') {
+        pos++; // consume '-'
+        let endCode: number | undefined;
+        if (pattern[pos] === '\\') {
+          pos++;
+          const esc = parseEscapePred(true);
+          if (!esc || esc.charCode === undefined) return null;
+          endCode = esc.charCode;
+        } else {
+          endCode = pattern.charCodeAt(pos++);
+        }
+        if (endCode < startCode) return null;
+        const lo = startCode;
+        const hi = endCode;
+        preds.push((c) => c >= lo && c <= hi);
+      } else if (startPred) {
+        preds.push(startPred);
+      }
+    }
+    if (pos >= len || pattern[pos] !== ']' || preds.length === 0) return null;
+    pos++; // consume ']'
+    const pred: CharPred = (c) => {
+      let matched = false;
+      for (let i = 0; i < preds.length; i += 1) {
+        if (preds[i](c)) {
+          matched = true;
+          break;
+        }
+      }
+      return negated ? !matched : matched;
+    };
+    return { kind: 'char', pred };
+  };
+
+  const parseAtom = (): RegexAst | null => {
+    if (pos >= len) return null;
+    const ch = pattern[pos];
+    if (ch === '^') {
+      pos++;
+      return { kind: 'anchor', anchor: 'start' };
+    }
+    if (ch === '$') {
+      pos++;
+      return { kind: 'anchor', anchor: 'end' };
+    }
+    if (ch === '.') {
+      pos++;
+      return { kind: 'char', pred: (c) => c !== 10 && c !== 13 };
+    }
+    if (ch === '[') {
+      return parseCharClass();
+    }
+    if (ch === '(') {
+      pos++;
+      if (pos < len && pattern[pos] === '?') {
+        if (pattern[pos + 1] !== ':') {
+          // Reject lookarounds (?=, (?!, (?<=, (?<! and named groups (?<...) fail-closed.
+          return null;
+        }
+        pos += 2;
+      }
+      const inner = parseAlt();
+      if (!inner || pos >= len || pattern[pos] !== ')') return null;
+      pos++;
+      return inner;
+    }
+    if (ch === '\\') {
+      pos++;
+      const esc = parseEscapePred(false);
+      if (!esc || !esc.pred) return null;
+      return { kind: 'char', pred: esc.pred };
+    }
+    if (ch === '*' || ch === '+' || ch === '?' || ch === '{' || ch === '}' || ch === ')' || ch === '|') {
+      return null;
+    }
+    const code = pattern.charCodeAt(pos++);
+    return { kind: 'char', pred: (c) => c === code };
+  };
+
+  const parseRepeat = (): RegexAst | null => {
+    const atom = parseAtom();
+    if (!atom) return null;
+    if (pos >= len) return atom;
+    const q = pattern[pos];
+    if (q !== '?' && q !== '*' && q !== '+' && q !== '{') {
+      return atom;
+    }
+    if (atom.kind === 'anchor') {
+      return null;
+    }
+    let min = 0;
+    let max: number | null = null;
+    if (q === '?') {
+      pos++;
+      min = 0;
+      max = 1;
+    } else if (q === '*') {
+      pos++;
+      min = 0;
+      max = null;
+    } else if (q === '+') {
+      pos++;
+      min = 1;
+      max = null;
+    } else {
+      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(pattern.slice(pos));
+      if (!m) return null;
+      pos += m[0].length;
+      min = Number(m[1]);
+      if (m[2] === undefined) {
+        max = min;
+      } else if (m[2] === '') {
+        max = null;
+      } else {
+        max = Number(m[2]);
+      }
+      if (!Number.isSafeInteger(min) || min < 0 || min > MAX_QUANTIFIER_BOUND) return null;
+      if (max !== null && (!Number.isSafeInteger(max) || max < min || max > MAX_QUANTIFIER_BOUND)) return null;
+    }
+    // Accept optional lazy marker '?' (no-op for boolean matching) and reject chained quantifiers like a++ or a*+.
+    if (pos < len && pattern[pos] === '?') {
+      pos++;
+    }
+    if (pos < len && (pattern[pos] === '?' || pattern[pos] === '*' || pattern[pos] === '+' || pattern[pos] === '{')) {
+      return null;
+    }
+    return { kind: 'repeat', node: atom, min, max };
+  };
+
+  const parseConcat = (): RegexAst | null => {
+    const items: RegexAst[] = [];
+    while (pos < len && pattern[pos] !== '|' && pattern[pos] !== ')') {
+      const item = parseRepeat();
+      if (!item) return null;
+      items.push(item);
+    }
+    if (items.length === 0) return { kind: 'empty' };
+    if (items.length === 1) return items[0];
+    return { kind: 'concat', items };
+  };
+
+  const parseAlt = (): RegexAst | null => {
+    const first = parseConcat();
+    if (!first) return null;
+    const branches: RegexAst[] = [first];
+    while (pos < len && pattern[pos] === '|') {
+      pos++;
+      const next = parseConcat();
+      if (!next) return null;
+      branches.push(next);
+    }
+    if (branches.length === 1) return branches[0];
+    return { kind: 'alt', branches };
+  };
+
+  const ast = parseAlt();
+  if (!ast || pos !== len) return null;
+  return ast;
+}
+
+/**
+ * Compiles a regular pattern into a bounded linear-time Thompson NFA (O(|states| * |input|)).
+ * Eliminates all catastrophic backtracking / ReDoS regardless of operator regex structure.
+ * Rejects unsupported non-regular constructs (lookarounds, backreferences) and state explosion.
+ */
+export function compileLinearRegex(pattern: string): LinearRegexMatcher | null {
+  if (!pattern || pattern.length > MAX_PARAM_PATTERN_LEN) return null;
+  const ast = parseLinearRegexAst(pattern);
+  if (!ast) return null;
+
+  const states: NfaState[] = [];
+  const addState = (state: NfaState): number => {
+    if (states.length >= MAX_NFA_STATES) {
+      throw new Error('NFA_STATE_LIMIT');
+    }
+    const id = states.length;
+    states.push(state);
+    return id;
+  };
+
+  const build = (node: RegexAst, next: number): number => {
+    switch (node.kind) {
+      case 'empty':
+        return next;
+      case 'anchor':
+        return addState({
+          kind: node.anchor === 'start' ? 'anchor_start' : 'anchor_end',
+          out1: next,
+          out2: -1,
+        });
+      case 'char':
+        return addState({ kind: 'char', pred: node.pred, out1: next, out2: -1 });
+      case 'concat': {
+        let cur = next;
+        for (let i = node.items.length - 1; i >= 0; i -= 1) {
+          cur = build(node.items[i], cur);
+        }
+        return cur;
+      }
+      case 'alt': {
+        let cur = build(node.branches[node.branches.length - 1], next);
+        for (let i = node.branches.length - 2; i >= 0; i -= 1) {
+          const left = build(node.branches[i], next);
+          cur = addState({ kind: 'epsilon', out1: left, out2: cur });
+        }
+        return cur;
+      }
+      case 'repeat': {
+        let tail = next;
+        if (node.max === null) {
+          // Tail is zero-or-more copies of node.node.
+          const split = addState({ kind: 'epsilon', out1: -1, out2: tail });
+          const body = build(node.node, split);
+          states[split].out1 = body;
+          tail = split;
+        } else {
+          // Optional tail: (max - min) optional copies.
+          for (let i = 0; i < node.max - node.min; i += 1) {
+            const body = build(node.node, tail);
+            tail = addState({ kind: 'epsilon', out1: body, out2: tail });
+          }
+        }
+        // Required prefix: min mandatory copies.
+        for (let i = 0; i < node.min; i += 1) {
+          tail = build(node.node, tail);
+        }
+        return tail;
+      }
+    }
+  };
+
+  let startState: number;
+  let acceptState: number;
+  try {
+    acceptState = addState({ kind: 'accept', out1: -1, out2: -1 });
+    startState = build(ast, acceptState);
+  } catch {
+    return null;
+  }
+
+  return {
+    test(input: string): boolean {
+      const n = states.length;
+      const seen = new Int32Array(n);
+      let gen = 0;
+      let current: number[] = [];
+      let nextList: number[] = [];
+
+      const addClosure = (initialStates: number[], pos: number): boolean => {
+        gen += 1;
+        const stack = [...initialStates];
+        current.length = 0;
+        while (stack.length > 0) {
+          const id = stack.pop()!;
+          if (id < 0 || seen[id] === gen) continue;
+          seen[id] = gen;
+          const st = states[id];
+          if (st.kind === 'accept') return true;
+          if (st.kind === 'epsilon') {
+            if (st.out2 >= 0) stack.push(st.out2);
+            if (st.out1 >= 0) stack.push(st.out1);
+          } else if (st.kind === 'anchor_start') {
+            if (pos === 0 && st.out1 >= 0) stack.push(st.out1);
+          } else if (st.kind === 'anchor_end') {
+            if (pos === input.length && st.out1 >= 0) stack.push(st.out1);
+          } else {
+            current.push(id);
+          }
+        }
+        return false;
+      };
+
+      const seed: number[] = [startState];
+      for (let pos = 0; pos <= input.length; pos += 1) {
+        if (pos > 0) {
+          seed.push(startState);
+        }
+        if (addClosure(seed, pos)) {
+          return true;
+        }
+        if (pos === input.length) break;
+        const code = input.charCodeAt(pos);
+        nextList.length = 0;
+        for (let i = 0; i < current.length; i += 1) {
+          const st = states[current[i]];
+          if (st.pred && st.pred(code) && st.out1 >= 0) {
+            nextList.push(st.out1);
+          }
+        }
+        seed.length = 0;
+        for (let i = 0; i < nextList.length; i += 1) {
+          seed.push(nextList[i]);
+        }
+      }
+      return false;
+    },
+  };
+}
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
   return Math.max(min, Math.min(max, Math.round(raw)));
-}
-
-function compileSafeRegex(pattern: string): RegExp | null {
-  if (!pattern || pattern.length > MAX_PARAM_PATTERN_LEN) return null;
-  // Reject obvious nested quantifier constructs that could trigger catastrophic backtracking.
-  if (/\([^)]*[+*][^)]*\)[+*?]|\{[0-9]{3,}/.test(pattern)) {
-    return null;
-  }
-  try {
-    return new RegExp(pattern);
-  } catch {
-    return null;
-  }
 }
 
 function extractPlaceholders(template: string): { names: string[]; hasInvalidBrace: boolean } {
@@ -157,7 +527,7 @@ function normalizeProbeTemplate(raw: unknown): WatchBranchProbeTemplate | null {
         return null;
       }
       pattern = specObj.pattern.trim();
-      if (!compileSafeRegex(pattern)) {
+      if (!compileLinearRegex(pattern)) {
         return null;
       }
     }
@@ -329,8 +699,8 @@ export function validateAndRenderWatchBranchProbe(
       };
     }
     if (spec.pattern) {
-      const re = compileSafeRegex(spec.pattern);
-      if (!re || !re.test(strVal)) {
+      const matcher = compileLinearRegex(spec.pattern);
+      if (!matcher || !matcher.test(strVal)) {
         return {
           ok: false,
           errorCode: 'PROBE_PARAM_PATTERN_MISMATCH',
@@ -352,9 +722,25 @@ export function truncateProbeOutput(raw: string, maxBytes: number): { output: st
   if (buf.length <= limit) {
     return { output: raw || '', truncated: false };
   }
-  const sliced = buf.subarray(0, limit).toString('utf-8');
+  // Walk back from `limit` so we never slice in the middle of a multi-byte UTF-8 character.
+  let end = limit;
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  if (end < limit) {
+    const lead = buf[end];
+    const seqLen = (lead & 0x80) === 0 ? 1
+      : (lead & 0xe0) === 0xc0 ? 2
+      : (lead & 0xf0) === 0xe0 ? 3
+      : (lead & 0xf8) === 0xf0 ? 4
+      : 1;
+    if (end + seqLen <= limit) {
+      end += seqLen;
+    }
+  }
+  const sliced = buf.subarray(0, end).toString('utf-8');
   return {
-    output: `${sliced}\n... [truncated ${buf.length - limit} bytes]`,
+    output: `${sliced}\n... [truncated ${buf.length - end} bytes]`,
     truncated: true,
   };
 }

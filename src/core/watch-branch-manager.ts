@@ -376,10 +376,6 @@ export class WatchBranchManager {
     this.now = options.now ?? (() => Date.now());
   }
 
-  hasActiveBranchesForSession(sessionKey: string): boolean {
-    return this.store.listForSession(sessionKey, false).some(rec => rec.status === 'active');
-  }
-
   hasActiveBranchesForGrantSession(sessionKey: string, deviceGrantSessionKey: string): boolean {
     const key = String(deviceGrantSessionKey || '').trim();
     if (!key) return false;
