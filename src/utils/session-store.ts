@@ -35,9 +35,30 @@ function forkFilePath(key: string): string {
 }
 
 function atomicReplace(target: string, content: string): void {
+  let existingMode: number | undefined;
+  if (process.platform !== 'win32') {
+    try {
+      existingMode = fs.statSync(target).mode & 0o777;
+    } catch {
+      // Target does not exist yet or filesystem does not expose POSIX modes.
+    }
+  }
   const temporary = `${target}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(temporary, content, { encoding: 'utf8', flag: 'wx' });
+    fs.writeFileSync(
+      temporary,
+      content,
+      existingMode !== undefined
+        ? { encoding: 'utf8', flag: 'wx', mode: existingMode }
+        : { encoding: 'utf8', flag: 'wx' },
+    );
+    if (existingMode !== undefined) {
+      try {
+        fs.chmodSync(temporary, existingMode);
+      } catch {
+        // Best-effort mode preservation on filesystems without POSIX chmod.
+      }
+    }
     // Windows readers can briefly block replacement. Never unlink the old target.
     for (let retry = 0; ; retry++) {
       try {

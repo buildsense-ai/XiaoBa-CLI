@@ -32,7 +32,9 @@ export const ACTIVE_COMMAND_LABEL_MAX_LENGTH = 120;
 /**
  * Command labels are rendered into the owning session's runtime context, so
  * before they travel they must be single-line and bounded: a multi-line label
- * could fake new lines inside the trusted resource block.
+ * could fake new lines inside the trusted resource block. Credential shaping
+ * is intentionally out of scope — labels show the operator's own command text
+ * as-is.
  */
 export function sanitizeActiveCommandLabel(label: string): string {
   const collapsed = String(label || '')

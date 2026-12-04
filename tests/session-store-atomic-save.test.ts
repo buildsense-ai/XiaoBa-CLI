@@ -31,15 +31,12 @@ test('saveContext preserves existing session history when disk write fails with 
     cjsFs.writeFileSync = originalWriteFileSync;
   });
 
-  // Simulate ENOSPC on the first write attempt during saveContext (including any
-  // partial write to a temporary file before failing).
+  // Faithfully simulate O_TRUNC + ENOSPC on any write attempt (whether directly
+  // targeting the live .jsonl file as in a non-atomic write, or a .tmp file).
   (cjsFs as any).writeFileSync = (file: fs.PathOrFileDescriptor, data: any, options?: any) => {
     const fileStr = String(file);
     if (fileStr.includes('cc_group_grp_7348.jsonl')) {
-      if (fileStr.endsWith('.tmp')) {
-        // Leave an empty/partial temp file behind like a real ENOSPC mid-write.
-        originalWriteFileSync.call(cjsFs, file, '', options);
-      }
+      originalWriteFileSync.call(cjsFs, file, '', options);
       const err: NodeJS.ErrnoException = new Error('ENOSPC: no space left on device, write');
       err.code = 'ENOSPC';
       throw err;
@@ -86,6 +83,7 @@ test('loadContext still returns loaded history and keeps file intact when migrat
 
   (cjsFs as any).writeFileSync = (file: fs.PathOrFileDescriptor, data: any, options?: any) => {
     if (String(file).includes('cc_group_grp_legacy_migrate.jsonl')) {
+      originalWriteFileSync.call(cjsFs, file, '', options);
       const err: NodeJS.ErrnoException = new Error('ENOSPC: no space left on device, write');
       err.code = 'ENOSPC';
       throw err;
@@ -97,5 +95,24 @@ test('loadContext still returns loaded history and keeps file intact when migrat
   assert.equal(loaded.length, 2);
   assert.equal(loaded[0].content, '保留我的历史');
   assert.equal(loaded[1].content, '好的');
+  cjsFs.writeFileSync = originalWriteFileSync;
   assert.equal(fs.readFileSync(targetFile, 'utf8'), legacyContent);
+  const leftoverTmp = fs.readdirSync(sessionsDir).filter(name => name.endsWith('.tmp'));
+  assert.deepEqual(leftoverTmp, []);
+});
+
+test('saveContext preserves existing POSIX file mode across atomic replacement', { skip: process.platform === 'win32' }, () => {
+  const store = new SessionStore();
+  const sessionKey = 'cc_group:grp_mode_preserve';
+  assert.equal(store.saveContext(sessionKey, [{ role: 'user', content: 'first' }]), true);
+
+  const targetFile = path.join(root, 'data', 'sessions', 'cc_group_grp_mode_preserve.jsonl');
+  fs.chmodSync(targetFile, 0o600);
+  assert.equal(fs.statSync(targetFile).mode & 0o777, 0o600);
+
+  assert.equal(store.saveContext(sessionKey, [
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'second' },
+  ]), true);
+  assert.equal(fs.statSync(targetFile).mode & 0o777, 0o600);
 });
