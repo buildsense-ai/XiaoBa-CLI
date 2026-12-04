@@ -10,6 +10,10 @@ import {
 } from '../src/mcp/mcp-tool-bridge';
 import { mapToolErrorMessage, parseComputeTaskQuoteId } from '../src/mcp/mcp-tool-bridge';
 import { Logger } from '../src/utils/logger';
+import {
+  __resetMachineResourceCacheForTest,
+  setMachineResourceSnapshotForTest,
+} from '../src/utils/machine-resources';
 import type { ToolExecutionContext } from '../src/types/tool';
 import { BotCallReplyTracker } from '../src/catscompany/bot-call-reply-tracker';
 
@@ -1367,4 +1371,99 @@ test('quote_id 形状不符时留日志，不静默失去认领能力', () => {
   } finally {
     Logger.warning = original;
   }
+});
+
+describe('算力 preview 的本机采样', () => {
+  test('preview 自动带上 agent_runtime，不用模型先去调 local_compute_resources', async () => {
+    setMachineResourceSnapshotForTest({
+      platform: 'linux',
+      cpuCount: 8,
+      totalMemoryBytes: 16 * 1024 ** 3,
+      availableMemoryBytes: 9 * 1024 ** 3,
+      sampledAt: 1_700_000_000_000,
+    });
+    const executed: Array<Record<string, unknown>> = [];
+    const { bridge, manager } = createHarness({
+      listTools: () => [toolInfo('catsco_compute')],
+      resolveBotUid: () => 982,
+      callTool: (_name, args) => {
+        executed.push(args);
+        return { isError: false, contentText: 'ok', structured: { skus: [] } };
+      },
+    });
+    try {
+      await bridge.refresh();
+      const tool = manager.getTool('catsco_compute');
+      assert.ok(tool);
+      await tool.execute({ action: 'preview', task: { logical_cpus: 4, memory_mib: 8192 } }, context);
+      const args = executed[0] as any;
+      assert.equal(args.action, 'preview');
+      assert.equal(args.bot_uid, 982);
+      assert.deepStrictEqual(args.agent_runtime, {
+        scope: 'agent_runtime',
+        platform: 'linux',
+        cpuLogicalCount: 8,
+        totalMemoryBytes: 16 * 1024 ** 3,
+        availableMemoryBytes: 9 * 1024 ** 3,
+        sampledAt: new Date(1_700_000_000_000).toISOString(),
+      });
+    } finally {
+      __resetMachineResourceCacheForTest();
+    }
+  });
+
+  test('调用方显式给了 agent_runtime 就不覆盖；quote 不注入', async () => {
+    setMachineResourceSnapshotForTest({
+      platform: 'linux',
+      cpuCount: 8,
+      totalMemoryBytes: 16 * 1024 ** 3,
+      availableMemoryBytes: 9 * 1024 ** 3,
+      sampledAt: 1_700_000_000_000,
+    });
+    const executed: Array<Record<string, unknown>> = [];
+    const { bridge, manager } = createHarness({
+      listTools: () => [toolInfo('catsco_compute')],
+      resolveBotUid: () => 982,
+      callTool: (_name, args) => {
+        executed.push(args);
+        return { isError: false, contentText: 'ok', structured: { skus: [] } };
+      },
+    });
+    try {
+      await bridge.refresh();
+      const tool = manager.getTool('catsco_compute');
+      assert.ok(tool);
+      const explicit = { scope: 'agent_runtime', cpuLogicalCount: 64, platform: 'linux' };
+      await tool.execute({ action: 'preview', agent_runtime: explicit, task: { logical_cpus: 4 } }, context);
+      assert.deepStrictEqual((executed[0] as any).agent_runtime, explicit);
+      await tool.execute({ action: 'quote', task: { nodes: 1, wall_seconds: 600 } }, context);
+      assert.equal((executed[1] as any).agent_runtime, undefined);
+    } finally {
+      __resetMachineResourceCacheForTest();
+    }
+  });
+
+  test('关了本机采样开关就不注入', async () => {
+    const previous = process.env.XIAOBA_MACHINE_RESOURCES;
+    process.env.XIAOBA_MACHINE_RESOURCES = 'off';
+    const executed: Array<Record<string, unknown>> = [];
+    const { bridge, manager } = createHarness({
+      listTools: () => [toolInfo('catsco_compute')],
+      resolveBotUid: () => 982,
+      callTool: (_name, args) => {
+        executed.push(args);
+        return { isError: false, contentText: 'ok', structured: { skus: [] } };
+      },
+    });
+    try {
+      await bridge.refresh();
+      const tool = manager.getTool('catsco_compute');
+      assert.ok(tool);
+      await tool.execute({ action: 'preview', task: { logical_cpus: 4 } }, context);
+      assert.equal((executed[0] as any).agent_runtime, undefined);
+    } finally {
+      if (previous === undefined) delete process.env.XIAOBA_MACHINE_RESOURCES;
+      else process.env.XIAOBA_MACHINE_RESOURCES = previous;
+    }
+  });
 });
