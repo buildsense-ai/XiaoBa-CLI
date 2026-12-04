@@ -978,6 +978,7 @@ export class WatchBranchSession extends BranchSession {
           const res = await this.probeExecutor({
             branchId: this.record.branchId,
             sessionKey: this.record.sessionKey,
+            ...(this.record.deviceGrantSessionKey ? { deviceGrantSessionKey: this.record.deviceGrantSessionKey } : {}),
             probe,
             command: rendered.command,
             params: rendered.params,

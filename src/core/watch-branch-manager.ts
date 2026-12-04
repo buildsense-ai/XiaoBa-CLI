@@ -89,6 +89,8 @@ export interface WatchBranchSessionContext {
   sessionKey: string;
   topic: string;
   workingDirectory: string;
+  /** Initiator's server-canonical device authorization session key (actor-scoped in group chats). */
+  deviceGrantSessionKey?: string;
 }
 
 export interface StartWatchBranchInput {
@@ -376,6 +378,14 @@ export class WatchBranchManager {
 
   hasActiveBranchesForSession(sessionKey: string): boolean {
     return this.store.listForSession(sessionKey, false).some(rec => rec.status === 'active');
+  }
+
+  hasActiveBranchesForGrantSession(sessionKey: string, deviceGrantSessionKey: string): boolean {
+    const key = String(deviceGrantSessionKey || '').trim();
+    if (!key) return false;
+    return this.store
+      .listForSession(sessionKey, false)
+      .some(rec => rec.status === 'active' && rec.deviceGrantSessionKey === key);
   }
 
   private notifyActiveCountChange(sessionKey: string): void {
@@ -724,10 +734,21 @@ export class WatchBranchManager {
       ? clampWatchIntervalMs(input.initialDelaySec * 1000)
       : intervalMs;
 
+    const normalizedDeviceGrantSessionKey = typeof ctx.deviceGrantSessionKey === 'string' && ctx.deviceGrantSessionKey.trim()
+      ? normalizeBoundedText(ctx.deviceGrantSessionKey, 256)
+      : undefined;
+
     const existing = this.store.get(branchId);
     if (existing) {
       if (existing.sessionKey !== ctx.sessionKey) {
         return { ok: false, code: 'FORBIDDEN', error: `分支 ${branchId} 不属于当前会话` };
+      }
+      if (existing.deviceGrantSessionKey && existing.deviceGrantSessionKey !== normalizedDeviceGrantSessionKey) {
+        return {
+          ok: false,
+          code: 'FORBIDDEN',
+          error: `分支 ${branchId} 绑定于其他成员的设备授权会话，请使用新的 branch_id 创建独立分支`,
+        };
       }
       if (existing.status !== 'active') {
         return {
@@ -865,6 +886,7 @@ export class WatchBranchManager {
       configVersion: 1,
       branchId,
       sessionKey: ctx.sessionKey,
+      ...(normalizedDeviceGrantSessionKey ? { deviceGrantSessionKey: normalizedDeviceGrantSessionKey } : {}),
       topic: ctx.topic,
       workingDirectory: ctx.workingDirectory,
       goal,
@@ -1677,6 +1699,7 @@ export class WatchBranchManager {
           branch_id: record.branchId,
           urgency: pending.urgency,
           target_status: pending.targetStatus,
+          ...(record.deviceGrantSessionKey ? { device_grant_session_key: record.deviceGrantSessionKey } : {}),
         },
       });
     } catch (enqueueErr: any) {

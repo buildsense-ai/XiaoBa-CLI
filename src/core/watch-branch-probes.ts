@@ -30,6 +30,7 @@ export interface WatchBranchProbeConfigV1 {
 export interface WatchBranchProbeExecutionRequest {
   branchId: string;
   sessionKey: string;
+  deviceGrantSessionKey?: string;
   probe: WatchBranchProbeTemplate;
   command: string;
   params: Record<string, string>;
@@ -124,9 +125,16 @@ function normalizeProbeTemplate(raw: unknown): WatchBranchProbeTemplate | null {
     return null;
   }
 
-  const rawParams = obj.parameters && typeof obj.parameters === 'object' && !Array.isArray(obj.parameters)
-    ? (obj.parameters as Record<string, unknown>)
-    : {};
+  if (obj.timeoutSec !== undefined && (typeof obj.timeoutSec !== 'number' || !Number.isFinite(obj.timeoutSec))) {
+    return null;
+  }
+  if (obj.maxOutputBytes !== undefined && (typeof obj.maxOutputBytes !== 'number' || !Number.isFinite(obj.maxOutputBytes))) {
+    return null;
+  }
+  if (obj.parameters !== undefined && (!obj.parameters || typeof obj.parameters !== 'object' || Array.isArray(obj.parameters))) {
+    return null;
+  }
+  const rawParams = obj.parameters ? (obj.parameters as Record<string, unknown>) : {};
   const paramEntries = Object.entries(rawParams);
   if (paramEntries.length > MAX_PARAMS_PER_PROBE) {
     return null;
@@ -137,11 +145,21 @@ function normalizeProbeTemplate(raw: unknown): WatchBranchProbeTemplate | null {
     if (!SAFE_PARAM_NAME_RE.test(paramName)) return null;
     if (!specRaw || typeof specRaw !== 'object' || Array.isArray(specRaw)) return null;
     const specObj = specRaw as Record<string, unknown>;
-    const pattern = typeof specObj.pattern === 'string' && specObj.pattern.trim()
-      ? specObj.pattern.trim()
-      : undefined;
-    if (pattern && !compileSafeRegex(pattern)) {
+    if (specObj.required !== undefined && typeof specObj.required !== 'boolean') {
       return null;
+    }
+    if (specObj.maxLength !== undefined && (typeof specObj.maxLength !== 'number' || !Number.isFinite(specObj.maxLength))) {
+      return null;
+    }
+    let pattern: string | undefined;
+    if (specObj.pattern !== undefined) {
+      if (typeof specObj.pattern !== 'string' || !specObj.pattern.trim()) {
+        return null;
+      }
+      pattern = specObj.pattern.trim();
+      if (!compileSafeRegex(pattern)) {
+        return null;
+      }
     }
     const specDescription = normalizeBoundedText(specObj.description, 200);
     parameters[paramName] = {

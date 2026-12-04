@@ -2208,6 +2208,13 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
         parameters: { x: { required: true, pattern: '(a+)+$' } },
         commandTemplate: 'echo {{x}}',
       },
+      {
+        id: 'invalid_pattern_type',
+        description: 'Non-string pattern must fail closed instead of relaxing validation',
+        execution: 'local',
+        parameters: { x: { required: true, pattern: ['^[0-9]+$'] } },
+        commandTemplate: 'echo {{x}}',
+      },
     ],
   }), 'utf-8');
 
@@ -2359,9 +2366,12 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
   await mgr.destroy(1000);
 });
 
-test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_branch wakeup (isolation + /clear revocation)', async (t) => {
+test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_branch wakeup (group isolation, /stop race, revocation, zero-branch renewal fence & local timeout)', async (t) => {
   const dir = makeTempDir('xiaoba-wb-cats-dev-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const { getDeviceAuthorizationSessionKey } = await import('../src/core/device-grants');
+  const { DeviceGrantRenewalError } = await import('../src/core/device-grant-lease');
 
   const bot = Object.create(CatsCompanyBot.prototype) as any;
   bot.botUid = 'usr1532';
@@ -2385,15 +2395,24 @@ test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_b
   bot.subAgentEventRoutes = new Map();
   bot.subAgentCompletionBatches = new Map();
   bot.activeConversationTasks = new Map();
+
   const rpcCalls: Array<any> = [];
+  let rpcBehavior: (req: any) => Promise<any> = async (req: any) => {
+    rpcCalls.push(req);
+    return { result: { ok: true, content: 'jobnumber 62280\nexit_status 0' } };
+  };
+  let renewCalls = 0;
+  let renewBehavior: (grant: any) => Promise<any> = async (grant: any) => {
+    renewCalls += 1;
+    return { ...grant, grantId: `${grant.grantId}-r${renewCalls}`, expiresAt: grant.expiresAt + 300_000 };
+  };
   bot.bot = {
     disconnect: () => {},
     supportsThinToolRpc: true,
-    supportsDeviceGrantRenewal: false,
-    sendThinToolRpcRequest: async (req: any) => {
-      rpcCalls.push(req);
-      return { result: { ok: true, content: 'jobnumber 62280\nexit_status 0' } };
-    },
+    supportsDeviceGrantRenewal: true,
+    supportsRemoteShellTimeout: true,
+    sendThinToolRpcRequest: (req: any) => rpcBehavior(req),
+    renewDeviceGrant: (grant: any) => renewBehavior(grant),
   };
   bot.stopDeviceRegistrationRefresh = () => {};
   bot.waitForActiveHandlersToQuiesce = async () => {};
@@ -2405,7 +2424,7 @@ test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_b
   const sessionKey = 'cc_group:grp_dev';
   const topic = 'grp_dev';
   const now = Date.now();
-  const executionScope: import('../src/types/session-identity').ExecutionScope = {
+  const makeScope = (actorUserId: string): import('../src/types/session-identity').ExecutionScope => ({
     source: 'catscompany',
     channelSource: 'catscompany',
     isTrusted: true,
@@ -2414,35 +2433,47 @@ test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_b
     sessionKey,
     topicId: topic,
     topicType: 'group',
-    actorUserId: 'usr_david',
+    actorUserId,
     agentId: 'usr1532',
-  };
-  const { getDeviceAuthorizationSessionKey } = await import('../src/core/device-grants');
-  const grant: import('../src/types/session-identity').ScopedDeviceGrant = {
-    grantId: 'grant-1',
+  });
+  const makeGrant = (
+    scope: import('../src/types/session-identity').ExecutionScope,
+    grantId: string,
+    deviceId: string,
+    expiresAt: number,
+  ): import('../src/types/session-identity').ScopedDeviceGrant => ({
+    grantId,
     kind: 'device_rpc',
     source: 'catscompany',
     status: 'active',
     identityTrust: 'server_canonical',
     identitySource: 'server_metadata',
-    deviceId: 'device_b1b81eb27fce',
-    deviceDisplayName: 'PC-20250808YJEP',
-    ownerUserId: 'usr_david',
-    sessionKey: getDeviceAuthorizationSessionKey(executionScope),
+    deviceId,
+    deviceDisplayName: deviceId,
+    ownerUserId: scope.actorUserId,
+    sessionKey: getDeviceAuthorizationSessionKey(scope),
     topicId: topic,
     topicType: 'group',
-    actorUserId: 'usr_david',
+    actorUserId: scope.actorUserId,
     agentId: 'usr1532',
     targetScope: 'default_device',
     operations: ['execute_shell', 'read_file'],
     createdAt: now - 1000,
-    expiresAt: now + 600_000,
-  };
+    expiresAt,
+  });
 
-  // Capture trusted session device context
+  const davidScope = makeScope('usr_david');
+  const davidGrantKey = getDeviceAuthorizationSessionKey(davidScope);
+  const davidGrant = makeGrant(davidScope, 'grant-david-1', 'device_b1b81eb27fce', now + 600_000);
+
+  const aliceScope = makeScope('usr_alice');
+  const aliceGrantKey = getDeviceAuthorizationSessionKey(aliceScope);
+  const aliceGrant = makeGrant(aliceScope, 'grant-alice-1', 'device_alice_pc', now + 600_000);
+
+  // David starts a Watch Branch pinned to David's actor grant session key.
   bot.recordSessionWatchDeviceContext(sessionKey, topic, {
-    executionScope,
-    deviceGrants: [grant],
+    executionScope: davidScope,
+    deviceGrants: [davidGrant],
     deviceSelection: {
       actorUserId: 'usr_david',
       selectedDeviceId: 'device_b1b81eb27fce',
@@ -2450,8 +2481,32 @@ test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_b
       revision: '',
     },
   });
+  const startDavid = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: davidGrantKey },
+    { branchId: 'wb-david', goal: 'Monitor David SGE job', intervalSec: 60 },
+  );
+  assert.equal(startDavid.ok, true);
+  assert.equal(startDavid.record.deviceGrantSessionKey, davidGrantKey);
 
-  // 1. Same-session session_device probe succeeds and pins strictly to device_b1b81eb27fce
+  // [P0-1] Alice speaks in the SAME group with Alice's own device grant; David's branch MUST remain pinned to David's device!
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: aliceScope,
+    deviceGrants: [aliceGrant],
+    deviceSelection: {
+      actorUserId: 'usr_alice',
+      selectedDeviceId: 'device_alice_pc',
+      selectedOwnerUserId: 'usr_alice',
+      revision: '',
+    },
+  });
+  // Alice cannot hijack/update David's device-bound branch.
+  const aliceHijack = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: aliceGrantKey },
+    { branchId: 'wb-david', goal: 'Hijacked goal' },
+  );
+  assert.equal(aliceHijack.ok, false);
+  assert.equal(aliceHijack.code, 'FORBIDDEN');
+
   const probeTemplate: import('../src/core/watch-branch-probes').WatchBranchProbeTemplate = {
     id: 'sge_job_status',
     description: 'test',
@@ -2461,24 +2516,40 @@ test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_b
     parameters: { job_id: { required: true, pattern: '^[0-9]+$', maxLength: 12 } },
     commandTemplate: 'qacct -j {{job_id}}',
   };
+
+  // David's probe still uses David's device, NEVER Alice's.
   const probeOk = await bot.executeWatchBranchProbe({
-    branchId: 'wb-1',
+    branchId: 'wb-david',
     sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
     probe: probeTemplate,
     command: 'qacct -j 62280',
     params: { job_id: '62280' },
     timeoutMs: 30_000,
   });
   assert.equal(probeOk.ok, true);
-  assert.ok(probeOk.output.includes('exit_status 0'));
   assert.equal(rpcCalls.length, 1);
   assert.equal(rpcCalls[0].target_device_id, 'device_b1b81eb27fce');
-  assert.equal(rpcCalls[0].grant_id, 'grant-1');
+  assert.equal(rpcCalls[0].grant_id, 'grant-david-1');
 
-  // 2. Cross-session probe MUST be denied (zero device leakage across sessions)
+  // Legacy branch without deviceGrantSessionKey fails closed on session_device probe & wakeup.
+  const legacyRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-legacy',
+    sessionKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(legacyRes.ok, false);
+  assert.equal(legacyRes.errorCode, 'DEVICE_UNAVAILABLE');
+  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, undefined, 'wb-legacy'), undefined);
+
+  // Cross-session probe MUST be denied.
   const crossRes = await bot.executeWatchBranchProbe({
     branchId: 'wb-other',
     sessionKey: 'cc_group:grp_other',
+    deviceGrantSessionKey: davidGrantKey,
     probe: probeTemplate,
     command: 'qacct -j 62280',
     params: { job_id: '62280' },
@@ -2487,26 +2558,134 @@ test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_b
   assert.equal(crossRes.ok, false);
   assert.equal(crossRes.errorCode, 'DEVICE_UNAVAILABLE');
 
-  // 3. Watch branch wakeup device context resolves for matching session/topic, rejects mismatched topic
-  const wakeupDev = await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic);
+  // [P1-4] Wakeup context returns non-renewing thinToolRpc (renewGrant === undefined) and resolves David's device only.
+  const wakeupDev = await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, davidGrantKey, 'wb-david');
   assert.ok(wakeupDev);
-  assert.equal(wakeupDev.deviceGrants.length, 1);
   assert.equal(wakeupDev.deviceGrants[0].deviceId, 'device_b1b81eb27fce');
-  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, 'grp_wrong'), undefined);
+  assert.equal(wakeupDev.thinToolRpc?.renewGrant, undefined, 'wakeup thinToolRpc must not expose renewGrant to ConversationRunner');
+  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, 'grp_wrong', davidGrantKey, 'wb-david'), undefined);
+  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, aliceGrantKey, 'wb-david'), undefined);
 
-  // 4. Revoking session wakeup bindings (/clear or /stop) MUST purge device context immediately
-  await bot.revokeSessionWakeupBindings(sessionKey, 'clear_session');
-  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic), undefined);
-  const afterClear = await bot.executeWatchBranchProbe({
-    branchId: 'wb-1',
+  // [P1-4] When the last active branch ends (0 active branches), renewal MUST NOT run even inside renewal window.
+  await bot.watchBranchManager.stopBranch(sessionKey, 'wb-david', 'done');
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [makeGrant(davidScope, 'grant-david-expiring', 'device_b1b81eb27fce', now + 60_000)],
+    deviceSelection: { actorUserId: 'usr_david', selectedDeviceId: 'device_b1b81eb27fce', selectedOwnerUserId: 'usr_david', revision: '' },
+  });
+  renewCalls = 0;
+  const terminalWakeupDev = await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, davidGrantKey);
+  assert.ok(terminalWakeupDev, 'still-unexpired grant remains usable for final wakeup');
+  assert.equal(renewCalls, 0, 'zero active branches must not trigger grant renewal');
+
+  // [P1-2] Transient offline error preserves grant; explicit device removal / denied renewal purges grant immediately.
+  const startDavid2 = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: davidGrantKey },
+    { branchId: 'wb-david-2', goal: 'Monitor David SGE job 2', intervalSec: 60 },
+  );
+  assert.equal(startDavid2.ok, true);
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [makeGrant(davidScope, 'grant-david-2', 'device_b1b81eb27fce', now + 600_000)],
+    deviceSelection: { actorUserId: 'usr_david', selectedDeviceId: 'device_b1b81eb27fce', selectedOwnerUserId: 'usr_david', revision: '' },
+  });
+  rpcBehavior = async () => ({ error: { code: 'device_offline', message: 'device_offline' } });
+  const offlineRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-david-2',
     sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
     probe: probeTemplate,
     command: 'qacct -j 62280',
     params: { job_id: '62280' },
     timeoutMs: 30_000,
   });
-  assert.equal(afterClear.ok, false);
-  assert.equal(afterClear.errorCode, 'DEVICE_UNAVAILABLE');
+  assert.equal(offlineRes.ok, false);
+  assert.ok(bot.sessionWatchDeviceContexts.has(davidGrantKey), 'transient offline must keep cached grant');
+
+  rpcBehavior = async () => ({ error: { code: 'device_not_found', message: 'device_removed' } });
+  const removedRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-david-2',
+    sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(removedRes.ok, false);
+  assert.equal(bot.sessionWatchDeviceContexts.has(davidGrantKey), false, 'explicit device removal must purge cached grant');
+
+  // Denied renewal also purges cached grant immediately.
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [makeGrant(davidScope, 'grant-david-denied', 'device_b1b81eb27fce', now + 60_000)],
+    deviceSelection: { actorUserId: 'usr_david', selectedDeviceId: 'device_b1b81eb27fce', selectedOwnerUserId: 'usr_david', revision: '' },
+  });
+  renewBehavior = async () => { throw new DeviceGrantRenewalError('denied'); };
+  const afterDeniedWakeup = await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, davidGrantKey, 'wb-david-2');
+  assert.equal(afterDeniedWakeup, undefined, 'denied renewal must purge grant instead of reusing stale entry');
+  assert.equal(bot.sessionWatchDeviceContexts.has(davidGrantKey), false);
+
+  // [P1-1] /stop during in-flight renewal MUST prevent probe RPC dispatch after renewal resolves.
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [makeGrant(davidScope, 'grant-david-race', 'device_b1b81eb27fce', now + 60_000)],
+    deviceSelection: { actorUserId: 'usr_david', selectedDeviceId: 'device_b1b81eb27fce', selectedOwnerUserId: 'usr_david', revision: '' },
+  });
+  let resolveSlowRenew!: (g: any) => void;
+  let renewStarted!: () => void;
+  const renewStartedPromise = new Promise<void>((r) => { renewStarted = r; });
+  renewBehavior = (grant: any) => new Promise((resolve) => {
+    renewStarted();
+    resolveSlowRenew = () => resolve({ ...grant, grantId: 'grant-david-race-r2', expiresAt: grant.expiresAt + 300_000 });
+  });
+  const rpcCallsBeforeRace = rpcCalls.length;
+  rpcBehavior = async (req: any) => {
+    rpcCalls.push(req);
+    return { result: { ok: true, content: 'should not happen' } };
+  };
+  const raceProbePromise = bot.executeWatchBranchProbe({
+    branchId: 'wb-david-2',
+    sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  await renewStartedPromise;
+  await bot.revokeSessionWakeupBindings(sessionKey, 'stop_task');
+  resolveSlowRenew(null);
+  const raceProbeRes = await raceProbePromise;
+  assert.equal(raceProbeRes.ok, false);
+  assert.equal(raceProbeRes.errorCode, 'PROBE_ABORTED');
+  assert.equal(rpcCalls.length, rpcCallsBeforeRace, 'must not dispatch RPC after /stop during renewal');
+
+  // [P1-3] Local probe timeout terminates grandchild process tree promptly without hanging on open pipes.
+  const localProbeTemplate: import('../src/core/watch-branch-probes').WatchBranchProbeTemplate = {
+    id: 'slow_local',
+    description: 'local timeout test',
+    execution: 'local',
+    timeoutSec: 5,
+    maxOutputBytes: 1024,
+    parameters: {},
+    commandTemplate: process.platform === 'win32'
+      ? 'Start-Sleep -Seconds 15'
+      : 'sh -c "sleep 15" & sleep 15',
+  };
+  const t0 = Date.now();
+  const localTimeoutRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-local',
+    sessionKey,
+    probe: localProbeTemplate,
+    command: localProbeTemplate.commandTemplate,
+    params: {},
+    timeoutMs: 350,
+  });
+  const elapsed = Date.now() - t0;
+  assert.equal(localTimeoutRes.ok, false);
+  assert.equal(localTimeoutRes.errorCode, 'PROBE_TIMEOUT');
+  assert.ok(elapsed < 4_000, `local probe timeout should settle promptly, took ${elapsed}ms`);
 });
 
 

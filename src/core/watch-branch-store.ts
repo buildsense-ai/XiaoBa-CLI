@@ -37,6 +37,8 @@ export interface WatchBranchRecord {
   configVersion: number;
   branchId: string;
   sessionKey: string;
+  /** Initiator's server-canonical device authorization session key (actor-scoped in group chats); never mutated across actors. */
+  deviceGrantSessionKey?: string;
   topic: string;
   workingDirectory: string;
   goal: string;
@@ -391,6 +393,9 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
       : 1,
     branchId,
     sessionKey,
+    ...(typeof obj.deviceGrantSessionKey === 'string' && obj.deviceGrantSessionKey.trim()
+      ? { deviceGrantSessionKey: normalizeBoundedText(obj.deviceGrantSessionKey, 256) }
+      : {}),
     topic,
     workingDirectory,
     goal,
