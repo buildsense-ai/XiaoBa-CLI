@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { ChatConfig, Message } from '../types';
 import { isCatsRelayApiBase } from '../utils/catsco-domains';
+import { Logger } from '../utils/logger';
 
 export interface CreditTaskSnapshot {
   taskId: string;
@@ -114,6 +115,7 @@ export class CreditTaskRuntime {
   private startPromise?: Promise<void>;
   private finishPromise?: Promise<void>;
   private children = 0;
+  private activeParents = 0;
   private parentCompleted = false;
   private revision = 0;
 
@@ -257,9 +259,41 @@ export class CreditTaskRuntime {
     this.startPromise = Promise.resolve();
   }
 
+  /**
+   * Acquires an active parent-turn lease on this task so a background child
+   * finishing mid-turn cannot transition the task to `completed` while a parent
+   * turn (including a queued or inherited-context runtime observation) is still
+   * running on the same root task.
+   *
+   * `resetCompleted` defaults to `false` (conservative): callers that own a new
+   * parent turn must explicitly pass `{ resetCompleted: true }`.
+   */
+  enterParentTurn(options?: { resetCompleted?: boolean }): () => void {
+    this.activeParents++;
+    if (options?.resetCompleted === true) {
+      this.parentCompleted = false;
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (this.activeParents > 0) {
+        this.activeParents--;
+      } else {
+        Logger.warning(`[CreditTaskRuntime] activeParents underflow on task ${this.snapshot.taskId}`);
+      }
+    };
+  }
+
+  async settleIfComplete(): Promise<void> {
+    if (this.parentCompleted && this.activeParents === 0 && this.children === 0) {
+      await this.finish();
+    }
+  }
+
   async complete(): Promise<void> {
     this.parentCompleted = true;
-    if (this.children === 0) await this.finish();
+    await this.settleIfComplete();
   }
 
   async child<T>(fn: () => Promise<T>): Promise<T> {
@@ -267,7 +301,7 @@ export class CreditTaskRuntime {
     try { return await this.run(fn); }
     finally {
       this.children--;
-      if (this.parentCompleted && this.children === 0) await this.finish();
+      await this.settleIfComplete();
     }
   }
 
