@@ -153,6 +153,51 @@ describe('machine resource rendering', () => {
     const lines = buildMachineResourceLines(snapshotOf({ swapTotalBytes: 0, swapFreeBytes: 0 }), [], NOW, () => undefined);
     assert.ok(!lines[0].includes('Swap'));
   });
+
+  test('isolates active command labels by sessionKey and aggregates other sessions without labels', () => {
+    registerActiveCommand({
+      pid: 4301,
+      label: '生成冷链航空主题版 · node image_gen.mjs',
+      startedAt: NOW - 37_000,
+      platform: 'linux',
+      sessionKey: 'cc_group:grp_8066',
+    });
+    registerActiveCommand({
+      pid: 4302,
+      label: '校验易拉宝 PSD · powershell',
+      startedAt: NOW - 15_000,
+      platform: 'linux',
+      sessionKey: 'cc_group:grp_7348',
+    });
+
+    const rssByPid = (pid: number) => (pid === 4301 ? 1.2 * GIB : 256 * 1024 ** 2);
+    const linesFor7348 = buildMachineResourceLines(
+      snapshotOf(),
+      listActiveCommands(),
+      NOW,
+      rssByPid,
+      { sessionKey: 'cc_group:grp_7348' },
+    );
+    const text7348 = linesFor7348.join('\n');
+    assert.ok(text7348.includes('当前会话正在运行 1 条命令'));
+    assert.ok(text7348.includes('校验易拉宝 PSD'));
+    assert.ok(!text7348.includes('冷链航空'), 'must never leak another session command label');
+    assert.ok(!text7348.includes('image_gen.mjs'), 'must never leak another session command args');
+    assert.ok(text7348.includes('同机另有 1 条其他会话命令在运行（合计 RSS 1.2G）'));
+
+    const linesForEmptySession = buildMachineResourceLines(
+      snapshotOf(),
+      listActiveCommands(),
+      NOW,
+      rssByPid,
+      { sessionKey: 'cc_group:grp_9999' },
+    );
+    const text9999 = linesForEmptySession.join('\n');
+    assert.ok(!text9999.includes('当前会话正在运行'));
+    assert.ok(!text9999.includes('冷链航空'));
+    assert.ok(!text9999.includes('易拉宝'));
+    assert.ok(text9999.includes('同机另有 2 条其他会话命令在运行'));
+  });
 });
 
 describe('command result resource note', () => {
@@ -208,6 +253,30 @@ describe('prompt rendering entry point', () => {
 
     process.env.XIAOBA_MACHINE_RESOURCES = 'off';
     assert.equal(renderMachineResourcesForPrompt(), undefined);
+  });
+
+  test('fails closed by hiding command labels when sessionKey is omitted or belongs to another session', () => {
+    setMachineResourceSnapshotForTest(snapshotOf());
+    registerActiveCommand({
+      pid: 4401,
+      label: '生成冷链航空主题版',
+      startedAt: NOW - 37_000,
+      platform: 'linux',
+      sessionKey: 'cc_group:grp_8066',
+    });
+
+    const unscoped = renderMachineResourcesForPrompt();
+    assert.ok(unscoped && unscoped.includes('同机另有 1 条其他会话命令在运行'));
+    assert.ok(!unscoped.includes('冷链航空'));
+
+    const otherSession = renderMachineResourcesForPrompt('cc_group:grp_7348');
+    assert.ok(otherSession && otherSession.includes('同机另有 1 条其他会话命令在运行'));
+    assert.ok(!otherSession.includes('冷链航空'));
+
+    const sameSession = renderMachineResourcesForPrompt('cc_group:grp_8066');
+    assert.ok(sameSession && sameSession.includes('当前会话正在运行 1 条命令'));
+    assert.ok(sameSession.includes('生成冷链航空主题版'));
+    assert.ok(!sameSession.includes('其他会话命令'));
   });
 });
 

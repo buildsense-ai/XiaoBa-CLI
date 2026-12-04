@@ -238,9 +238,13 @@ export class SubAgentSession {
 
     // 1. 构建独立的 system prompt
     const systemPrompt = await PromptManager.buildSystemPrompt();
-    // 与主运行路径同一门控：仅 CatsCompany 会话注入机器资源块（本地 CLI 不注入）。
+    // 与主运行路径同一门控：仅 CatsCompany 会话注入机器资源块（本地 CLI 不注入），
+    // 并传入父会话作用域 key 以防暴露其他会话正在运行的命令标签。
+    const resourceScopeKey = this.options.delegatedToolContext?.executionScope?.sessionKey?.trim()
+      || this.options.delegatedToolContext?.sessionId?.trim()
+      || `subagent:${this.id}`;
     const machineResources = this.options.delegatedToolContext?.executionScope?.source === 'catscompany'
-      ? renderMachineResourcesForPrompt()
+      ? renderMachineResourcesForPrompt(resourceScopeKey)
       : undefined;
     this.messages.push({
       role: 'system',

@@ -69,11 +69,13 @@ export interface ExecutionContextSnapshot {
 
 export function buildRuntimeContextMessage(params: BuildRuntimeContextParams): Message | null {
   if (!shouldInjectRuntimeContext(params)) return null;
+  const resourceScopeKey = params.executionScope?.sessionKey?.trim() || params.sessionKey?.trim() || undefined;
   const content = buildRuntimeContextText(
     params.targetRoutes,
     findCatsCoAttachmentCacheSessionRoot(params.sessionKey),
     params.groupRoster,
     params.deviceSelection,
+    resourceScopeKey,
   );
   if (!content) return null;
   return { role: 'system', content };
@@ -92,6 +94,7 @@ export function buildRuntimeContextText(
   attachmentDirectory?: string,
   groupRoster?: GroupRosterEntry[],
   selection?: ScopedDeviceSelection,
+  sessionKey?: string,
 ): string {
   const routes = targetRoutes?.routes || [];
   const unassigned = !selection || (selection.status === 'needs_selection' && !selection.selectedDeviceId);
@@ -115,7 +118,7 @@ export function buildRuntimeContextText(
     }
     lines.push('');
   }
-  const machineResources = renderMachineResourcesForPrompt();
+  const machineResources = renderMachineResourcesForPrompt(sessionKey);
   if (machineResources) {
     lines.push(machineResources);
     lines.push('');

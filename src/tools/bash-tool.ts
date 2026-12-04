@@ -264,10 +264,11 @@ export class ShellTool implements Tool {
       env: commandEnvironment,
     };
     const wrapped = trustedSkillScript ? undefined : this.wrapCommandWithDirectoryProbe(command);
+    const activeCommandSessionKey = context.executionScope?.sessionKey?.trim() || context.sessionId?.trim() || undefined;
 
     try {
       const shellOutput = trustedSkillScript?.steps
-        ? await this.executeTrustedArtifactPlan(trustedSkillScript, context, scopedRuntimeEnvironment, timeout, description)
+        ? await this.executeTrustedArtifactPlan(trustedSkillScript, context, scopedRuntimeEnvironment, timeout, description, activeCommandSessionKey)
         : trustedSkillScript ? await this.executeTrustedSkillScript(
           trustedSkillScript.args,
           trustedSkillScript.workingDirectory || executionDirectory.directory,
@@ -275,6 +276,7 @@ export class ShellTool implements Tool {
           timeout,
           context.abortSignal,
           description,
+          activeCommandSessionKey,
         )
         : await this.executeWrappedCommand(
           wrapped!,
@@ -283,6 +285,7 @@ export class ShellTool implements Tool {
           timeout,
           context.abortSignal,
           description,
+          activeCommandSessionKey,
         );
       const { stdout, stderr } = shellOutput;
 
@@ -414,6 +417,7 @@ export class ShellTool implements Tool {
     environment: ReturnType<typeof resolveRuntimeEnvironment>,
     timeout: number,
     label?: string,
+    sessionKey?: string,
   ): Promise<ShellOutput> {
     const deadline = Date.now() + timeout;
     let stdout = '';
@@ -436,7 +440,7 @@ export class ShellTool implements Tool {
       );
       try {
         const result = await this.executeTrustedSkillScript(step.args, step.workingDirectory,
-          { ...environment, env: scoped }, Math.max(1, deadline - Date.now()), context.abortSignal, label);
+          { ...environment, env: scoped }, Math.max(1, deadline - Date.now()), context.abortSignal, label, sessionKey);
         stdout += result.stdout;
         stderr += result.stderr;
         peakRssBytes = Math.max(peakRssBytes, result.peakRssBytes || 0);
@@ -460,6 +464,7 @@ export class ShellTool implements Tool {
     timeout: number,
     signal?: AbortSignal,
     label?: string,
+    sessionKey?: string,
   ): Promise<ShellOutput> {
     const executable = runtimeEnvironment.binaries.node.executable;
     if (!executable) {
@@ -477,6 +482,7 @@ export class ShellTool implements Tool {
       timeoutMs: timeout,
       signal,
       label: this.describeCommandLabel(label ? `${label} · ${args.join(' ')}` : args.join(' ')),
+      sessionKey,
     });
   }
 
@@ -580,8 +586,9 @@ export class ShellTool implements Tool {
     timeoutMs: number;
     signal?: AbortSignal;
     label: string;
+    sessionKey?: string;
   }): Promise<ShellOutput> {
-    const { file, args, cwd, env, timeoutMs, signal, label } = params;
+    const { file, args, cwd, env, timeoutMs, signal, label, sessionKey } = params;
 
     if (process.platform === 'win32') {
       return this.executeManagedWindowsCommand(params);
@@ -619,7 +626,7 @@ export class ShellTool implements Tool {
       let killEscalationTimer: NodeJS.Timeout | undefined;
 
       if (processGroupId) {
-        registerActiveCommand({ pid: processGroupId, label, startedAt, platform: process.platform });
+        registerActiveCommand({ pid: processGroupId, label, startedAt, platform: process.platform, sessionKey });
       }
 
       const sampleRss = () => {
@@ -814,8 +821,9 @@ export class ShellTool implements Tool {
     timeoutMs: number;
     signal?: AbortSignal;
     label: string;
+    sessionKey?: string;
   }): Promise<ShellOutput> {
-    const { file, args, cwd, env, timeoutMs, signal, label } = params;
+    const { file, args, cwd, env, timeoutMs, signal, label, sessionKey } = params;
     if (signal?.aborted) {
       return Promise.reject(new Error('Command aborted by user'));
     }
@@ -831,7 +839,7 @@ export class ShellTool implements Tool {
       });
       const pid = typeof child.pid === 'number' ? child.pid : undefined;
       if (pid) {
-        registerActiveCommand({ pid, label, startedAt: Date.now(), platform: process.platform });
+        registerActiveCommand({ pid, label, startedAt: Date.now(), platform: process.platform, sessionKey });
       }
 
       const stdoutChunks: Buffer[] = [];
@@ -979,6 +987,7 @@ export class ShellTool implements Tool {
     timeout: number,
     signal?: AbortSignal,
     label?: string,
+    sessionKey?: string,
   ): Promise<ShellOutput> {
     if (process.platform !== 'win32') {
       return this.executeManagedCommand({
@@ -988,18 +997,18 @@ export class ShellTool implements Tool {
         env,
         timeoutMs: timeout,
         signal,
-        // The label ends up in every session's runtime context on this machine:
-        // keep it single-line and bounded, and keep both the description and
-        // the actual command so other sessions can still tell what is running.
+        // Keep the label single-line and bounded for the owning session's
+        // runtime resource block.
         label: this.describeCommandLabel(label ? `${label} · ${wrapped.command}` : wrapped.command),
+        sessionKey,
       });
     }
 
     try {
-      return await this.executeWindowsPowerShellScript(wrapped, cwd, env, timeout, signal, label);
+      return await this.executeWindowsPowerShellScript(wrapped, cwd, env, timeout, signal, label, sessionKey);
     } catch (error) {
       if (!this.isPowerShellLaunchFailure(error)) throw error;
-      return this.executeWindowsCmdFallback(wrapped, cwd, env, timeout, label);
+      return this.executeWindowsCmdFallback(wrapped, cwd, env, timeout, label, sessionKey);
     }
   }
 
@@ -1010,6 +1019,7 @@ export class ShellTool implements Tool {
     timeout: number,
     signal?: AbortSignal,
     label?: string,
+    sessionKey?: string,
   ): Promise<ShellOutput> {
     const powershellScript = wrapped.powershellScript;
     if (!powershellScript) {
@@ -1041,6 +1051,7 @@ export class ShellTool implements Tool {
           label: this.describeCommandLabel(label ? `${label} · ${wrapped.command}` : wrapped.command),
           startedAt: Date.now(),
           platform: process.platform,
+          sessionKey,
         });
       }
 
@@ -1132,6 +1143,7 @@ export class ShellTool implements Tool {
     env: NodeJS.ProcessEnv,
     timeout: number,
     label?: string,
+    sessionKey?: string,
   ): Promise<ShellOutput> {
     const cmdScript = wrapped.cmdScript;
     if (!cmdScript) {
@@ -1153,6 +1165,7 @@ export class ShellTool implements Tool {
           label: this.describeCommandLabel(label ? `${label} · ${wrapped.command}` : wrapped.command),
           startedAt: Date.now(),
           platform: process.platform,
+          sessionKey,
         });
       }
 

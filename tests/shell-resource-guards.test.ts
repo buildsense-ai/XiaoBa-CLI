@@ -152,6 +152,52 @@ describe('ShellTool resource guards', () => {
     assert.equal(secondResult.ok, true);
   });
 
+  test('records the owning sessionKey on registered active commands (preferring executionScope.sessionKey)', async () => {
+    const tool = new ShellTool();
+    const command = process.platform === 'win32'
+      ? `& "${process.execPath}" -e "setTimeout(() => {}, 2500)"`
+      : `'${process.execPath}' -e "setTimeout(() => {}, 2500)"`;
+
+    const scopedPending = tool.execute({
+      command,
+      description: 'scoped-session-cmd',
+      timeout: 30_000,
+    }, {
+      ...context,
+      sessionId: 'subagent:sub-123',
+      executionScope: {
+        source: 'catscompany',
+        sessionKey: 'cc_group:grp_8066',
+        topicId: 'grp_8066',
+        topicType: 'group',
+        actorUserId: 'usr631',
+        identityTrust: 'server_canonical',
+        isTrusted: true,
+      },
+    });
+    const scopedEntry = await waitFor(() => listActiveCommands()[0], 6000);
+    assert.ok(scopedEntry, 'scoped command should register');
+    assert.equal(scopedEntry!.sessionKey, 'cc_group:grp_8066');
+    const scopedResult = await scopedPending;
+    assert.equal(scopedResult.ok, true);
+    assert.equal(listActiveCommands().length, 0);
+
+    const fallbackPending = tool.execute({
+      command,
+      description: 'session-id-fallback-cmd',
+      timeout: 30_000,
+    }, {
+      ...context,
+      sessionId: 'cc_group:grp_7348',
+    });
+    const fallbackEntry = await waitFor(() => listActiveCommands()[0], 6000);
+    assert.ok(fallbackEntry, 'fallback command should register');
+    assert.equal(fallbackEntry!.sessionKey, 'cc_group:grp_7348');
+    const fallbackResult = await fallbackPending;
+    assert.equal(fallbackResult.ok, true);
+    assert.equal(listActiveCommands().length, 0);
+  });
+
   test('watchdog never kills a recycled pgid (start-time guard)', LINUX_ONLY, async () => {
     const leader = spawn('sleep', ['654326'], { detached: true, stdio: 'ignore' });
     try {
