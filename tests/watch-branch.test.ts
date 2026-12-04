@@ -2114,8 +2114,8 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
 });
 
 test('SendFileTool includes attachment URL and Size when channel.sendFile returns metadata, and remains compatible with void', async () => {
-  const { SendFileTool } = await import('../src/tools/send-file-tool');
-  const { MessageSender } = await import('../src/catscompany/message-sender');
+  const { SendFileTool } = require('../src/tools/send-file-tool') as typeof import('../src/tools/send-file-tool');
+  const { MessageSender } = require('../src/catscompany/message-sender') as typeof import('../src/catscompany/message-sender');
   const dir = makeTempDir('xiaoba-send-file-url-');
   const filePath = path.join(dir, 'submit.sh');
   fs.writeFileSync(filePath, '#!/bin/sh\necho ok\n', 'utf-8');
@@ -2176,7 +2176,7 @@ test('WatchBranchProbes: fail-closed config loader, anti-injection validator, se
   const {
     loadWatchBranchProbeConfig,
     validateAndRenderWatchBranchProbe,
-  } = await import('../src/core/watch-branch-probes');
+  } = require('../src/core/watch-branch-probes') as typeof import('../src/core/watch-branch-probes');
   const dir = makeTempDir('xiaoba-wb-probes-');
   const cfgPath = path.join(dir, 'probes.json');
   fs.writeFileSync(cfgPath, JSON.stringify({
@@ -2370,8 +2370,8 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
   const dir = makeTempDir('xiaoba-wb-cats-dev-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-  const { getDeviceAuthorizationSessionKey } = await import('../src/core/device-grants');
-  const { DeviceGrantRenewalError } = await import('../src/core/device-grant-lease');
+  const { getDeviceAuthorizationSessionKey } = require('../src/core/device-grants') as typeof import('../src/core/device-grants');
+  const { DeviceGrantRenewalError } = require('../src/core/device-grant-lease') as typeof import('../src/core/device-grant-lease');
 
   const bot = Object.create(CatsCompanyBot.prototype) as any;
   bot.botUid = 'usr1532';

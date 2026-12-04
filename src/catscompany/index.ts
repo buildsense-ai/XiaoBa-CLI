@@ -6169,8 +6169,11 @@ export class CatsCompanyBot {
             renewGrant: async (grant: ScopedDeviceGrant) => {
               try {
                 return await baseRenew(grant);
-              } catch (err) {
-                if (err instanceof DeviceGrantRenewalError && err.reason === 'denied') {
+              } catch (err: any) {
+                if (
+                  (err instanceof DeviceGrantRenewalError || err?.name === 'DeviceGrantRenewalError')
+                  && err?.reason === 'denied'
+                ) {
                   this.invalidateWatchDeviceGrant(grantSessionKey, grant.deviceId, grant.ownerUserId);
                 }
                 throw err;
