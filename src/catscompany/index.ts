@@ -39,6 +39,16 @@ import {
   type WatchBranchAutoStartRule,
 } from '../core/watch-branch-auto-start';
 import {
+  loadWatchBranchProbeConfig,
+  resolveEnvWatchBranchProbeConfig,
+  type WatchBranchProbeExecutionRequest,
+  type WatchBranchProbeExecutionResult,
+  type WatchBranchProbeTemplate,
+} from '../core/watch-branch-probes';
+import { DEVICE_GRANT_HEARTBEAT_MS, DeviceGrantLease } from '../core/device-grant-lease';
+import { getDeviceAuthorizationSessionKey, validateDeviceGrant } from '../core/device-grants';
+import { execFile } from 'child_process';
+import {
   clearInterruptedTurn as clearInterruptedTurnMarker,
   classifyShutdownReason,
   collectInterruptedTurns,
@@ -823,7 +833,19 @@ export class CatsCompanyBot {
   private readonly skillHubThinRpc: SkillHubThinRpcHandler;
   private readonly localControlConfig?: CatsCompanyConfig['localControl'];
   private readonly watchBranchAutoStartConfigPath?: string;
+  private readonly watchBranchProbeConfigPath?: string;
   private watchBranchAutoStartRules: WatchBranchAutoStartRule[] = [];
+  private watchBranchProbes: WatchBranchProbeTemplate[] = [];
+  private readonly sessionWatchDeviceContexts = new Map<string, {
+    topic: string;
+    executionScope: ExecutionScope;
+    deviceGrants: ScopedDeviceGrant[];
+    deviceSelection?: ScopedDeviceSelection;
+    targetRoutes?: TargetRoutes;
+    lease: DeviceGrantLease;
+    leaseTimer?: ReturnType<typeof setInterval>;
+    updatedAt: number;
+  }>();
   private wakeupStore?: WakeupStore;
   private wakeupDispatcher?: WakeupDispatcher;
   private localControlServer?: LocalControlServer;
@@ -834,6 +856,7 @@ export class CatsCompanyBot {
   constructor(config: CatsCompanyConfig) {
     this.localControlConfig = config.localControl;
     this.watchBranchAutoStartConfigPath = config.watchBranchAutoStartConfigPath;
+    this.watchBranchProbeConfigPath = config.watchBranchProbeConfigPath;
     this.botUid = String(config.botUid || '').trim() || null;
     const runtimeRole: CatsCompanyRuntimeRole = config.runtimeRole === 'desktop' ? 'desktop' : 'server';
     const deviceCapabilities = capabilitiesForCatsCompanyRuntimeRole(runtimeRole);
@@ -2059,8 +2082,9 @@ export class CatsCompanyBot {
           // 不带 reply_to 的话平台分不出归属，会当成过程记录丢掉。
           // 只取 replyTo —— 回合结束/还在干是**文字**的表态，附件不该替这一轮表态。
           const replyTo = this.replyOptionsFor(opts?.sessionKey)?.replyTo;
-          await this.sender.sendFile(topic, filePath, fileName, replyTo ? { replyTo } : undefined);
+          const result = await this.sender.sendFile(topic, filePath, fileName, replyTo ? { replyTo } : undefined);
           _hasOutbound = true;
+          return result;
         } catch (err: any) {
           Logger.warning(`文件发送失败 (sendFile): ${err.message}`);
           throw err;
@@ -2765,6 +2789,12 @@ export class CatsCompanyBot {
         // episode at all.
         activeTask.originatingSenderId = normalizeCatsUid(msg.senderId);
         activeTask.dispatchedAsTool = msg.envelope?.dispatchedAsTool === true;
+        this.recordSessionWatchDeviceContext(key, msg.topic, {
+          executionScope: msg.executionScope,
+          deviceGrants: msg.deviceGrants,
+          deviceSelection: msg.deviceSelection,
+          targetRoutes: msg.targetRoutes,
+        });
         await this.maybeAutoStartWatchBranches({
           sessionKey: key,
           topic: msg.topic,
@@ -5420,6 +5450,12 @@ export class CatsCompanyBot {
           task.originatingSenderId = normalizeCatsUid(msg.senderId);
           task.dispatchedAsTool = msg.dispatchedAsTool === true;
           Logger.info(`[${sessionKey}] 队列任务已启动: run=${task.runID}, queueWaitMs=${Date.now() - msg.receivedAt}`);
+          this.recordSessionWatchDeviceContext(sessionKey, msg.topic, {
+            executionScope: msg.executionScope,
+            deviceGrants: msg.deviceGrants,
+            deviceSelection: msg.deviceSelection,
+            targetRoutes: msg.targetRoutes,
+          });
           await this.maybeAutoStartWatchBranches({
             sessionKey,
             topic: msg.topic,
@@ -5779,6 +5815,7 @@ export class CatsCompanyBot {
     reason: WakeupRevokeReason,
   ): Promise<boolean> {
     let ok = true;
+    this.clearSessionWatchDeviceContext(sessionKey);
     if (this.watchBranchManager) {
       try {
         await this.watchBranchManager.stopAllForSession(
@@ -5957,6 +5994,12 @@ export class CatsCompanyBot {
       const branchStore = new WatchBranchStore({
         ...(options?.storeFilePath ? { filePath: options.storeFilePath } : {}),
       });
+      this.watchBranchProbes = this.watchBranchProbeConfigPath
+        ? loadWatchBranchProbeConfig(this.watchBranchProbeConfigPath)
+        : resolveEnvWatchBranchProbeConfig();
+      if (this.watchBranchProbes.length > 0) {
+        Logger.info(`[CatsCompany] 已加载 ${this.watchBranchProbes.length} 条 Watch Branch 受控只读探针模板`);
+      }
       this.watchBranchManager = new WatchBranchManager({
         store: branchStore,
         wakeupBridge: this.createWatchBranchWakeupBridge(),
@@ -5970,6 +6013,13 @@ export class CatsCompanyBot {
         isOperational: () => !this.shuttingDown && this.connectorReady,
         validateRoute: ({ sessionKey, topic }) => validateCatsCoWakeupRoute(sessionKey, topic, this.botUid),
         getParentSessionStatus: (sessionKey) => this.getLocalControlSessionStatus(sessionKey),
+        probes: this.watchBranchProbes,
+        probeExecutor: this.watchBranchProbes.length > 0
+          ? (req) => this.executeWatchBranchProbe(req)
+          : undefined,
+        onActiveCountChange: (sessionKey, activeCount) => {
+          this.syncSessionWatchDeviceLeaseTimer(sessionKey, activeCount);
+        },
       });
       this.watchBranchAutoStartRules = this.watchBranchAutoStartConfigPath
         ? loadWatchBranchAutoStartConfig(this.watchBranchAutoStartConfigPath)
@@ -5981,6 +6031,335 @@ export class CatsCompanyBot {
       Logger.warning(`[CatsCompany] 初始化 WatchBranchManager 失败，已降级关闭长周期巡检分支: ${error?.message || error}`);
       this.watchBranchManager = undefined;
       this.watchBranchAutoStartRules = [];
+      this.watchBranchProbes = [];
+    }
+  }
+
+  private getSessionWatchDeviceContexts(): Map<string, {
+    topic: string;
+    executionScope: ExecutionScope;
+    deviceGrants: ScopedDeviceGrant[];
+    deviceSelection?: ScopedDeviceSelection;
+    targetRoutes?: TargetRoutes;
+    lease: DeviceGrantLease;
+    leaseTimer?: ReturnType<typeof setInterval>;
+    updatedAt: number;
+  }> {
+    if (!this.sessionWatchDeviceContexts) {
+      (this as any).sessionWatchDeviceContexts = new Map();
+    }
+    return this.sessionWatchDeviceContexts;
+  }
+
+  private clearSessionWatchDeviceContext(sessionKey: string): void {
+    const map = this.sessionWatchDeviceContexts;
+    if (!map) return;
+    const existing = map.get(sessionKey);
+    if (!existing) return;
+    existing.lease.stop();
+    if (existing.leaseTimer) {
+      clearInterval(existing.leaseTimer);
+      existing.leaseTimer = undefined;
+    }
+    map.delete(sessionKey);
+  }
+
+  private clearAllSessionWatchDeviceContexts(): void {
+    const map = this.sessionWatchDeviceContexts;
+    if (!map) return;
+    for (const key of [...map.keys()]) {
+      this.clearSessionWatchDeviceContext(key);
+    }
+  }
+
+  private syncSessionWatchDeviceLeaseTimer(sessionKey: string, activeCount?: number): void {
+    const entry = this.sessionWatchDeviceContexts?.get(sessionKey);
+    if (!entry) return;
+    const count = typeof activeCount === 'number'
+      ? activeCount
+      : (this.watchBranchManager?.hasActiveBranchesForSession(sessionKey) ? 1 : 0);
+    if (count > 0 && !this.shuttingDown) {
+      if (!entry.leaseTimer) {
+        const timer = setInterval(() => {
+          if (this.shuttingDown || !this.watchBranchManager?.hasActiveBranchesForSession(sessionKey)) {
+            this.syncSessionWatchDeviceLeaseTimer(sessionKey, 0);
+            return;
+          }
+          void entry.lease.refresh().catch(() => {});
+        }, DEVICE_GRANT_HEARTBEAT_MS);
+        timer.unref?.();
+        entry.leaseTimer = timer;
+      }
+    } else if (entry.leaseTimer) {
+      clearInterval(entry.leaseTimer);
+      entry.leaseTimer = undefined;
+    }
+  }
+
+  private recordSessionWatchDeviceContext(
+    sessionKey: string,
+    topic: string,
+    input: {
+      executionScope?: ExecutionScope;
+      deviceGrants?: ScopedDeviceGrant[];
+      deviceSelection?: ScopedDeviceSelection;
+      targetRoutes?: TargetRoutes;
+    },
+  ): void {
+    const scope = input.executionScope;
+    if (
+      !scope
+      || !scope.isTrusted
+      || scope.identityTrust !== 'server_canonical'
+      || scope.source !== 'catscompany'
+      || scope.sessionKey !== sessionKey
+      || scope.topicId !== topic
+    ) {
+      return;
+    }
+    const expectedGrantSessionKey = getDeviceAuthorizationSessionKey(scope);
+    const validGrants = (input.deviceGrants || [])
+      .filter(g => g && g.status === 'active' && g.identityTrust === 'server_canonical' && g.sessionKey === expectedGrantSessionKey && g.topicId === topic)
+      .map(g => ({ ...g, operations: [...g.operations] }));
+    if (validGrants.length === 0) {
+      this.clearSessionWatchDeviceContext(sessionKey);
+      return;
+    }
+
+    this.clearSessionWatchDeviceContext(sessionKey);
+    const map = this.getSessionWatchDeviceContexts();
+    // Bound in-memory session grant map to avoid unbounded growth on multi-tenant bots.
+    if (map.size >= 64) {
+      let oldestKey: string | undefined;
+      let oldestTs = Number.POSITIVE_INFINITY;
+      for (const [k, v] of map.entries()) {
+        if (this.watchBranchManager?.hasActiveBranchesForSession(k)) continue;
+        if (v.updatedAt < oldestTs) {
+          oldestTs = v.updatedAt;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey) {
+        this.clearSessionWatchDeviceContext(oldestKey);
+      }
+    }
+
+    const entry = {
+      topic,
+      executionScope: scope,
+      deviceGrants: validGrants,
+      deviceSelection: input.deviceSelection,
+      targetRoutes: input.targetRoutes,
+      lease: null as unknown as DeviceGrantLease,
+      leaseTimer: undefined as ReturnType<typeof setInterval> | undefined,
+      updatedAt: Date.now(),
+    };
+    entry.lease = new DeviceGrantLease(
+      () => ({
+        surface: 'catscompany',
+        executionScope: entry.executionScope,
+        deviceGrants: entry.deviceGrants,
+        deviceSelection: entry.deviceSelection,
+        thinToolRpc: this.maybeBuildThinToolRpcTransport(),
+      }),
+      () => !this.shuttingDown && this.connectorReady && Boolean(this.watchBranchManager?.hasActiveBranchesForSession(sessionKey)),
+    );
+    map.set(sessionKey, entry);
+    this.syncSessionWatchDeviceLeaseTimer(sessionKey);
+  }
+
+  private async resolveWakeupDeviceContextForWatchBranch(
+    sessionKey: string,
+    topic: string,
+  ): Promise<{
+    executionScope: ExecutionScope;
+    deviceGrants: ScopedDeviceGrant[];
+    deviceSelection?: ScopedDeviceSelection;
+    targetRoutes?: TargetRoutes;
+    deviceRpc: DeviceRpcTransport;
+    thinToolRpc?: ThinToolRpcTransport;
+  } | undefined> {
+    const entry = this.sessionWatchDeviceContexts?.get(sessionKey);
+    if (
+      !entry
+      || entry.topic !== topic
+      || entry.executionScope.sessionKey !== sessionKey
+      || entry.executionScope.topicId !== topic
+      || !entry.executionScope.isTrusted
+      || entry.executionScope.identityTrust !== 'server_canonical'
+    ) {
+      return undefined;
+    }
+    try {
+      await entry.lease.refresh();
+    } catch {
+      // Best-effort refresh; expired grants are filtered out below.
+    }
+    const now = Date.now();
+    const activeGrants = entry.deviceGrants.filter(
+      g => g.status === 'active' && g.identityTrust === 'server_canonical' && Number.isFinite(g.expiresAt) && g.expiresAt > now,
+    );
+    if (activeGrants.length === 0) {
+      return undefined;
+    }
+    return {
+      executionScope: entry.executionScope,
+      deviceGrants: activeGrants,
+      ...(entry.deviceSelection ? { deviceSelection: entry.deviceSelection } : {}),
+      ...(entry.targetRoutes ? { targetRoutes: entry.targetRoutes } : {}),
+      deviceRpc: this.buildDeviceRpcTransport(),
+      thinToolRpc: this.maybeBuildThinToolRpcTransport(),
+    };
+  }
+
+  private async executeWatchBranchProbe(
+    req: WatchBranchProbeExecutionRequest,
+  ): Promise<WatchBranchProbeExecutionResult> {
+    if (this.shuttingDown || !this.connectorReady) {
+      return { ok: false, errorCode: 'RUNTIME_NOT_READY', output: '当前运行体正在关闭或未连接，无法执行探针。' };
+    }
+    if (req.probe.execution === 'local') {
+      return new Promise<WatchBranchProbeExecutionResult>((resolve) => {
+        const isWin = process.platform === 'win32';
+        const bin = isWin ? 'powershell.exe' : '/bin/sh';
+        const args = isWin
+          ? ['-NoProfile', '-NonInteractive', '-Command', req.command]
+          : ['-c', req.command];
+        const child = execFile(bin, args, {
+          timeout: req.timeoutMs,
+          maxBuffer: 128 * 1024,
+          killSignal: 'SIGTERM',
+        }, (error, stdout, stderr) => {
+          const combined = [stdout, stderr].filter(Boolean).join('\n').trim();
+          if (error) {
+            resolve({
+              ok: false,
+              errorCode: (error as any).killed ? 'PROBE_TIMEOUT' : 'PROBE_EXECUTION_FAILED',
+              output: combined || error.message || 'Local probe failed',
+            });
+            return;
+          }
+          resolve({ ok: true, output: combined });
+        });
+        if (req.signal) {
+          const onAbort = () => {
+            try { child.kill('SIGTERM'); } catch {}
+          };
+          if (req.signal.aborted) onAbort();
+          else req.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+    }
+
+    // session_device execution: strictly bound to the owning session's server-canonical authorized device.
+    const entry = this.sessionWatchDeviceContexts?.get(req.sessionKey);
+    if (!entry || entry.executionScope.sessionKey !== req.sessionKey) {
+      return {
+        ok: false,
+        errorCode: 'DEVICE_UNAVAILABLE',
+        output: '当前会话未绑定已授权的远程设备，无法执行 session_device 探针。',
+      };
+    }
+    try {
+      await entry.lease.refresh();
+    } catch {
+      // Continue to explicit grant validation below.
+    }
+    const shellGrants = entry.deviceGrants.filter(
+      g => g.status === 'active'
+        && g.identityTrust === 'server_canonical'
+        && g.operations.includes('execute_shell'),
+    );
+    let selectedGrant: ScopedDeviceGrant | undefined;
+    const selectedDeviceId = entry.deviceSelection?.selectedDeviceId;
+    const selectedOwnerId = entry.deviceSelection?.selectedOwnerUserId || entry.deviceSelection?.actorUserId;
+    if (selectedDeviceId) {
+      selectedGrant = shellGrants.find(
+        g => g.deviceId === selectedDeviceId && (!selectedOwnerId || g.ownerUserId === selectedOwnerId),
+      ) || shellGrants.find(g => g.deviceId === selectedDeviceId);
+    } else if (shellGrants.length > 0) {
+      const first = shellGrants[0];
+      const uniqueTarget = shellGrants.every(
+        g => g.deviceId === first.deviceId && g.ownerUserId === first.ownerUserId,
+      );
+      if (!uniqueTarget) {
+        return {
+          ok: false,
+          errorCode: 'DEVICE_AMBIGUOUS',
+          output: '当前会话存在多个远程设备且未指定默认设备，拒绝模糊路由探针。',
+        };
+      }
+      selectedGrant = first;
+    }
+    if (!selectedGrant) {
+      return {
+        ok: false,
+        errorCode: 'DEVICE_UNAVAILABLE',
+        output: '当前会话缺少支持只读探针执行的有效远程设备授权。',
+      };
+    }
+
+    const now = Date.now();
+    const validation = validateDeviceGrant(
+      {
+        executionScope: entry.executionScope,
+      },
+      selectedGrant,
+      { deviceId: selectedGrant.deviceId, operation: 'execute_shell', now },
+    );
+    if (!validation.ok) {
+      return {
+        ok: false,
+        errorCode: selectedGrant.expiresAt <= now ? 'DEVICE_GRANT_EXPIRED' : 'PERMISSION_DENIED',
+        output: validation.message || '当前会话设备授权已失效或过期，需要用户在会话中重新授权。',
+      };
+    }
+
+    const thinToolRpc = this.maybeBuildThinToolRpcTransport();
+    if (!thinToolRpc) {
+      return {
+        ok: false,
+        errorCode: 'DEVICE_RPC_UNAVAILABLE',
+        output: '当前连接不支持 Thin Tool RPC，无法调用会话设备执行只读探针。',
+      };
+    }
+
+    const remainingMs = selectedGrant.expiresAt - now;
+    const rpcTimeoutMs = Math.min(req.timeoutMs + 10_000, Math.max(5_000, remainingMs));
+    try {
+      const result = await thinToolRpc.executeTool({
+        targetOwnerUserId: selectedGrant.ownerUserId,
+        targetScope: selectedGrant.targetScope,
+        grant: selectedGrant,
+        targetDeviceId: selectedGrant.deviceId,
+        toolName: 'execute_shell',
+        args: {
+          command: req.command,
+          description: `Watch Branch read-only probe: ${req.probe.id}`,
+          timeout: req.timeoutMs,
+        },
+        timeoutMs: rpcTimeoutMs,
+      });
+      if (!result.ok) {
+        return {
+          ok: false,
+          errorCode: result.errorCode || 'PROBE_EXECUTION_FAILED',
+          output: result.message || '远程设备探针执行失败。',
+        };
+      }
+      const outputText = typeof result.content === 'string'
+        ? result.content
+        : this.extractPlainTextForWatchAutoStart(result.content || []);
+      return {
+        ok: true,
+        output: outputText,
+      };
+    } catch (error: any) {
+      return {
+        ok: false,
+        errorCode: 'PROBE_EXECUTION_FAILED',
+        output: error?.message || String(error),
+      };
     }
   }
 
@@ -6309,6 +6688,9 @@ export class CatsCompanyBot {
           sessionKey,
           clearGeneration: startClearGen,
         });
+        const watchBranchDeviceContext = record.source === 'watch_branch'
+          ? await this.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic)
+          : undefined;
         const wakeupResult = await session.handleExternalWakeup(record.prompt, {
           source: record.source,
           wakeupRecordId: record.id,
@@ -6317,6 +6699,16 @@ export class CatsCompanyBot {
           localDeviceGrant: this.localDeviceGrant,
           currentUserApprovalInputs: null,
           watchBranchRuntime: this.buildWatchBranchToolRuntime(sessionKey, topic),
+          ...(watchBranchDeviceContext
+            ? {
+                executionScope: watchBranchDeviceContext.executionScope,
+                deviceGrants: watchBranchDeviceContext.deviceGrants,
+                ...(watchBranchDeviceContext.deviceSelection ? { deviceSelection: watchBranchDeviceContext.deviceSelection } : {}),
+                ...(watchBranchDeviceContext.targetRoutes ? { targetRoutes: watchBranchDeviceContext.targetRoutes } : {}),
+                deviceRpc: watchBranchDeviceContext.deviceRpc,
+                thinToolRpc: watchBranchDeviceContext.thinToolRpc,
+              }
+            : {}),
         });
 
         if (wakeupResult.status === 'deferred_busy' || wakeupResult.status === 'deferred_paused') {
@@ -6425,6 +6817,7 @@ export class CatsCompanyBot {
     this.shuttingDown = true;
     this.connectorReady = false;
     // 先停止长周期 Watch Branch、本地唤醒控制面与调度器，拒绝新外部唤醒进入后再排空在飞任务。
+    this.clearAllSessionWatchDeviceContexts();
     const watchBranchClosePromise = this.watchBranchManager?.destroy(2000).catch((error: any) => {
       Logger.warning(`关闭长周期 Watch Branch 管理器失败: ${error?.message || error}`);
     });

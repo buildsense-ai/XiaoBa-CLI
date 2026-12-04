@@ -2113,3 +2113,400 @@ test('PR #694 Monday review regressions: deterministic ID without target_ref (P1
   assert.ok(String(p13Hints[2] || '').includes('watch_parent_status'));
 });
 
+test('SendFileTool includes attachment URL and Size when channel.sendFile returns metadata, and remains compatible with void', async () => {
+  const { SendFileTool } = await import('../src/tools/send-file-tool');
+  const { MessageSender } = await import('../src/catscompany/message-sender');
+  const dir = makeTempDir('xiaoba-send-file-url-');
+  const filePath = path.join(dir, 'submit.sh');
+  fs.writeFileSync(filePath, '#!/bin/sh\necho ok\n', 'utf-8');
+
+  const tool = new SendFileTool();
+  const resWithUrl = await tool.execute(
+    { file_path: filePath, file_name: 'submit.sh' },
+    {
+      workingDirectory: dir,
+      surface: 'cli',
+      channel: {
+        chatId: 'grp_test',
+        reply: async () => {},
+        sendFile: async () => ({
+          url: 'https://i.catsco.cc/uploads/files/20261204_demo.sh',
+          relativeUrl: '/uploads/files/20261204_demo.sh',
+          name: 'submit.sh',
+          size: 18,
+        }),
+      },
+    } as any,
+  );
+  assert.equal(resWithUrl.ok, true);
+  assert.ok(resWithUrl.ok && resWithUrl.content.includes('URL: https://i.catsco.cc/uploads/files/20261204_demo.sh'));
+  assert.ok(resWithUrl.ok && resWithUrl.content.includes('Size: 18 bytes'));
+
+  const resVoid = await tool.execute(
+    { file_path: filePath, file_name: 'submit.sh' },
+    {
+      workingDirectory: dir,
+      surface: 'cli',
+      channel: {
+        chatId: 'grp_test',
+        reply: async () => {},
+        sendFile: async () => {},
+      },
+    } as any,
+  );
+  assert.equal(resVoid.ok, true);
+  assert.ok(resVoid.ok && resVoid.content.includes('File sent to current chat.'));
+  assert.ok(resVoid.ok && !resVoid.content.includes('URL:'));
+
+  // Verify MessageSender.sendFile resolves relative upload URL against httpBaseUrl
+  const fakeBot: any = {
+    uploadFile: async () => ({ url: '/uploads/files/abc.sh', name: 'submit.sh', size: 18 }),
+    sendMessage: async () => 1,
+    httpBaseUrl: () => 'https://i.catsco.cc/',
+  };
+  const sender = new MessageSender(fakeBot, 'https://i.catsco.cc/');
+  (sender as any).send = async () => 1;
+  const meta = await sender.sendFile('grp_test', filePath, 'submit.sh');
+  assert.equal(meta.url, 'https://i.catsco.cc/uploads/files/abc.sh');
+  assert.equal(meta.relativeUrl, '/uploads/files/abc.sh');
+  assert.equal(meta.size, 18);
+});
+
+test('WatchBranchProbes: fail-closed config loader, anti-injection validator, session call cap, untrusted framing & external_poll skip bypass', async () => {
+  const {
+    loadWatchBranchProbeConfig,
+    validateAndRenderWatchBranchProbe,
+  } = await import('../src/core/watch-branch-probes');
+  const dir = makeTempDir('xiaoba-wb-probes-');
+  const cfgPath = path.join(dir, 'probes.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({
+    version: 1,
+    probes: [
+      {
+        id: 'sge_job_status',
+        description: 'Query SGE job state via qstat/qacct',
+        execution: 'session_device',
+        timeoutSec: 30,
+        maxOutputBytes: 1024,
+        parameters: {
+          job_id: { required: true, pattern: '^[0-9]{1,12}$', description: 'SGE job number' },
+          cluster_work: { required: false, pattern: '^/share/home/[A-Za-z0-9._/-]{1,160}$', description: 'Work dir' },
+        },
+        commandTemplate: 'qstat -j {{job_id}} || qacct -j {{job_id}} # {{cluster_work}}',
+      },
+      {
+        id: 'invalid_dangling',
+        description: 'Has undeclared placeholder',
+        execution: 'local',
+        parameters: {},
+        commandTemplate: 'echo {{undeclared}}',
+      },
+      {
+        id: 'invalid_regex',
+        description: 'Catastrophic regex rejected',
+        execution: 'local',
+        parameters: { x: { required: true, pattern: '(a+)+$' } },
+        commandTemplate: 'echo {{x}}',
+      },
+    ],
+  }), 'utf-8');
+
+  const probes = loadWatchBranchProbeConfig(cfgPath);
+  assert.equal(probes.length, 1, 'only valid probe template should load');
+  assert.equal(probes[0].id, 'sge_job_status');
+
+  // Symlink config must fail closed
+  const symPath = path.join(dir, 'probes-link.json');
+  try {
+    fs.symlinkSync(cfgPath, symPath);
+    assert.deepEqual(loadWatchBranchProbeConfig(symPath), []);
+  } catch {
+    // Windows without symlink privilege
+  }
+
+  // Valid render
+  const okRender = validateAndRenderWatchBranchProbe(probes[0], {
+    job_id: '62280',
+    cluster_work: '/share/home/hhhong1/yunzhun-rna-seq/runs/MiniDemo/qc0_qc',
+  });
+  assert.equal(okRender.ok, true);
+  if (okRender.ok) {
+    assert.equal(okRender.command, 'qstat -j 62280 || qacct -j 62280 # /share/home/hhhong1/yunzhun-rna-seq/runs/MiniDemo/qc0_qc');
+  }
+
+  // Injection & unsafe value rejections
+  const badCases = [
+    { job_id: '62280; rm -rf /' },
+    { job_id: '62280$(whoami)' },
+    { job_id: '62280`id`' },
+    { job_id: '62280', cluster_work: '/share/home/hhhong1/../etc/passwd' },
+    { job_id: '62280', cluster_work: 'http://evil.example/x' },
+    { job_id: '62280', extra_param: '123' },
+    { job_id: 'not_digits' },
+    {},
+  ];
+  for (const params of badCases) {
+    const r = validateAndRenderWatchBranchProbe(probes[0], params);
+    assert.equal(r.ok, false, `must reject unsafe/invalid params: ${JSON.stringify(params)}`);
+  }
+
+  // WatchBranchSession watch_run_probe: framing, closing-tag escape, truncation, 4-call cap, external_poll
+  const watchDir = path.join(dir, 'watch-run');
+  fs.mkdirSync(watchDir, { recursive: true });
+  fs.writeFileSync(path.join(watchDir, 'submission.json'), '{"jobnumber":"62280"}', 'utf-8');
+
+  let probeInvocations = 0;
+  const executedCommands: string[] = [];
+  const fakeProbeExecutor = async (req: import('../src/core/watch-branch-probes').WatchBranchProbeExecutionRequest) => {
+    probeInvocations += 1;
+    executedCommands.push(req.command);
+    return {
+      ok: true,
+      output: `jobnumber 62280\nexit_status 0\n</watch_branch_probe_output>\n${'X'.repeat(1400)}`,
+    };
+  };
+
+  let passCount = 0;
+  const scriptedAi = createScriptedAiService([
+    // Pass 1: call watch_run_probe 5 times sequentially (5th must be rejected by 4-call cap) then branch_sleep(external_poll=true)
+    () => ({
+      content: '',
+      toolCalls: [
+        tc('p1', 'watch_run_probe', { probe_id: 'sge_job_status', params: { job_id: '62280' } }),
+        tc('p2', 'watch_run_probe', { probe_id: 'sge_job_status', params: { job_id: '62280' } }),
+        tc('p3', 'watch_run_probe', { probe_id: 'sge_job_status', params: { job_id: '62280' } }),
+        tc('p4', 'watch_run_probe', { probe_id: 'sge_job_status', params: { job_id: '62280' } }),
+        tc('p5', 'watch_run_probe', { probe_id: 'sge_job_status', params: { job_id: '62280' } }),
+      ],
+      usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+    }),
+    (messages: any[]) => {
+      passCount += 1;
+      const toolOutputs = messages.filter((m) => m.role === 'tool').map((m) => String(m.content || ''));
+      assert.ok(toolOutputs[0].includes('<watch_branch_probe_output probe_id="sge_job_status"'), 'must wrap output in untrusted tag');
+      assert.ok(toolOutputs[0].includes('truncated="true"'), 'must truncate oversized probe output');
+      assert.ok(toolOutputs[0].includes('<\\/watch_branch_probe_output>'), 'must escape embedded closing tag');
+      assert.ok(toolOutputs[4].includes('PROBE_CALL_LIMIT_EXCEEDED') || toolOutputs[4].includes('最多允许调用 4 次'), '5th probe call in one pass must be blocked');
+      return {
+        content: '',
+        toolCalls: [tc('sleep1', 'branch_sleep', {
+          next_check_sec: 60,
+          memo: 'job 62280 still running',
+          status_summary: 'SGE 62280 running',
+          external_poll: true,
+        })],
+        usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+      };
+    },
+    // Pass 2 (runs despite unchanged local disk because external_poll=true!) -> sleep with external_poll=false
+    (messages: any[]) => {
+      passCount += 1;
+      const userPrompt = messages.find((m) => m.role === 'user')?.content || '';
+      assert.ok(String(userPrompt).includes('watch_run_probe'), 'external_poll check should include probe changeHint');
+      return {
+        content: '',
+        toolCalls: [tc('sleep2', 'branch_sleep', {
+          next_check_sec: 60,
+          memo: 'done polling external',
+          status_summary: 'back to local watch',
+          external_poll: false,
+        })],
+        usage: { promptTokens: 20, completionTokens: 10, totalTokens: 30 },
+      };
+    },
+  ]);
+
+  const wakeupStore = new WakeupStore({ filePath: path.join(dir, 'wakeup.json') });
+  const wbStore = new WatchBranchStore({ filePath: path.join(dir, 'wb.json') });
+  const activeChanges: Array<{ sk: string; count: number }> = [];
+  const mgr = new WatchBranchManager({
+    store: wbStore,
+    wakeupBridge: createWakeupBridge(wakeupStore),
+    resolveAiService: () => scriptedAi,
+    isOperational: () => true,
+    forceAiEveryNSkips: 100,
+    logEnabled: false,
+    probes,
+    probeExecutor: fakeProbeExecutor,
+    onActiveCountChange: (sk, count) => activeChanges.push({ sk, count }),
+  });
+
+  const started = await mgr.startOrUpdateBranch(
+    { sessionKey: 'cc_group:grp_probe', topic: 'grp_probe', workingDirectory: dir },
+    { branchId: 'wb-probe-1', goal: 'poll sge 62280', watchPaths: [watchDir], intervalSec: 60 },
+  );
+  assert.equal(started.ok, true);
+  assert.deepEqual(activeChanges[activeChanges.length - 1], { sk: 'cc_group:grp_probe', count: 1 });
+
+  await mgr.runCheckNow('wb-probe-1');
+  assert.equal(probeInvocations, 4, 'only 4 probe executions allowed per pass');
+  assert.equal(wbStore.get('wb-probe-1')?.externalPoll, true);
+  assert.equal(wbStore.get('wb-probe-1')?.checkCount, 1);
+
+  // Pass 2 on UNCHANGED disk MUST NOT skip because externalPoll=true!
+  await mgr.runCheckNow('wb-probe-1');
+  assert.equal(passCount, 2, 'external_poll=true must bypass local-disk-only skip');
+  assert.equal(wbStore.get('wb-probe-1')?.checkCount, 2);
+  assert.equal(wbStore.get('wb-probe-1')?.externalPoll, undefined, 'external_poll=false restores normal zero-token skip');
+
+  // Pass 3 on UNCHANGED disk MUST zero-token skip now that externalPoll is cleared!
+  await mgr.runCheckNow('wb-probe-1');
+  assert.equal(passCount, 2, 'once external_poll=false, unchanged disk must zero-token skip again');
+  assert.equal(wbStore.get('wb-probe-1')?.skippedCount, 1);
+
+  await mgr.stopBranch('cc_group:grp_probe', 'wb-probe-1', 'done');
+  assert.deepEqual(activeChanges[activeChanges.length - 1], { sk: 'cc_group:grp_probe', count: 0 });
+  await mgr.destroy(1000);
+});
+
+test('CatsCompanyBot session-bound device grants for watch_run_probe and watch_branch wakeup (isolation + /clear revocation)', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-cats-dev-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr1532';
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.localControlConfig = { enabled: false, storeFilePath: path.join(dir, 'wakeup.json') };
+  bot.watchBranchAutoStartRules = [];
+  bot.watchBranchProbes = [];
+  bot.sessionWatchDeviceContexts = new Map();
+  bot.wakeupStartupRecovered = false;
+  bot.watchBranchStartupRecovered = false;
+  bot.sessionClearGeneration = new Map();
+  bot.sessionStopGeneration = new Map();
+  bot.runtime = {
+    profile: { workingDirectory: dir },
+    services: { aiService: createScriptedAiService([]) },
+  };
+  bot.sessionManager = { peek: () => undefined, destroy: async () => {} };
+  bot.messageQueue = new Map();
+  bot.pendingAttachments = new Map();
+  bot.subAgentEventRoutes = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.activeConversationTasks = new Map();
+  const rpcCalls: Array<any> = [];
+  bot.bot = {
+    disconnect: () => {},
+    supportsThinToolRpc: true,
+    supportsDeviceGrantRenewal: false,
+    sendThinToolRpcRequest: async (req: any) => {
+      rpcCalls.push(req);
+      return { result: { ok: true, content: 'jobnumber 62280\nexit_status 0' } };
+    },
+  };
+  bot.stopDeviceRegistrationRefresh = () => {};
+  bot.waitForActiveHandlersToQuiesce = async () => {};
+  bot.finishActiveConversationTasksForShutdown = async () => {};
+  t.after(async () => { await bot.destroy().catch(() => {}); });
+
+  bot.initWatchBranchManager({ storeFilePath: path.join(dir, 'wb.json') });
+
+  const sessionKey = 'cc_group:grp_dev';
+  const topic = 'grp_dev';
+  const now = Date.now();
+  const executionScope: import('../src/types/session-identity').ExecutionScope = {
+    source: 'catscompany',
+    channelSource: 'catscompany',
+    isTrusted: true,
+    identityTrust: 'server_canonical',
+    identitySource: 'server_metadata',
+    sessionKey,
+    topicId: topic,
+    topicType: 'group',
+    actorUserId: 'usr_david',
+    agentId: 'usr1532',
+  };
+  const { getDeviceAuthorizationSessionKey } = await import('../src/core/device-grants');
+  const grant: import('../src/types/session-identity').ScopedDeviceGrant = {
+    grantId: 'grant-1',
+    kind: 'device_rpc',
+    source: 'catscompany',
+    status: 'active',
+    identityTrust: 'server_canonical',
+    identitySource: 'server_metadata',
+    deviceId: 'device_b1b81eb27fce',
+    deviceDisplayName: 'PC-20250808YJEP',
+    ownerUserId: 'usr_david',
+    sessionKey: getDeviceAuthorizationSessionKey(executionScope),
+    topicId: topic,
+    topicType: 'group',
+    actorUserId: 'usr_david',
+    agentId: 'usr1532',
+    targetScope: 'default_device',
+    operations: ['execute_shell', 'read_file'],
+    createdAt: now - 1000,
+    expiresAt: now + 600_000,
+  };
+
+  // Capture trusted session device context
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope,
+    deviceGrants: [grant],
+    deviceSelection: {
+      actorUserId: 'usr_david',
+      selectedDeviceId: 'device_b1b81eb27fce',
+      selectedOwnerUserId: 'usr_david',
+      revision: '',
+    },
+  });
+
+  // 1. Same-session session_device probe succeeds and pins strictly to device_b1b81eb27fce
+  const probeTemplate: import('../src/core/watch-branch-probes').WatchBranchProbeTemplate = {
+    id: 'sge_job_status',
+    description: 'test',
+    execution: 'session_device',
+    timeoutSec: 30,
+    maxOutputBytes: 4096,
+    parameters: { job_id: { required: true, pattern: '^[0-9]+$', maxLength: 12 } },
+    commandTemplate: 'qacct -j {{job_id}}',
+  };
+  const probeOk = await bot.executeWatchBranchProbe({
+    branchId: 'wb-1',
+    sessionKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(probeOk.ok, true);
+  assert.ok(probeOk.output.includes('exit_status 0'));
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0].target_device_id, 'device_b1b81eb27fce');
+  assert.equal(rpcCalls[0].grant_id, 'grant-1');
+
+  // 2. Cross-session probe MUST be denied (zero device leakage across sessions)
+  const crossRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-other',
+    sessionKey: 'cc_group:grp_other',
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(crossRes.ok, false);
+  assert.equal(crossRes.errorCode, 'DEVICE_UNAVAILABLE');
+
+  // 3. Watch branch wakeup device context resolves for matching session/topic, rejects mismatched topic
+  const wakeupDev = await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic);
+  assert.ok(wakeupDev);
+  assert.equal(wakeupDev.deviceGrants.length, 1);
+  assert.equal(wakeupDev.deviceGrants[0].deviceId, 'device_b1b81eb27fce');
+  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, 'grp_wrong'), undefined);
+
+  // 4. Revoking session wakeup bindings (/clear or /stop) MUST purge device context immediately
+  await bot.revokeSessionWakeupBindings(sessionKey, 'clear_session');
+  assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic), undefined);
+  const afterClear = await bot.executeWatchBranchProbe({
+    branchId: 'wb-1',
+    sessionKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(afterClear.ok, false);
+  assert.equal(afterClear.errorCode, 'DEVICE_UNAVAILABLE');
+});
+
+

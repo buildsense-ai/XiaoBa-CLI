@@ -196,6 +196,17 @@ export interface GroupRosterEntry {
 }
 export type ToolPermissionProfile = 'strict' | 'default' | 'relaxed';
 
+export interface SendFileResult {
+  /** Absolute or channel-native download URL for the uploaded attachment, if available. */
+  url?: string;
+  /** Original relative upload path returned by the channel API, if available. */
+  relativeUrl?: string;
+  /** Uploaded file name reported by the channel. */
+  name?: string;
+  /** Uploaded file size in bytes. */
+  size?: number;
+}
+
 /**
  * 平台通道回调（通过 ToolExecutionContext 传递给工具，替代 bind/unbind 模式）
  * 飞书、CatsCompany 等平台共用此接口，chatId 对应各平台的会话标识。
@@ -207,8 +218,8 @@ export interface ChannelCallbacks {
   reply: (chatId: string, text: string) => Promise<void>;
   /** Capture a same-conversation follow-up route now; never attach a later turn's identity. */
   createFollowUp?: () => (text: string) => Promise<void>;
-  /** 发送文件 */
-  sendFile: (chatId: string, filePath: string, fileName: string) => Promise<void>;
+  /** 发送文件（支持返回附件下载元数据，向后兼容 void 返回） */
+  sendFile: (chatId: string, filePath: string, fileName: string) => Promise<SendFileResult | void>;
   /** 把已上传文件下载到当前运行体的托管工作区，并返回本地绝对路径。 */
   receiveUploadedFile?: (file: UploadedFileResult) => Promise<string>;
   /** 发送临时运行时计划。支持实时 UI 的 surface 可实现为卡片展示。 */

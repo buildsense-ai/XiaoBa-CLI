@@ -492,7 +492,7 @@ export class MessageSender {
     filePath: string,
     fileName: string,
     options?: { replyTo?: number },
-  ): Promise<void> {
+  ): Promise<{ url?: string; relativeUrl?: string; name?: string; size?: number }> {
     try {
       if (!fs.existsSync(filePath)) {
         Logger.error(`文件不存在: ${filePath}`);
@@ -519,6 +519,22 @@ export class MessageSender {
       }, undefined, options?.replyTo ? { replyTo: options.replyTo } : undefined);
 
       Logger.info(`CatsCo 文件已发送: ${fileName}`);
+      const rawUrl = typeof uploadResult.url === 'string' ? uploadResult.url.trim() : '';
+      let resolvedUrl: string | undefined;
+      if (rawUrl) {
+        if (/^https?:\/\//i.test(rawUrl)) {
+          resolvedUrl = rawUrl;
+        } else {
+          const base = this.resolveBaseUrl().replace(/\/+$/, '');
+          resolvedUrl = `${base}${rawUrl.startsWith('/') ? rawUrl : `/${rawUrl}`}`;
+        }
+      }
+      return {
+        ...(resolvedUrl ? { url: resolvedUrl } : {}),
+        ...(rawUrl ? { relativeUrl: rawUrl } : {}),
+        name: uploadResult.name || fileName,
+        size: typeof uploadResult.size === 'number' && Number.isFinite(uploadResult.size) ? uploadResult.size : fileSize,
+      };
     } catch (err: any) {
       Logger.error(`文件发送失败 (${fileName}): ${err.message}`);
       Logger.error(`错误堆栈: ${err.stack}`);

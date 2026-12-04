@@ -56,6 +56,8 @@ export interface WatchBranchRecord {
   consecutiveFailures: number;
   maxConsecutiveFailures: number;
   watchPaths: string[];
+  /** True when the branch explicitly requested probing an external system (bypasses local-disk-only skip while probes are configured). */
+  externalPoll?: boolean;
   lastFingerprint?: string;
   wakeupBindingId: string;
   status: WatchBranchStatus;
@@ -416,6 +418,7 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
       ? Math.floor(obj.maxConsecutiveFailures)
       : DEFAULT_MAX_CONSECUTIVE_FAILURES,
     watchPaths,
+    ...(obj.externalPoll === true ? { externalPoll: true } : {}),
     ...(typeof obj.lastFingerprint === 'string' && obj.lastFingerprint ? { lastFingerprint: obj.lastFingerprint } : {}),
     wakeupBindingId: String(obj.wakeupBindingId || `wb:${branchId}`).trim(),
     status,
