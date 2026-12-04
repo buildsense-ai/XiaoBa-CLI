@@ -73,8 +73,10 @@ const SAFE_PARAM_NAME_RE = /^[A-Za-z][A-Za-z0-9_]{0,31}$/;
 // Permits safe identifiers, numeric IDs, and POSIX relative/absolute paths without traversal.
 const SAFE_PROBE_PARAM_VALUE_RE = /^[A-Za-z0-9._/][A-Za-z0-9._/-]{0,199}$/;
 const PLACEHOLDER_RE = /\{\{([A-Za-z][A-Za-z0-9_]{0,31})\}\}/g;
-const MAX_NFA_STATES = 512;
+const MAX_NFA_STATES = 1024;
 const MAX_QUANTIFIER_BOUND = 200;
+const COMPILED_REGEX_CACHE = new Map<string, LinearRegexMatcher>();
+const MAX_COMPILED_REGEX_CACHE = 128;
 
 type CharPred = (code: number) => boolean;
 
@@ -141,9 +143,9 @@ function parseLinearRegexAst(pattern: string): RegexAst | null {
       pos++;
     }
     const preds: CharPred[] = [];
-    let first = true;
-    while (pos < len && (first || pattern[pos] !== ']')) {
-      first = false;
+    // Reject empty/leading-']' character classes ([] / [^]) fail-closed to match JS semantics strictly.
+    if (pos >= len || pattern[pos] === ']') return null;
+    while (pos < len && pattern[pos] !== ']') {
       let startCode: number | undefined;
       let startPred: CharPred | undefined;
       if (pattern[pos] === '\\') {
@@ -324,6 +326,8 @@ function parseLinearRegexAst(pattern: string): RegexAst | null {
  */
 export function compileLinearRegex(pattern: string): LinearRegexMatcher | null {
   if (!pattern || pattern.length > MAX_PARAM_PATTERN_LEN) return null;
+  const cached = COMPILED_REGEX_CACHE.get(pattern);
+  if (cached) return cached;
   const ast = parseLinearRegexAst(pattern);
   if (!ast) return null;
 
@@ -397,7 +401,7 @@ export function compileLinearRegex(pattern: string): LinearRegexMatcher | null {
     return null;
   }
 
-  return {
+  const matcher: LinearRegexMatcher = {
     test(input: string): boolean {
       const n = states.length;
       const seen = new Int32Array(n);
@@ -454,6 +458,12 @@ export function compileLinearRegex(pattern: string): LinearRegexMatcher | null {
       return false;
     },
   };
+  if (COMPILED_REGEX_CACHE.size >= MAX_COMPILED_REGEX_CACHE) {
+    const oldest = COMPILED_REGEX_CACHE.keys().next().value;
+    if (oldest !== undefined) COMPILED_REGEX_CACHE.delete(oldest);
+  }
+  COMPILED_REGEX_CACHE.set(pattern, matcher);
+  return matcher;
 }
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -528,6 +538,9 @@ function normalizeProbeTemplate(raw: unknown): WatchBranchProbeTemplate | null {
       }
       pattern = specObj.pattern.trim();
       if (!compileLinearRegex(pattern)) {
+        Logger.warning(
+          `[WatchBranchProbes] 探针 ${id} 参数 ${paramName} 的正则未通过线性 NFA 校验（不支持 lookaround/反向引用/空字符类或状态数超过 ${MAX_NFA_STATES} 上限）`,
+        );
         return null;
       }
     }

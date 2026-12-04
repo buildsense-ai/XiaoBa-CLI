@@ -2221,7 +2221,7 @@ test('WatchBranchProbes: fail-closed config loader, linear-time NFA anti-ReDoS, 
         id: 'invalid_state_explosion',
         description: 'Excessive NFA state expansion rejected',
         execution: 'local',
-        parameters: { x: { required: true, pattern: '^([a-z]{50}){20}$' } },
+        parameters: { x: { required: true, pattern: '^([a-z]{60}){25}$' } },
         commandTemplate: 'echo {{x}}',
       },
       {
@@ -2238,7 +2238,15 @@ test('WatchBranchProbes: fail-closed config loader, linear-time NFA anti-ReDoS, 
   assert.equal(probes.length, 1, 'only valid probe template should load');
   assert.equal(probes[0].id, 'sge_job_status');
 
-  // [Critical 1] Linear-time Thompson NFA guarantees zero event-loop hang on classic ReDoS patterns
+  // [Critical 1 + Minor 1/2] Linear-time Thompson NFA guarantees zero event-loop hang on classic ReDoS patterns,
+  // rejects empty/leading-']' character classes cleanly, and fits realistic multi-segment bounded patterns within 1024 states.
+  assert.equal(compileLinearRegex('^[]]$'), null, 'empty/leading-] class must fail closed');
+  assert.equal(compileLinearRegex('^[^]]$'), null, 'negated leading-] class must fail closed');
+  const twoSeg = compileLinearRegex('^[a-z0-9]{1,160}/[A-Za-z0-9._/-]{1,160}$');
+  assert.ok(twoSeg, 'two-segment bounded path pattern must fit inside 1024-state NFA budget');
+  assert.equal(twoSeg!.test('abc123/runs/case_01'), true);
+  assert.equal(twoSeg!.test('ABC/runs/case_01'), false);
+
   const redosPatterns = ['^(a|aa)+$', '^([a-z0-9]{1,2})+$', '^(a+)+$'];
   const hostileInput = `${'a'.repeat(199)}.`;
   for (const pat of redosPatterns) {
@@ -2610,13 +2618,14 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
   assert.equal(rpcCalls[0].target_device_id, 'device_b1b81eb27fce');
   assert.equal(rpcCalls[0].grant_id, 'grant-david-1');
 
-  // [Important 2] An ordinary grantless follow-up message from David MUST NOT destroy active branch device context!
+  // [Important 2 + Round 2 Important] Omitted deviceGrants (undefined) preserves active branch context;
+  // explicit empty deviceGrants ([]) is a server-canonical revocation signal and MUST purge context immediately!
   bot.recordSessionWatchDeviceContext(sessionKey, topic, {
     executionScope: davidScope,
-    deviceGrants: [],
+    deviceGrants: undefined,
   });
-  assert.equal(bot.sessionWatchDeviceContexts.has(davidGrantKey), true, 'active branch must keep device context across grantless follow-up turn');
-  const probeAfterGrantless = await bot.executeWatchBranchProbe({
+  assert.equal(bot.sessionWatchDeviceContexts.has(davidGrantKey), true, 'omitted deviceGrants must keep active branch context');
+  const probeAfterOmitted = await bot.executeWatchBranchProbe({
     branchId: 'wb-david',
     sessionKey,
     deviceGrantSessionKey: davidGrantKey,
@@ -2625,9 +2634,38 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
     params: { job_id: '62280' },
     timeoutMs: 30_000,
   });
-  assert.equal(probeAfterGrantless.ok, true, 'probe must still succeed after grantless follow-up');
+  assert.equal(probeAfterOmitted.ok, true, 'probe must still succeed when follow-up omits deviceGrants');
 
-  // [Minor 3] Unknown or mismatched branchId must be rejected by executeWatchBranchProbe.
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [],
+  });
+  assert.equal(bot.sessionWatchDeviceContexts.has(davidGrantKey), false, 'explicit empty deviceGrants [] must immediately clear cached authority');
+  const probeAfterExplicitEmpty = await bot.executeWatchBranchProbe({
+    branchId: 'wb-david',
+    sessionKey,
+    deviceGrantSessionKey: davidGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62280',
+    params: { job_id: '62280' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(probeAfterExplicitEmpty.ok, false);
+  assert.equal(probeAfterExplicitEmpty.errorCode, 'DEVICE_UNAVAILABLE');
+
+  // Re-record David's active grant for subsequent assertions.
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: davidScope,
+    deviceGrants: [davidGrant],
+    deviceSelection: {
+      actorUserId: 'usr_david',
+      selectedDeviceId: 'device_b1b81eb27fce',
+      selectedOwnerUserId: 'usr_david',
+      revision: '',
+    },
+  });
+
+  // [Minor 3] Unknown or mismatched branchId must be rejected by executeWatchBranchProbe on both session_device & local modes.
   const badBranchRes = await bot.executeWatchBranchProbe({
     branchId: 'wb-nonexistent',
     sessionKey,
@@ -2638,9 +2676,14 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
     timeoutMs: 30_000,
   });
   assert.equal(badBranchRes.ok, false);
-  assert.equal(badBranchRes.errorCode, 'DEVICE_UNAVAILABLE');
+  assert.equal(badBranchRes.errorCode, 'BRANCH_NOT_ACTIVE');
 
-  // Legacy branch without deviceGrantSessionKey fails closed on session_device probe & wakeup.
+  // Legacy active branch without deviceGrantSessionKey fails closed on session_device probe & wakeup.
+  const startLegacy = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir },
+    { branchId: 'wb-legacy', goal: 'Legacy branch without grant key', intervalSec: 60 },
+  );
+  assert.equal(startLegacy.ok, true);
   const legacyRes = await bot.executeWatchBranchProbe({
     branchId: 'wb-legacy',
     sessionKey,
@@ -2652,10 +2695,11 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
   assert.equal(legacyRes.ok, false);
   assert.equal(legacyRes.errorCode, 'DEVICE_UNAVAILABLE');
   assert.equal(await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, undefined, 'wb-legacy'), undefined);
+  await bot.watchBranchManager.stopBranch(sessionKey, 'wb-legacy', 'done');
 
   // Cross-session probe MUST be denied.
   const crossRes = await bot.executeWatchBranchProbe({
-    branchId: 'wb-other',
+    branchId: 'wb-david',
     sessionKey: 'cc_group:grp_other',
     deviceGrantSessionKey: davidGrantKey,
     probe: probeTemplate,
@@ -2664,7 +2708,7 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
     timeoutMs: 30_000,
   });
   assert.equal(crossRes.ok, false);
-  assert.equal(crossRes.errorCode, 'DEVICE_UNAVAILABLE');
+  assert.equal(crossRes.errorCode, 'BRANCH_NOT_ACTIVE');
 
   // [P1-4] Wakeup context returns non-renewing thinToolRpc (renewGrant === undefined) and resolves David's device only.
   const wakeupDev = await bot.resolveWakeupDeviceContextForWatchBranch(sessionKey, topic, davidGrantKey, 'wb-david');
@@ -2769,7 +2813,7 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
   assert.equal(raceProbeRes.errorCode, 'PROBE_ABORTED');
   assert.equal(rpcCalls.length, rpcCallsBeforeRace, 'must not dispatch RPC after /stop during renewal');
 
-  // [P1-3] Local probe timeout terminates grandchild process tree promptly without hanging on open pipes.
+  // [P1-3 + Minor 3] Local probe enforces active branchId/session ownership AND terminates grandchild process tree promptly on timeout.
   const localProbeTemplate: import('../src/core/watch-branch-probes').WatchBranchProbeTemplate = {
     id: 'slow_local',
     description: 'local timeout test',
@@ -2781,6 +2825,22 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
       ? 'Start-Sleep -Seconds 15'
       : 'sh -c "sleep 15" & sleep 15',
   };
+  const localUnknownBranch = await bot.executeWatchBranchProbe({
+    branchId: 'wb-local-missing',
+    sessionKey,
+    probe: localProbeTemplate,
+    command: 'echo should_not_run',
+    params: {},
+    timeoutMs: 1000,
+  });
+  assert.equal(localUnknownBranch.ok, false);
+  assert.equal(localUnknownBranch.errorCode, 'BRANCH_NOT_ACTIVE');
+
+  const startLocal = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir },
+    { branchId: 'wb-local', goal: 'Local probe timeout test', intervalSec: 60 },
+  );
+  assert.equal(startLocal.ok, true);
   const t0 = Date.now();
   const localTimeoutRes = await bot.executeWatchBranchProbe({
     branchId: 'wb-local',

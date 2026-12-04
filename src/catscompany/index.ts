@@ -6260,13 +6260,14 @@ export class CatsCompanyBot {
       return;
     }
     const grantSessionKey = getDeviceAuthorizationSessionKey(scope);
+    const grantsProvided = input.deviceGrants !== undefined;
     const validGrants = (input.deviceGrants || [])
       .filter(g => g && g.status === 'active' && g.identityTrust === 'server_canonical' && g.sessionKey === grantSessionKey && g.topicId === topic)
       .map(g => ({ ...g, operations: [...g.operations] }));
     if (validGrants.length === 0) {
-      // Preserve active Watch Branch device contexts across ordinary grantless follow-up turns;
-      // explicit revocation still clears via /stop, /clear, denied renewal, RPC revocation, or member kick.
-      if (!this.watchBranchManager?.hasActiveBranchesForGrantSession(sessionKey, grantSessionKey)) {
+      // Explicit empty list (`[]`) is a server-canonical revocation signal ("keep previous authority" is forbidden).
+      // Omitted (`undefined`) indicates a turn with no device grant metadata, so preserve active Watch Branch context.
+      if (grantsProvided || !this.watchBranchManager?.hasActiveBranchesForGrantSession(sessionKey, grantSessionKey)) {
         this.clearSessionWatchDeviceContext(grantSessionKey);
       }
       return;
@@ -6425,6 +6426,24 @@ export class CatsCompanyBot {
     if (req.signal?.aborted) {
       return { ok: false, errorCode: 'PROBE_ABORTED', output: '探针执行已取消。' };
     }
+    const branchId = String(req.branchId || '').trim();
+    if (!branchId) {
+      return {
+        ok: false,
+        errorCode: 'BRANCH_NOT_ACTIVE',
+        output: '缺少有效的巡检分支标识，拒绝执行探针。',
+      };
+    }
+    if (this.watchBranchManager) {
+      const stored = this.watchBranchManager.getStore().get(branchId);
+      if (!stored || stored.status !== 'active' || stored.sessionKey !== req.sessionKey) {
+        return {
+          ok: false,
+          errorCode: 'BRANCH_NOT_ACTIVE',
+          output: '巡检分支不存在、已结束或不属于当前会话，拒绝执行探针。',
+        };
+      }
+    }
     if (req.probe.execution === 'local') {
       return new Promise<WatchBranchProbeExecutionResult>((resolve) => {
         const isWin = process.platform === 'win32';
@@ -6526,9 +6545,8 @@ export class CatsCompanyBot {
     }
 
     // session_device execution: strictly bound to the active branch initiator's server-canonical device authorization session.
-    const branchId = String(req.branchId || '').trim();
     const grantSessionKey = String(req.deviceGrantSessionKey || '').trim();
-    if (!branchId || !grantSessionKey) {
+    if (!grantSessionKey) {
       return {
         ok: false,
         errorCode: 'DEVICE_UNAVAILABLE',
@@ -6537,16 +6555,11 @@ export class CatsCompanyBot {
     }
     if (this.watchBranchManager) {
       const stored = this.watchBranchManager.getStore().get(branchId);
-      if (
-        !stored
-        || stored.status !== 'active'
-        || stored.sessionKey !== req.sessionKey
-        || stored.deviceGrantSessionKey !== grantSessionKey
-      ) {
+      if (!stored || stored.status !== 'active' || stored.deviceGrantSessionKey !== grantSessionKey) {
         return {
           ok: false,
           errorCode: 'DEVICE_UNAVAILABLE',
-          output: '巡检分支不存在、已结束或与设备授权主体不匹配，拒绝执行 session_device 探针。',
+          output: '巡检分支与设备授权主体不匹配，拒绝执行 session_device 探针。',
         };
       }
     }
