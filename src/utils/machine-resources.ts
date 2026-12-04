@@ -289,11 +289,38 @@ export function formatDurationCompact(ms: number): string {
 
 // ─── Prompt rendering ───────────────────────────────────
 
+export interface BuildMachineResourceLinesOptions {
+  /**
+   * Current conversation session key. When provided (or when
+   * `hideUnscopedLabels` is true), only commands belonging to this session
+   * render their labels; commands from other sessions are aggregated into a
+   * label-free count so task descriptions never leak across sessions.
+   */
+  sessionKey?: string;
+  /** Fail-closed guard: hide labels when no sessionKey is supplied. */
+  hideUnscopedLabels?: boolean;
+}
+
+function renderNamedCommands(
+  commands: ActiveCommandEntry[],
+  now: number,
+  sampleRss: (pgid: number) => number | undefined,
+): string[] {
+  return commands.slice(0, 3).map((command, index) => {
+    const rssText = formatBytesCompact(sampleRss(command.pid));
+    const ageText = formatDurationCompact(Math.max(0, now - command.startedAt));
+    // Quotes mark the label as data; labels are already single-line and
+    // bounded, so they cannot fake new lines inside the resource block.
+    return `${index + 1}) 「${command.label}」（已运行 ${ageText}${rssText ? `，RSS ${rssText}` : ''}）`;
+  });
+}
+
 export function buildMachineResourceLines(
   snapshot: MachineResourceSnapshot,
   commands: ActiveCommandEntry[],
   now: number = Date.now(),
   sampleRss: (pgid: number) => number | undefined = sampleProcessGroupRssBytes,
+  options?: BuildMachineResourceLinesOptions,
 ): string[] {
   const parts: string[] = [];
   if (snapshot.cpuCount > 0) parts.push(`CPU ${snapshot.cpuCount} 核`);
@@ -321,26 +348,54 @@ export function buildMachineResourceLines(
   if (parts.length > 0) lines.push(`[本机资源]（实时读取）${parts.join(' | ')}`);
 
   if (commands.length > 0) {
-    const rendered = commands.slice(0, 3).map((command, index) => {
-      const rssText = formatBytesCompact(sampleRss(command.pid));
-      const ageText = formatDurationCompact(Math.max(0, now - command.startedAt));
-      // Quotes mark the label as data; labels are already single-line and
-      // bounded, so they cannot fake new lines inside the resource block.
-      return `${index + 1}) 「${command.label}」（已运行 ${ageText}${rssText ? `，RSS ${rssText}` : ''}）`;
-    });
-    lines.push(`本机正在运行 ${commands.length} 条命令：${rendered.join('；')}`);
+    const normalizedSessionKey = options?.sessionKey?.trim() || undefined;
+    const isolateBySession = Boolean(normalizedSessionKey) || options?.hideUnscopedLabels === true;
+    if (!isolateBySession) {
+      const rendered = renderNamedCommands(commands, now, sampleRss);
+      lines.push(`本机正在运行 ${commands.length} 条命令：${rendered.join('；')}`);
+    } else {
+      const ownCommands = normalizedSessionKey
+        ? commands.filter(command => command.sessionKey === normalizedSessionKey)
+        : [];
+      const otherCommands = normalizedSessionKey
+        ? commands.filter(command => command.sessionKey !== normalizedSessionKey)
+        : commands;
+      if (ownCommands.length > 0) {
+        const rendered = renderNamedCommands(ownCommands, now, sampleRss);
+        lines.push(`当前会话正在运行 ${ownCommands.length} 条命令：${rendered.join('；')}`);
+      }
+      if (otherCommands.length > 0) {
+        let totalOtherRss = 0;
+        let hasOtherRss = false;
+        for (const command of otherCommands) {
+          const rss = sampleRss(command.pid);
+          if (typeof rss === 'number' && Number.isFinite(rss) && rss > 0) {
+            totalOtherRss += rss;
+            hasOtherRss = true;
+          }
+        }
+        const rssSuffix = hasOtherRss ? `（合计 RSS ${formatBytesCompact(totalOtherRss)}）` : '';
+        lines.push(`同机另有 ${otherCommands.length} 条其他会话命令在运行${rssSuffix}`);
+      }
+    }
   }
 
   return lines;
 }
 
-export function renderMachineResourcesForPrompt(): string | undefined {
+export function renderMachineResourcesForPrompt(sessionKey?: string): string | undefined {
   if (isMachineResourcesDisabled()) return undefined;
   try {
     const snapshot = getMachineResourceSnapshot();
     const commands = listActiveCommands();
     const rssByGroup = sampleProcessGroupRssByGroup(commands.map(command => command.pid));
-    const lines = buildMachineResourceLines(snapshot, commands, Date.now(), pid => rssByGroup.get(pid));
+    const lines = buildMachineResourceLines(
+      snapshot,
+      commands,
+      Date.now(),
+      pid => rssByGroup.get(pid),
+      { sessionKey, hideUnscopedLabels: true },
+    );
     return lines.length > 0 ? lines.join('\n') : undefined;
   } catch {
     return undefined;

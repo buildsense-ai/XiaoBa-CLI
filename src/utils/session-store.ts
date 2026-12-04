@@ -50,7 +50,11 @@ function atomicReplace(target: string, content: string): void {
       }
     }
   } finally {
-    if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    try {
+      if (fs.existsSync(temporary)) fs.unlinkSync(temporary);
+    } catch {
+      // Preserve the original write/rename error if cleanup also fails.
+    }
   }
 }
 
@@ -337,22 +341,21 @@ export class SessionStore {
     return snapshot;
   }
 
-  /** 保存完整 context（覆盖写入）；返回是否真实落盘成功。 */
+  /** 保存完整 context（原子覆盖写入）；返回是否真实落盘成功。 */
   saveContext(sessionKey: string, messages: Message[]): boolean {
     try {
       ensureDir();
       const fp = filePath(sessionKey);
-      const lines = sanitizeForPersistence(messages)
-        .map(m => JSON.stringify(m));
+      const payload = serializeMessages(sanitizeForPersistence(messages));
       const fork = this.readForkSnapshot(sessionKey);
-      if (fork) {
+      if (fork && !fork.materialized) {
         // Publish before the first normal save: a missing transcript must never
         // be mistaken for a never-materialized, still-valid initial snapshot.
-        if (!fork.materialized) atomicReplace(forkFilePath(sessionKey), JSON.stringify({ ...fork, materialized: true }));
-        atomicReplace(fp, lines.join('\n') + '\n');
-      } else {
-        fs.writeFileSync(fp, lines.join('\n') + '\n', 'utf-8');
+        atomicReplace(forkFilePath(sessionKey), JSON.stringify({ ...fork, materialized: true }));
       }
+      // Always write-then-rename so ENOSPC or a mid-write crash can never
+      // truncate an existing session transcript down to 0 bytes.
+      atomicReplace(fp, payload);
       return true;
     } catch (err) {
       Logger.error(`保存 context 失败 [${sessionKey}]: ${err}`);
@@ -377,8 +380,12 @@ export class SessionStore {
       const sanitized = sanitizeForPersistence(msgs);
       const migratedContent = serializeMessages(sanitized).trim();
       if (migratedContent !== content) {
-        fs.writeFileSync(fp, serializeMessages(sanitized), 'utf-8');
-        Logger.info(`会话已迁移清理 provider replay: ${sessionKey}`);
+        try {
+          atomicReplace(fp, serializeMessages(sanitized));
+          Logger.info(`会话已迁移清理 provider replay: ${sessionKey}`);
+        } catch (migrationErr) {
+          Logger.warning(`会话迁移写回失败 [${sessionKey}]，保留已读取历史: ${migrationErr}`);
+        }
       }
       return sanitized;
     } catch (err) {
