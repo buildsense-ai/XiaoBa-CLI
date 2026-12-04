@@ -77,6 +77,8 @@ export interface ToolResult {
   role: 'tool';
   name: string;
   content: string | import('./index').ContentBlock[];
+  /** Keep the result body out of tool logs, summaries and persisted conversation history. */
+  sensitiveContent?: boolean;
   /** Transient provider-only context that disambiguates which device/runtime produced this tool result. */
   targetContext?: string;
   ok?: boolean;
@@ -103,6 +105,8 @@ export type ToolExecutionResult = (
 ) & {
   /** Optional per-invocation control signal. Overrides the static tool definition when set. */
   controlSignal?: ToolControlMode;
+  /** The result body is for the caller and the live model request. */
+  sensitiveContent?: boolean;
   /** Route-aware context for the model-visible tool result. */
   targetContext?: string;
   /** Uploaded attachment metadata returned by a remote import_file execution. */

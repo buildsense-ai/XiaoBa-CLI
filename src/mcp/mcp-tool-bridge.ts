@@ -11,6 +11,7 @@
  * 刷新策略：fire-and-forget 后台同步（绝不阻塞对话轮次），按 diff 注册/注销远端工具。
  */
 import { defaultBotCallWindow, type BotCallWindow } from './bot-call-window';
+import { isEcsComputeQuoteId } from '../catscompany/compute-task-receipts';
 import { getMachineResourceSnapshot, isMachineResourcesDisabled } from '../utils/machine-resources';
 import { Logger } from '../utils/logger';
 import type { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolParameter } from '../types/tool';
@@ -107,6 +108,7 @@ export interface McpToolBridgeOptions {
     conversationSessionKey?: string;
     conversationTopic?: string;
     actorUserId?: string;
+    ecsConfirmed?: true;
   }) => void;
   now?: () => number;
   /**
@@ -155,7 +157,7 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   // 平台把码和说明分开给（「码: 说明」）；这里只负责「码」的兜底话术，
   // 说明里更精确的字段级信息由 mapToolErrorMessage 追加。
   invalid_compute_task: '报价参数不合法：先用 action=catalog 查规格和 max_nodes_per_task，wall_seconds 必须是 60 的整数倍；workload.command 不能为空，image 只能取 catalog.images 里的引用或共享盘上预置的 .sif。',
-  invalid_compute_arguments: '算力工具参数不合法：action 只能是 catalog / preview / quote / status / confirm，task 按工具 schema 填写。',
+  invalid_compute_arguments: '算力工具参数不合法，请按 mode 和对应操作的工具参数填写。',
   compute_quote_mismatch: '确认参数与报价不一致：confirm 必须回传 quote 结果里的 max_units，同一笔报价只能确认一次。',
   no_priced_compute_shape: '当前 catalog 里没有能满足这个需求的规格：先 action=catalog 看可用规格的 CPU/内存上限，再按规格重新报价。',
   compute_quote_unavailable: '暂时无法生成报价（平台侧写入失败）。稍等重试；连续失败就告诉用户暂不可用。',
@@ -166,7 +168,11 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   compute_task_not_found: '找不到这个报价或任务：确认 quote_id 是否正确、是否属于当前账号；过期报价请重新报价。',
   compute_task_unavailable: '算力服务当前不可用（平台侧未就绪或未配置）。告诉用户稍后再试，不要反复重试。',
   compute_credit_insufficient: '积分不足，预占不了这笔上限：告诉用户余额不够，可以减小节点数或时限后重新报价。',
-  compute_action_required: '缺少 action：catsco_compute 需要 action=catalog / preview / quote / status / confirm。',
+  compute_action_required: '缺少 action。Slurm 支持 catalog / preview / quote / status / confirm，ECS 另支持 release / credentials。',
+  compute_rental_unavailable: 'ECS 租用服务暂不可用，请稍后再试。',
+  invalid_compute_rental: 'ECS 租用参数不合法，请用 mode=ecs 的 catalog 核对可用规格和参数。',
+  compute_rental_not_ready: 'ECS 实例尚未就绪，请查询租用状态或等待就绪通知。',
+  compute_rental_credentials_unavailable: '当前无法获取 ECS 登录凭据，请查询租用状态。',
   bot_not_owned_by_caller: '上报的 bot 不属于当前登录账号，平台拒绝了这次调用。',
 };
 
@@ -466,6 +472,7 @@ export class CatsCoMcpToolBridge {
    */
   private withComputeBotUid(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
     if (!COMPUTE_TOOLS.has(toolName)) return args;
+    if (toolName === 'catsco_compute' && args.mode === 'ecs' && args.action !== 'quote') return args;
     if (!this.resolveBotUid) return args;
     if (args.bot_uid !== undefined) return args;
     let botUid: number | undefined;
@@ -489,6 +496,7 @@ export class CatsCoMcpToolBridge {
    */
   private withComputeAgentRuntime(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
     if (toolName !== 'catsco_compute') return args;
+    if (args.mode !== undefined && args.mode !== 'slurm') return args;
     if (String(args.action || '').trim() !== 'preview') return args;
     if (args.agent_runtime !== undefined) return args;
     if (isMachineResourcesDisabled()) return args;
@@ -559,6 +567,8 @@ export class CatsCoMcpToolBridge {
       actorUserId?: string;
     },
   ): Promise<ToolExecutionResult> {
+    const isEcs = toolName === 'catsco_compute' && args.mode === 'ecs';
+    const isCredentials = toolName === 'catsco_compute' && args.action === 'credentials';
     const endpoint = this.resolveEndpointSafely();
     if (!endpoint) {
       return {
@@ -588,7 +598,10 @@ export class CatsCoMcpToolBridge {
       if (first.isError) {
         // 服务端 isError 文本有两种形态：裸码（如 unauthorized）或「码: 说明」
         // （如 session_busy: …）。拆出裸码做程序化匹配，说明文本兜底展示。
-        const { code, detail } = splitToolErrorText(first.contentText);
+        const parsed = splitToolErrorText(first.contentText);
+        const code = !isCredentials || Object.prototype.hasOwnProperty.call(TOOL_ERROR_MESSAGES, parsed.code)
+          ? parsed.code : 'catsco_mcp_tool_error';
+        const detail = isCredentials ? '' : parsed.detail;
         // 「工具还在本地清单里，但应用被收回 / 被别人改成私有 / 被移出清单」：
         // 本地工具面已经过期了，立刻后台重拉一次 —— 否则用户得再点第二下才看到它消失。
         if (code === 'agent_not_found' || code === 'agent_not_subscribed' || code === 'agent_not_enabled_for_bot') {
@@ -596,12 +609,18 @@ export class CatsCoMcpToolBridge {
         }
         return { ok: false, errorCode: code, message: mapToolErrorMessage(code, detail) };
       }
-      const computeQuoteId = parseComputeTaskQuoteId(first.structured);
-      if (COMPUTE_TOOLS.has(toolName) && computeQuoteId) {
+      const isEcsConfirm = isEcs && args.action === 'confirm';
+      const confirmedQuoteId = isEcsConfirm && typeof args.quote_id === 'string' && isEcsComputeQuoteId(args.quote_id)
+        ? args.quote_id : null;
+      const computeQuoteId = COMPUTE_TOOLS.has(toolName) && !isCredentials
+        ? confirmedQuoteId ?? parseComputeTaskQuoteId(first.structured)
+        : null;
+      if (computeQuoteId && (!isEcsComputeQuoteId(computeQuoteId) || args.action === 'quote' || isEcsConfirm)) {
         try {
           this.onComputeTaskPending?.({
             quoteId: computeQuoteId,
             toolName,
+            ...(isEcsConfirm && isEcsComputeQuoteId(computeQuoteId) ? { ecsConfirmed: true } : {}),
             ...(route?.conversationSessionKey ? { conversationSessionKey: route.conversationSessionKey } : {}),
             ...(route?.conversationTopic ? { conversationTopic: route.conversationTopic } : {}),
             ...(route?.actorUserId ? { actorUserId: route.actorUserId } : {}),
@@ -609,6 +628,15 @@ export class CatsCoMcpToolBridge {
         } catch (error: any) {
           Logger.warning(`CatsCo 算力回执登记失败: ${error?.message ?? error}`);
         }
+      }
+      if (isEcs || isCredentials) {
+        const text = first.contentText.trim();
+        const structured = isRecord(first.structured) && Object.keys(first.structured).length > 0
+          ? JSON.stringify(first.structured) : '';
+        const content = text && structured && text !== structured
+          ? `${text}\n\n${structured}` : text || structured;
+        if (content) return { ok: true, content, ...(isCredentials ? { sensitiveContent: true } : {}) };
+        return { ok: false, errorCode: 'catsco_empty_result', message: '平台未返回 ECS 租用结果。' };
       }
       let envelope = parseServiceRunEnvelope(first.structured);
       // degraded：轮询通道坏了导致「仍在运行」这个结论不可信时，把原因带给结果文本。
@@ -641,6 +669,9 @@ export class CatsCoMcpToolBridge {
       this.trackResume(resumeKey, envelope, toolName);
       return result;
     } catch (error: any) {
+      if (isCredentials) {
+        return { ok: false, errorCode: 'catsco_mcp_unreachable', message: 'ECS 登录凭据请求失败，请稍后再试。', retryable: true };
+      }
       // 协议级 unknown tool（-32602）：平台在会话期间被撤订阅/工具下线的典型表现
       // （服务端每请求重建工具面，旧工具面里的工具名会直接被拒）。这不是网络问题，
       // 映射为可操作的「重新添加」指引，并触发后台刷新尽快同步本地工具面。
@@ -793,12 +824,11 @@ function toArgsRecord(args: unknown): Record<string, unknown> {
 
 export function parseComputeTaskQuoteId(structured: unknown): string | null {
   if (!isRecord(structured) || typeof structured.quote_id !== 'string') return null;
+  if (isEcsComputeQuoteId(structured.quote_id)) return structured.quote_id;
   const quoteId = structured.quote_id.trim();
   if (quoteId.length === 0) return null;
-  // 平台文档承诺的形状。形状对不上时**留一条日志**：否则平台改一次 id 长度，
-  // 客户端就会静默失去「认领回执」的能力，线上只表现为「用户等不到结果」。
   if (!/^hpc_[0-9a-f]{32}$/.test(quoteId)) {
-    Logger.warning(`算力报价 id 形状与约定不符，未登记待回执: ${quoteId.slice(0, 32)}`);
+    Logger.warning('算力报价 id 形状与约定不符，未登记待回执');
     return null;
   }
   return quoteId;

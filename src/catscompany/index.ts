@@ -215,8 +215,9 @@ interface QueuedMessage {
    * 而不是把回执重新排队（回执不能像用户消息那样无限重试）。
    */
   fallbackSummary?: string;
-  /** 算力回执对应的报价；回合真正跑完后据此删除磁盘登记。 */
+  /** 算力回执对应的报价及 ECS 回执 ID，用于在回合结束后逐条确认。 */
   computeQuoteId?: string;
+  computeReceiptId?: string;
   /** 服务 run 回执对应的 run；回合真正跑完后据此删除磁盘登记。 */
   serviceRunId?: string;
 }
@@ -2561,6 +2562,9 @@ export class CatsCompanyBot {
       const clearApplied = isClear && result.handled && result.clearRefused !== true;
       if (clearApplied) {
         this.pendingAttachments.delete(key);
+        for (const queued of this.messageQueue.get(key) ?? []) {
+          if (queued.computeReceiptId) this.finishReceiptTurn(queued);
+        }
         this.messageQueue.delete(key);
         this.bumpSessionClearGeneration(key);
         const completionBatch = this.subAgentCompletionBatches.get(key);
@@ -4180,24 +4184,27 @@ export class CatsCompanyBot {
     const sessionKey = task.conversationSessionKey;
     const topic = task.conversationTopic || '';
     const senderId = task.actorUserId;
+    const receiptId = receipt.kind === 'ecs' ? receipt.receipt_id : undefined;
+    if (receiptId && !computeTaskReceiptRouter.beginEcsDelivery(task.quoteId, receiptId)) return;
     const label = `quote=${task.quoteId}`;
     if (!sessionKey || !senderId || !topic) {
       Logger.warning(`[CatsCompany] 算力回执缺少会话/发送者，无法唤醒: ${label}`);
-      computeTaskReceiptRouter.complete(task.quoteId);
+      computeTaskReceiptRouter.complete(task.quoteId, receiptId);
       return;
     }
     const summary = buildComputeTaskReceiptSummary(consumed);
     if (await this.replyReceiptWhilePaused(sessionKey, topic, summary, label)) {
-      computeTaskReceiptRouter.complete(task.quoteId);
+      computeTaskReceiptRouter.complete(task.quoteId, receiptId);
       return;
     }
     Logger.info(
       `[CatsCompany] 算力回执唤醒会话${options.replayed ? '（重启后重放）' : ''}: ${label} ` +
-      `status=${receipt.status || receipt.state || '-'}`,
+      `status=${receipt.kind === 'ecs' ? receipt.event : receipt.status || receipt.state || '-'}`,
     );
     this.enqueueServiceRunReceiptTurn(sessionKey, topic, senderId, buildComputeTaskReceiptPrompt(consumed), 'compute_task_receipt', {
       fallbackSummary: buildComputeTaskReceiptBusySummary(consumed),
       computeQuoteId: task.quoteId,
+      computeReceiptId: receiptId,
     });
     await this.drainMessageQueue(sessionKey);
   }
@@ -4286,7 +4293,7 @@ export class CatsCompanyBot {
    * 关机/销毁导致的丢弃不要调用：那种情况要留着，下次启动补说。
    */
   private finishReceiptTurn(msg: QueuedMessage): void {
-    if (msg.computeQuoteId) computeTaskReceiptRouter.complete(msg.computeQuoteId);
+    if (msg.computeQuoteId) computeTaskReceiptRouter.complete(msg.computeQuoteId, msg.computeReceiptId);
     if (msg.serviceRunId) serviceRunReceiptRouter.complete(msg.serviceRunId);
   }
 
@@ -4296,7 +4303,7 @@ export class CatsCompanyBot {
     senderId: string,
     text: string,
     source: QueuedMessage['source'] = 'service_run_receipt',
-    extras: { fallbackSummary?: string; computeQuoteId?: string; serviceRunId?: string } = {},
+    extras: { fallbackSummary?: string; computeQuoteId?: string; computeReceiptId?: string; serviceRunId?: string } = {},
   ): void {
     const queue = this.messageQueue.get(sessionKey) ?? [];
     queue.push({
@@ -4309,6 +4316,7 @@ export class CatsCompanyBot {
       source,
       ...(extras.fallbackSummary ? { fallbackSummary: extras.fallbackSummary } : {}),
       ...(extras.computeQuoteId ? { computeQuoteId: extras.computeQuoteId } : {}),
+      ...(extras.computeReceiptId ? { computeReceiptId: extras.computeReceiptId } : {}),
       ...(extras.serviceRunId ? { serviceRunId: extras.serviceRunId } : {}),
       clearGeneration: this.getSessionClearGeneration(sessionKey),
       stopGeneration: this.getSessionStopGeneration(sessionKey),
@@ -5388,7 +5396,10 @@ export class CatsCompanyBot {
           sessionKey,
         );
       }
-      if (stopGeneration !== this.getSessionStopGeneration(sessionKey)) return;
+      if (stopGeneration !== this.getSessionStopGeneration(sessionKey)) {
+        if (msg.computeReceiptId) this.finishReceiptTurn(msg);
+        return;
+      }
       if (shouldProcess) {
         // Shutdown barrier: destroy() may have started while queued work ran.
         if (this.shuttingDown) {
@@ -5494,6 +5505,7 @@ export class CatsCompanyBot {
             state: 'cancelled',
             summary: '任务已停止',
           });
+          if (msg.computeReceiptId) this.finishReceiptTurn(msg);
         } else if (this.shuttingDown) {
           // Shutdown fence: destroy() may have timed out its quiesce wait and
           // returned while this queued model turn was still in flight. Do not

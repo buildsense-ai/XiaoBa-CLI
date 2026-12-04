@@ -256,6 +256,7 @@ export class ToolManager implements ToolExecutor {
         role: 'tool',
         name: toolCall.function.name,
         content: output.content,
+        ...(output.sensitiveContent ? { sensitiveContent: true } : {}),
         targetContext,
         ok: true,
         controlSignal: output.controlSignal ?? tool.definition.controlMode,

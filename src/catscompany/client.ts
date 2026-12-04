@@ -12,6 +12,8 @@ import { uploadCatsLocalFile, type UploadResult } from './upload';
 import type { CatsGroupRosterMember } from './types';
 import { TASK_CONTROL_CAPABILITY } from './task-controls';
 import { normalizeSessionForkControl, type CatsSessionForkCompletion, type CatsSessionForkStatus } from './session-fork';
+import type { ComputeTaskReceipt as CatsComputeTaskReceipt } from './compute-task-receipts';
+export type { ComputeTaskReceipt as CatsComputeTaskReceipt } from './compute-task-receipts';
 export type { CatsSessionForkControl, CatsSessionForkCompletion, CatsSessionForkStatus } from './session-fork';
 
 export type { UploadResult } from './upload';
@@ -141,18 +143,6 @@ export interface CatsDeviceRegistration {
 export interface CatsDeviceRpcError {
   code: string;
   message: string;
-}
-
-export interface CatsComputeTaskReceipt {
-  contract_version?: string;
-  receipt_id?: string;
-  quote_id?: string;
-  status?: string;
-  state?: string;
-  charged_units?: number;
-  progress?: unknown;
-  error?: string;
-  created_at?: string;
 }
 
 export interface CatsDeviceRpcMessage {
@@ -667,7 +657,7 @@ export class CatsClient extends EventEmitter {
       // 至少一次投递 + 幂等（receipt_id 稳定），去重与路由交给上层路由表。
       this.emit('service_run_receipt', msg.service_run_receipt);
     } else if (msg.compute_task_receipt) {
-      // HPC 任务回执在资源释放和实扣完成后投递，按 quote_id 交给上层路由。
+      // Slurm 终态与 ECS 租用状态共用通道，按 quote_id 交给上层路由。
       this.emit('compute_task_receipt', msg.compute_task_receipt as CatsComputeTaskReceipt);
     } else if (msg.thin_tool_rpc) {
       this.handleThinToolRpcMessage(msg.thin_tool_rpc);

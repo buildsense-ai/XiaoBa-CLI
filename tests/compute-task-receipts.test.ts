@@ -9,6 +9,7 @@ import {
   buildComputeTaskReceiptBusySummary,
   buildComputeTaskReceiptPrompt,
   buildComputeTaskReceiptSummary,
+  type EcsComputeTaskReceipt,
   type PendingComputeTask,
   type PendingComputeTaskStore,
 } from '../src/catscompany/compute-task-receipts';
@@ -339,4 +340,111 @@ describe('buildComputeTaskReceiptPrompt 的扣费口径', () => {
     });
     assert.match(text, /平台没有给出实际扣费数额/);
   });
+});
+
+test('ECS 逐条落盘认领和确认，重启后继续用原会话投递直到终态', (t) => {
+  const dir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR ?? os.tmpdir(), 'xiaoba-ecs-receipts-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const quoteId = `ecs_${'a'.repeat(32)}`;
+  const otherQuote = `ecs_${'b'.repeat(32)}`;
+  const origin = { conversationSessionKey: 'original-session', conversationTopic: 'original-topic', actorUserId: '42' };
+  let now = 100;
+  const open = () => new ComputeTaskReceiptRouter(100, 1, () => now, () => new FilePendingComputeTaskStore(dir));
+  const ready: EcsComputeTaskReceipt = { kind: 'ecs', event: 'ready', quote_id: quoteId, receipt_id: 'r1', machine_index: 0 };
+  const anotherReady = { ...ready, receipt_id: 'r2', machine_index: 1 };
+  const expiring: EcsComputeTaskReceipt = { ...ready, event: 'expiring', receipt_id: 'r3' };
+  const settled: EcsComputeTaskReceipt = { ...ready, event: 'settled', receipt_id: 'r4', charged_units: 2_500_000 };
+
+  const first = open();
+  first.track({ quoteId, ...origin });
+  assert.equal(first.consume({ quote_id: quoteId, receipt_id: 'no-kind' }), null);
+  assert.equal(first.consume({ ...ready, receipt_id: '' }), null);
+  assert.ok(first.consume(ready));
+  assert.ok(first.consume(anotherReady));
+  first.complete(quoteId, ready.receipt_id);
+  first.track({ quoteId: otherQuote, ...origin });
+  first.track({ quoteId: otherQuote, ecsConfirmed: true, conversationTopic: 'confirm-topic' });
+
+  now += 250;
+  const restarted = open();
+  assert.deepEqual(restarted.claimedTasks().map(item => item.receipt.receipt_id), ['r2']);
+  assert.equal(restarted.claimedTasks()[0].task.conversationTopic, origin.conversationTopic);
+  assert.equal(restarted.consume(ready), null);
+  assert.equal(restarted.consume({ ...ready, quote_id: otherQuote }), null);
+  restarted.track({ quoteId, conversationTopic: 'new-topic' });
+  const expiringNotice = restarted.consume(expiring);
+  assert.equal(expiringNotice?.task.conversationSessionKey, origin.conversationSessionKey);
+  assert.equal(expiringNotice?.task.conversationTopic, origin.conversationTopic);
+  assert.equal(expiringNotice?.task.actorUserId, origin.actorUserId);
+  const settledNotice = restarted.consume(settled)!;
+  assert.match(buildComputeTaskReceiptSummary(settledNotice), /实际扣费 2\.50 积分/);
+  restarted.complete(quoteId, settled.receipt_id);
+  assert.deepEqual(open().claimedTasks().map(item => item.receipt.receipt_id), ['r2', 'r3']);
+  restarted.complete(quoteId, anotherReady.receipt_id);
+  restarted.complete(quoteId, expiring.receipt_id);
+
+  const afterSettlement = open();
+  assert.equal(afterSettlement.pendingCount, 1);
+  assert.equal(afterSettlement.consume({ ...expiring, receipt_id: 'late' }), null);
+  assert.equal(afterSettlement.consume({ ...settled, quote_id: otherQuote }), null);
+  const failed = { ...ready, event: 'failed' as const, quote_id: otherQuote, receipt_id: 'r5' };
+  assert.ok(afterSettlement.consume(failed));
+  assert.equal(afterSettlement.claimedTasks()[0].task.conversationTopic, origin.conversationTopic);
+  afterSettlement.complete(otherQuote, failed.receipt_id);
+  assert.equal(open().pendingCount, 0);
+  const disk = new FilePendingComputeTaskStore(dir).load();
+  assert.ok(disk.every(entry => !entry.conversationSessionKey && !entry.conversationTopic && !entry.actorUserId));
+});
+
+test('ECS 落盘失败时同一回执可重试，确认失败后保留重放记录', () => {
+  const store = new MemoryPendingStore();
+  let writable = true;
+  const router = new ComputeTaskReceiptRouter(100, 2, () => 0, () => ({
+    load: () => store.load(),
+    remove: id => store.remove(id),
+    upsert: entry => {
+      if (!writable) return false;
+      store.upsert(entry);
+      return true;
+    },
+  }));
+  const quoteId = `ecs_${'c'.repeat(32)}`;
+  const receipt: EcsComputeTaskReceipt = { kind: 'ecs', event: 'ready', quote_id: quoteId, receipt_id: 'write-retry' };
+  router.track({ quoteId });
+  writable = false;
+  assert.equal(router.consume(receipt), null);
+  writable = true;
+  assert.ok(router.consume(receipt));
+  writable = false;
+  router.complete(quoteId, receipt.receipt_id);
+  assert.equal(router.claimedTasks().length, 1);
+  writable = true;
+  router.complete(quoteId, receipt.receipt_id);
+  assert.equal(router.claimedTasks().length, 0);
+  assert.equal(router.pendingCount, 1);
+});
+
+test('ECS 未确认报价按容量和 TTL 回收，已确认租用直到结算都保留原对话', () => {
+  const store = new MemoryPendingStore();
+  let now = 0;
+  const open = () => new ComputeTaskReceiptRouter(100, 1, () => now, () => store);
+  const confirmed = `ecs_${'1'.repeat(32)}`;
+  const evicted = `ecs_${'2'.repeat(32)}`;
+  const expired = `ecs_${'3'.repeat(32)}`;
+  const router = open();
+  router.track({ quoteId: confirmed, conversationTopic: 'quote-topic' });
+  router.track({ quoteId: confirmed, ecsConfirmed: true, conversationTopic: 'confirm-topic' });
+  router.track({ quoteId: evicted });
+  router.track({ quoteId: expired });
+  assert.equal(router.pendingCount, 2);
+  assert.equal(store.entries.has(evicted), false);
+
+  now = 101;
+  const restarted = open();
+  assert.equal(restarted.pendingCount, 1);
+  assert.equal(store.entries.has(expired), false);
+  const receipt: EcsComputeTaskReceipt = { kind: 'ecs', event: 'settled', quote_id: confirmed, receipt_id: 'settled-later' };
+  assert.equal(restarted.consume(receipt)?.task.conversationTopic, 'quote-topic');
+  restarted.complete(confirmed, receipt.receipt_id);
+  assert.equal(open().pendingCount, 0);
 });
