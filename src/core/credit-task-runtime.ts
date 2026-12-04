@@ -114,6 +114,7 @@ export class CreditTaskRuntime {
   private startPromise?: Promise<void>;
   private finishPromise?: Promise<void>;
   private children = 0;
+  private activeParents = 0;
   private parentCompleted = false;
   private revision = 0;
 
@@ -257,9 +258,26 @@ export class CreditTaskRuntime {
     this.startPromise = Promise.resolve();
   }
 
+  /**
+   * Acquires an active parent-turn lease on this task and clears any prior
+   * `parentCompleted` marker so a background child finishing mid-turn cannot
+   * transition the task to `completed` while a follow-up parent turn (such as
+   * a queued runtime observation) is still running on the same root task.
+   */
+  enterParentTurn(): () => void {
+    this.activeParents++;
+    this.parentCompleted = false;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeParents = Math.max(0, this.activeParents - 1);
+    };
+  }
+
   async complete(): Promise<void> {
     this.parentCompleted = true;
-    if (this.children === 0) await this.finish();
+    if (this.activeParents === 0 && this.children === 0) await this.finish();
   }
 
   async child<T>(fn: () => Promise<T>): Promise<T> {
@@ -267,7 +285,7 @@ export class CreditTaskRuntime {
     try { return await this.run(fn); }
     finally {
       this.children--;
-      if (this.parentCompleted && this.children === 0) await this.finish();
+      if (this.parentCompleted && this.activeParents === 0 && this.children === 0) await this.finish();
     }
   }
 

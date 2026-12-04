@@ -1006,3 +1006,142 @@ for (const outcome of ['success', 'restored duplicate input', 'unpaired historic
     }
   });
 }
+
+test('enterParentTurn keeps a re-entered root task running when a background child finishes mid-turn', async t => {
+  const f = await relay(t);
+  const root = new CreditTaskRuntime(f.config);
+  let releaseChild!: () => void;
+  const childGate = new Promise<void>(resolve => { releaseChild = resolve; });
+  let childPromise!: Promise<void>;
+
+  await root.run(async () => {
+    const releaseFirst = root.enterParentTurn();
+    await root.start();
+    childPromise = root.child(async () => {
+      await childGate;
+    });
+    releaseFirst();
+    await root.complete();
+  });
+
+  // First parent turn completed while child is still active; task must remain running.
+  assert.equal(root.snapshot.state, 'running');
+  assert.equal(f.actions.filter(action => action.action === 'finish').length, 0);
+
+  // Re-enter the same running task for a follow-up parent turn (e.g. queued observation).
+  const releaseFollowUp = root.enterParentTurn();
+  releaseChild();
+  await childPromise;
+
+  // Child finishing mid-turn must NOT prematurely transition the active parent turn to completed.
+  assert.equal(root.snapshot.state, 'running');
+  assert.equal(f.actions.filter(action => action.action === 'finish').length, 0);
+  await root.status();
+
+  // Releasing twice is idempotent; completing the follow-up turn now settles the task cleanly.
+  releaseFollowUp();
+  releaseFollowUp();
+  await root.complete();
+  assert.equal(root.snapshot.state, 'completed');
+  assert.equal(f.actions.filter(action => action.action === 'finish').length, 1);
+});
+
+for (const creditEnabled of [false, true]) {
+  test(`queued runtime observation re-entering a running creditTask survives a sibling child finishing mid-turn (enabled=${creditEnabled})`, async t => {
+    const f = await relay(t);
+    f.control.enabled = creditEnabled;
+
+    let releaseSiblingChild!: () => void;
+    const siblingChildGate = new Promise<void>(resolve => { releaseSiblingChild = resolve; });
+    let siblingChildDone!: Promise<void>;
+    let followUpModelCalls = 0;
+    let followUpToolExecuted = false;
+
+    const s = session(f.config, undefined, {
+      getToolDefinitions: () => [
+        { name: 'spawn_sibling', description: 'Spawn background sibling child', parameters: { type: 'object', properties: {} } },
+        { name: 'check_sibling', description: 'Check sibling result', parameters: { type: 'object', properties: {} } },
+      ],
+      executeTool: async (call: any) => {
+        const toolName = call.function?.name ?? call.name;
+        if (toolName === 'spawn_sibling') {
+          const activeTask = currentCreditTask();
+          assert.ok(activeTask, 'tool execution must run inside the active root credit task');
+          siblingChildDone = activeTask.child(async () => {
+            await siblingChildGate;
+          });
+          return { role: 'tool', tool_call_id: call.id, name: toolName, content: 'spawned', ok: true };
+        }
+        followUpToolExecuted = true;
+        return { role: 'tool', tool_call_id: call.id, name: toolName, content: 'sibling ok', ok: true };
+      },
+    });
+
+    // Turn 1 of the initial user message requests spawn_sibling, Turn 2 finishes initial user message
+    // while siblingChild is still active (leaving parentCompleted=true, children=1, state='running').
+    let initialCalls = 0;
+    f.control.respond = (_body, _headers, res) => {
+      if (initialCalls === 0) {
+        initialCalls++;
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call-spawn', type: 'function', function: { name: 'spawn_sibling', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+        return true;
+      }
+      if (initialCalls === 1) {
+        initialCalls++;
+        return false; // default 'done'
+      }
+      // Follow-up runtime observation turn:
+      // Call 1 returns a tool_call, and BEFORE returning it we let siblingChild finish!
+      // On buggy base, siblingChild's finally marks the task 'completed' mid-turn and
+      // the pre-tool checkCreditTask throws CreditTaskPausedError.
+      if (followUpModelCalls === 0) {
+        followUpModelCalls++;
+        releaseSiblingChild();
+        void siblingChildDone.then(() => {
+          res.setHeader('Content-Type', 'text/event-stream');
+          res.end(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call-check', type: 'function', function: { name: 'check_sibling', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+        });
+        return true;
+      }
+      followUpModelCalls++;
+      return false; // default 'done'
+    };
+
+    const firstResult = await s.handleMessage('run parallel work');
+    assert.equal(firstResult.taskOutcome, 'completed');
+    const rootTask = (s as any).creditTask as CreditTaskRuntime;
+    assert.equal(rootTask.snapshot.state, 'running');
+
+    // Now drain a queued observation outside any child() scope (re-entering this.creditTask).
+    const obsResult = await s.handleRuntimeObservation('子agent1 完成，继续处理');
+    assert.equal(obsResult.taskOutcome, 'completed');
+    assert.equal(obsResult.text, 'done');
+    assert.equal(followUpToolExecuted, true);
+    assert.equal(rootTask.snapshot.state, 'completed');
+    assert.equal(f.actions.filter(action => action.action === 'finish').length, creditEnabled ? 1 : 0);
+  });
+}
+
+test('executeInput preserves CreditTaskPausedError message instead of falling back to pauseMessage when task is not paused', async t => {
+  const f = await relay(t);
+  const s = session(f.config);
+  const completedTask = new CreditTaskRuntime(f.config, {
+    taskId: randomUUID(),
+    state: 'completed',
+    startSent: true,
+    enabled: false,
+    finishPending: false,
+  });
+  (s as any).creditTask = completedTask;
+  // Simulate a runner throwing CreditTaskPausedError when the creditTask is already completed (not paused).
+  (s as any).turnController = {
+    run: async () => {
+      throw new CreditTaskPausedError('原任务已结束，不能附着新步骤继续调用。');
+    },
+  };
+
+  const result = await (s as any).executeInput('继续');
+  assert.equal(result.taskOutcome, 'failed');
+  assert.equal(result.text, '原任务已结束，不能附着新步骤继续调用。');
+});

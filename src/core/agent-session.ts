@@ -1000,6 +1000,8 @@ export class AgentSession {
     this.creditTask = task;
     this.creditTurnInFlight = true;
     this.interruptRequested = false;
+    const ownsParentTurn = !inherited || Boolean(resumeTask);
+    const releaseParentTurn = ownsParentTurn ? task.enterParentTurn() : undefined;
     const admissionGeneration = this.lifecycleGeneration;
     const execute = async (): Promise<HandleMessageResult> => {
       try {
@@ -1026,6 +1028,7 @@ export class AgentSession {
           await task.status();
         }
         if (this.interruptRequested || admissionGeneration !== this.lifecycleGeneration) {
+          releaseParentTurn?.();
           await task.complete();
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
@@ -1039,7 +1042,8 @@ export class AgentSession {
           task.snapshot.manualResumeGuard = 'review';
           task.snapshot.contextPersistencePending = true;
           task.persist();
-          if (!inherited || resumeTask) {
+          if (ownsParentTurn) {
+            releaseParentTurn?.();
             try {
               await task.complete();
             } catch {
@@ -1055,7 +1059,8 @@ export class AgentSession {
         }
         if (task.snapshot.state !== 'paused') {
           if (result.taskOutcome === 'completed' || result.taskOutcome === 'cancelled' || task.snapshot.enabled === false) {
-            if (!inherited || resumeTask) {
+            if (ownsParentTurn) {
+              releaseParentTurn?.();
               try { await task.complete(); }
               catch { Logger.warning('任务结束确认待同步，保留本轮回复。'); }
             }
@@ -1068,7 +1073,10 @@ export class AgentSession {
         if (this.messages.length) this.lifecycleManager.saveContext(this.messages);
         return { text: error instanceof CreditTaskPausedError ? error.message : String((error as Error).message || error),
           visibleToUser: true, taskOutcome: 'failed' };
-      } finally { this.creditTurnInFlight = false; }
+      } finally {
+        releaseParentTurn?.();
+        this.creditTurnInFlight = false;
+      }
     };
     return task.run(() => resumeTask && !this.checkpointBlockedReason
       && config.model === 'deepseek-flash' && config.openaiApiMode === 'responses'
@@ -1381,7 +1389,10 @@ export class AgentSession {
         if (this.creditTask?.snapshot.state === 'paused' || err instanceof CreditTaskPausedError) {
           this.messages = stripAssistantArtifactsFromMessages(this.turnContextBuilder.removeTransientMessages(this.messages));
           this.lifecycleManager.saveContext(this.messages);
-          return { text: this.creditTask?.pauseMessage || String(err.message), visibleToUser: true, taskOutcome: 'failed' };
+          const text = (this.creditTask?.snapshot.state === 'paused' || this.creditTask?.snapshot.finishPending)
+            ? this.creditTask.pauseMessage
+            : String(err.message);
+          return { text, visibleToUser: true, taskOutcome: 'failed' };
         }
 
         const isImageSafetyError = isModelImageSafetyError(err);
