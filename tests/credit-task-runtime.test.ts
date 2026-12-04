@@ -1123,6 +1123,83 @@ for (const creditEnabled of [false, true]) {
   });
 }
 
+test('inherited-context observation timer firing after first child exits survives last sibling child finishing mid-turn', async t => {
+  const f = await relay(t);
+  f.control.enabled = false;
+
+  let releaseSecondChild!: () => void;
+  const secondChildGate = new Promise<void>(resolve => { releaseSecondChild = resolve; });
+  let firstChildDone!: Promise<void>;
+  let secondChildDone!: Promise<void>;
+  let timerResultPromise!: Promise<any>;
+  let followUpCalls = 0;
+  let followUpToolExecuted = false;
+
+  const s = session(f.config, undefined, {
+    getToolDefinitions: () => [
+      { name: 'spawn_two', description: 'Spawn two children', parameters: { type: 'object', properties: {} } },
+      { name: 'check_second', description: 'Check second child', parameters: { type: 'object', properties: {} } },
+    ],
+    executeTool: async (call: any) => {
+      const toolName = call.function?.name ?? call.name;
+      if (toolName === 'spawn_two') {
+        const activeTask = currentCreditTask()!;
+        // First child schedules a deferred timer (capturing AsyncLocalStorage) and exits its child() scope.
+        let triggerTimer!: () => void;
+        const timerGate = new Promise<void>(resolve => { triggerTimer = resolve; });
+        firstChildDone = activeTask.child(async () => {
+          timerResultPromise = timerGate.then(() => s.handleRuntimeObservation('批量汇总：子agent1 已完成'));
+        });
+        secondChildDone = activeTask.child(async () => {
+          await secondChildGate;
+        });
+        (s as any).__triggerBatchTimer = triggerTimer;
+        return { role: 'tool', tool_call_id: call.id, name: toolName, content: 'spawned two', ok: true };
+      }
+      followUpToolExecuted = true;
+      return { role: 'tool', tool_call_id: call.id, name: toolName, content: 'second ok', ok: true };
+    },
+  });
+
+  let initialCalls = 0;
+  f.control.respond = (_body, _headers, res) => {
+    if (initialCalls === 0) {
+      initialCalls++;
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.end(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call-spawn-two', type: 'function', function: { name: 'spawn_two', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+      return true;
+    }
+    if (initialCalls === 1) {
+      initialCalls++;
+      return false;
+    }
+    if (followUpCalls === 0) {
+      followUpCalls++;
+      releaseSecondChild();
+      void secondChildDone.then(() => {
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.end(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call-check-second', type: 'function', function: { name: 'check_second', arguments: '{}' } }] }, finish_reason: 'tool_calls' }] })}\n\ndata: [DONE]\n\n`);
+      });
+      return true;
+    }
+    followUpCalls++;
+    return false;
+  };
+
+  assert.equal((await s.handleMessage('run batch observation race')).taskOutcome, 'completed');
+  await firstChildDone;
+  const rootTask = (s as any).creditTask as CreditTaskRuntime;
+  assert.equal(rootTask.snapshot.state, 'running');
+
+  // Fire deferred callback inside inherited AsyncLocalStorage after firstChild has already exited child().
+  (s as any).__triggerBatchTimer();
+  const obsResult = await timerResultPromise;
+  assert.equal(obsResult.taskOutcome, 'completed');
+  assert.equal(obsResult.text, 'done');
+  assert.equal(followUpToolExecuted, true);
+  assert.equal(rootTask.snapshot.state, 'completed');
+});
+
 test('executeInput preserves CreditTaskPausedError message instead of falling back to pauseMessage when task is not paused', async t => {
   const f = await relay(t);
   const s = session(f.config);

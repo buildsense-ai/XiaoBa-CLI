@@ -259,14 +259,16 @@ export class CreditTaskRuntime {
   }
 
   /**
-   * Acquires an active parent-turn lease on this task and clears any prior
-   * `parentCompleted` marker so a background child finishing mid-turn cannot
-   * transition the task to `completed` while a follow-up parent turn (such as
-   * a queued runtime observation) is still running on the same root task.
+   * Acquires an active parent-turn lease on this task so a background child
+   * finishing mid-turn cannot transition the task to `completed` while a parent
+   * turn (including a queued or inherited-context runtime observation) is still
+   * running on the same root task.
    */
-  enterParentTurn(): () => void {
+  enterParentTurn(options?: { resetCompleted?: boolean }): () => void {
     this.activeParents++;
-    this.parentCompleted = false;
+    if (options?.resetCompleted !== false) {
+      this.parentCompleted = false;
+    }
     let released = false;
     return () => {
       if (released) return;
@@ -275,9 +277,15 @@ export class CreditTaskRuntime {
     };
   }
 
+  async settleIfComplete(): Promise<void> {
+    if (this.parentCompleted && this.activeParents === 0 && this.children === 0) {
+      await this.finish();
+    }
+  }
+
   async complete(): Promise<void> {
     this.parentCompleted = true;
-    if (this.activeParents === 0 && this.children === 0) await this.finish();
+    await this.settleIfComplete();
   }
 
   async child<T>(fn: () => Promise<T>): Promise<T> {
@@ -285,7 +293,7 @@ export class CreditTaskRuntime {
     try { return await this.run(fn); }
     finally {
       this.children--;
-      if (this.parentCompleted && this.activeParents === 0 && this.children === 0) await this.finish();
+      await this.settleIfComplete();
     }
   }
 

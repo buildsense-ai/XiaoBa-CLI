@@ -1001,7 +1001,12 @@ export class AgentSession {
     this.creditTurnInFlight = true;
     this.interruptRequested = false;
     const ownsParentTurn = !inherited || Boolean(resumeTask);
-    const releaseParentTurn = ownsParentTurn ? task.enterParentTurn() : undefined;
+    const releaseParentTurn = task.enterParentTurn({ resetCompleted: ownsParentTurn });
+    const settleParentTurn = async (): Promise<void> => {
+      releaseParentTurn();
+      if (ownsParentTurn) await task.complete();
+      else await task.settleIfComplete();
+    };
     const admissionGeneration = this.lifecycleGeneration;
     const execute = async (): Promise<HandleMessageResult> => {
       try {
@@ -1028,8 +1033,7 @@ export class AgentSession {
           await task.status();
         }
         if (this.interruptRequested || admissionGeneration !== this.lifecycleGeneration) {
-          releaseParentTurn?.();
-          await task.complete();
+          await settleParentTurn();
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         const result = await this.executeInput(text, callbacksOrOptions, runtimeObservationSource, suppressFinalResponse);
@@ -1043,7 +1047,7 @@ export class AgentSession {
           task.snapshot.contextPersistencePending = true;
           task.persist();
           if (ownsParentTurn) {
-            releaseParentTurn?.();
+            releaseParentTurn();
             try {
               await task.complete();
             } catch {
@@ -1059,11 +1063,8 @@ export class AgentSession {
         }
         if (task.snapshot.state !== 'paused') {
           if (result.taskOutcome === 'completed' || result.taskOutcome === 'cancelled' || task.snapshot.enabled === false) {
-            if (ownsParentTurn) {
-              releaseParentTurn?.();
-              try { await task.complete(); }
-              catch { Logger.warning('任务结束确认待同步，保留本轮回复。'); }
-            }
+            try { await settleParentTurn(); }
+            catch { Logger.warning('任务结束确认待同步，保留本轮回复。'); }
           } else {
             task.pause(result.text || '本次消息处理失败，已保留进度。');
           }
@@ -1074,7 +1075,7 @@ export class AgentSession {
         return { text: error instanceof CreditTaskPausedError ? error.message : String((error as Error).message || error),
           visibleToUser: true, taskOutcome: 'failed' };
       } finally {
-        releaseParentTurn?.();
+        releaseParentTurn();
         this.creditTurnInFlight = false;
       }
     };
