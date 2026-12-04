@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { ChatConfig, Message } from '../types';
 import { isCatsRelayApiBase } from '../utils/catsco-domains';
+import { Logger } from '../utils/logger';
 
 export interface CreditTaskSnapshot {
   taskId: string;
@@ -263,17 +264,24 @@ export class CreditTaskRuntime {
    * finishing mid-turn cannot transition the task to `completed` while a parent
    * turn (including a queued or inherited-context runtime observation) is still
    * running on the same root task.
+   *
+   * `resetCompleted` defaults to `false` (conservative): callers that own a new
+   * parent turn must explicitly pass `{ resetCompleted: true }`.
    */
   enterParentTurn(options?: { resetCompleted?: boolean }): () => void {
     this.activeParents++;
-    if (options?.resetCompleted !== false) {
+    if (options?.resetCompleted === true) {
       this.parentCompleted = false;
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      this.activeParents = Math.max(0, this.activeParents - 1);
+      if (this.activeParents > 0) {
+        this.activeParents--;
+      } else {
+        Logger.warning(`[CreditTaskRuntime] activeParents underflow on task ${this.snapshot.taskId}`);
+      }
     };
   }
 

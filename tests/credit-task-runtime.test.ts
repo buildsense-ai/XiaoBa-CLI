@@ -1015,11 +1015,13 @@ test('enterParentTurn keeps a re-entered root task running when a background chi
   let childPromise!: Promise<void>;
 
   await root.run(async () => {
-    const releaseFirst = root.enterParentTurn();
+    const releaseFirst = root.enterParentTurn({ resetCompleted: true });
     await root.start();
     childPromise = root.child(async () => {
       await childGate;
     });
+    // While the parent lease is still held, complete() must NOT finish even with 0 children;
+    // release first so complete() leaves parentCompleted=true while child is still active.
     releaseFirst();
     await root.complete();
   });
@@ -1028,22 +1030,54 @@ test('enterParentTurn keeps a re-entered root task running when a background chi
   assert.equal(root.snapshot.state, 'running');
   assert.equal(f.actions.filter(action => action.action === 'finish').length, 0);
 
-  // Re-enter the same running task for a follow-up parent turn (e.g. queued observation).
+  // Default enterParentTurn() (resetCompleted=false) keeps parentCompleted=true yet still
+  // blocks child completion AND explicit complete()/settleIfComplete() until released.
   const releaseFollowUp = root.enterParentTurn();
   releaseChild();
   await childPromise;
+  await root.complete();
 
-  // Child finishing mid-turn must NOT prematurely transition the active parent turn to completed.
   assert.equal(root.snapshot.state, 'running');
   assert.equal(f.actions.filter(action => action.action === 'finish').length, 0);
   await root.status();
 
-  // Releasing twice is idempotent; completing the follow-up turn now settles the task cleanly.
+  // Releasing twice is idempotent; settling after release finishes the task cleanly once.
   releaseFollowUp();
   releaseFollowUp();
-  await root.complete();
+  await root.settleIfComplete();
   assert.equal(root.snapshot.state, 'completed');
   assert.equal(f.actions.filter(action => action.action === 'finish').length, 1);
+});
+
+test('sync throw before execute() in manual resume does not leak activeParents lease', async t => {
+  const f = await relay(t);
+  const config: ChatConfig = {
+    ...f.config,
+    model: 'deepseek-flash',
+    openaiApiMode: 'responses',
+  };
+  const s = session(config);
+  const pausedTask = new CreditTaskRuntime(config, {
+    taskId: randomUUID(),
+    state: 'paused',
+    enabled: true,
+    startSent: true,
+    pendingInput: 'original input',
+    manualResumeGuard: 'budget',
+  });
+  (s as any).creditTask = pausedTask;
+  (s as any).lifecycleManager.loadContextForResume = () => {
+    throw new Error('fork snapshot unreadable');
+  };
+
+  await assert.rejects(
+    () => (s as any).handleInput('original input', undefined, 'credit_resume_first_input', false, pausedTask),
+    /fork snapshot unreadable/,
+  );
+  // Because enterParentTurn() now runs inside execute(), activeParents must stay 0 (no lease leak).
+  assert.equal((pausedTask as any).activeParents, 0);
+  await pausedTask.complete();
+  assert.equal(pausedTask.snapshot.state, 'paused');
 });
 
 for (const creditEnabled of [false, true]) {

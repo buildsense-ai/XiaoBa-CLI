@@ -1001,14 +1001,14 @@ export class AgentSession {
     this.creditTurnInFlight = true;
     this.interruptRequested = false;
     const ownsParentTurn = !inherited || Boolean(resumeTask);
-    const releaseParentTurn = task.enterParentTurn({ resetCompleted: ownsParentTurn });
-    const settleParentTurn = async (): Promise<void> => {
-      releaseParentTurn();
-      if (ownsParentTurn) await task.complete();
-      else await task.settleIfComplete();
-    };
     const admissionGeneration = this.lifecycleGeneration;
     const execute = async (): Promise<HandleMessageResult> => {
+      const releaseParentTurn = task.enterParentTurn({ resetCompleted: ownsParentTurn });
+      const settleParentTurn = async (): Promise<void> => {
+        releaseParentTurn();
+        if (ownsParentTurn) await task.complete();
+        else await task.settleIfComplete();
+      };
       try {
         if (resumeTask) {
           if (task.snapshot.manualResumeGuard === 'budget' && !isManualCreditResume(this.key)) {
