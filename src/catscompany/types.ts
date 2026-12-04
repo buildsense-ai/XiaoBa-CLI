@@ -83,6 +83,8 @@ export interface CatsCompanyConfig {
   };
   /** 可选：Watch Branch 自动同步挂载规则配置文件路径（默认读取环境变量 XIAOBA_WATCH_BRANCH_AUTO_START_CONFIG） */
   watchBranchAutoStartConfigPath?: string;
+  /** 可选：Watch Branch 运营方预审批只读探针模板配置文件路径（默认读取环境变量 XIAOBA_WATCH_BRANCH_PROBE_CONFIG） */
+  watchBranchProbeConfigPath?: string;
 }
 
 /**

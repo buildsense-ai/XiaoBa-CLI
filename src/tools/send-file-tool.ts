@@ -181,15 +181,24 @@ export class SendFileTool implements Tool {
     }
 
     try {
-      await channel!.sendFile(target.chatId, absolutePath, file_name);
+      const sent = await channel!.sendFile(target.chatId, absolutePath, file_name);
       Logger.info(`[send_file] 已发送: ${file_name} (${absolutePath})`);
+      const lines = [
+        'File sent to current chat.',
+        `Path: ${displayPath}`,
+        `Name: ${file_name}`,
+      ];
+      if (sent && typeof sent === 'object') {
+        if (typeof sent.url === 'string' && sent.url.trim()) {
+          lines.push(`URL: ${sent.url.trim()}`);
+        }
+        if (typeof sent.size === 'number' && Number.isFinite(sent.size) && sent.size >= 0) {
+          lines.push(`Size: ${sent.size} bytes`);
+        }
+      }
       return {
         ok: true,
-        content: [
-          'File sent to current chat.',
-          `Path: ${displayPath}`,
-          `Name: ${file_name}`,
-        ].join('\n'),
+        content: lines.join('\n'),
       };
     } catch (error: any) {
       const safeErrorMessage = redactToolVisiblePath(error.message, absolutePath, displayPath);

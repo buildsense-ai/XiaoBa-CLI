@@ -30,6 +30,10 @@ import {
   WatchPathDiagnostics,
   WatchReadScope,
 } from './watch-branch-session';
+import type {
+  WatchBranchProbeExecutor,
+  WatchBranchProbeTemplate,
+} from './watch-branch-probes';
 
 export interface WatchBranchWakeupBindingResult {
   ok: boolean;
@@ -85,6 +89,8 @@ export interface WatchBranchSessionContext {
   sessionKey: string;
   topic: string;
   workingDirectory: string;
+  /** Initiator's server-canonical device authorization session key (actor-scoped in group chats). */
+  deviceGrantSessionKey?: string;
 }
 
 export interface StartWatchBranchInput {
@@ -116,6 +122,12 @@ export interface WatchBranchManagerOptions {
   isOperational: () => boolean;
   validateRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   getParentSessionStatus?: (sessionKey: string) => WatchBranchParentSessionRuntimeInfo | undefined;
+  /** Operator-approved read-only probe templates exposed to Watch Branch passes via `watch_run_probe`. */
+  probes?: readonly WatchBranchProbeTemplate[];
+  /** Runtime executor for operator-approved Watch Branch probes. */
+  probeExecutor?: WatchBranchProbeExecutor;
+  /** Optional lifecycle hook invoked when a session's active Watch Branch count changes. */
+  onActiveCountChange?: (sessionKey: string, activeCount: number) => void;
   maxConcurrentPasses?: number;
   forceAiEveryNSkips?: number;
   logEnabled?: boolean;
@@ -326,6 +338,9 @@ export class WatchBranchManager {
   private readonly isOperational: () => boolean;
   private readonly validateRoute?: (input: { sessionKey: string; topic: string }) => string | null;
   private readonly getParentSessionStatus?: (sessionKey: string) => WatchBranchParentSessionRuntimeInfo | undefined;
+  private readonly probes: readonly WatchBranchProbeTemplate[];
+  private readonly probeExecutor?: WatchBranchProbeExecutor;
+  private readonly onActiveCountChange?: (sessionKey: string, activeCount: number) => void;
   private readonly maxConcurrentPasses: number;
   private readonly forceAiEveryNSkips: number;
   private readonly logEnabled: boolean;
@@ -351,11 +366,32 @@ export class WatchBranchManager {
     this.isOperational = options.isOperational;
     this.validateRoute = options.validateRoute;
     this.getParentSessionStatus = options.getParentSessionStatus;
+    this.probes = options.probes ? [...options.probes] : [];
+    this.probeExecutor = options.probeExecutor;
+    this.onActiveCountChange = options.onActiveCountChange;
     this.maxConcurrentPasses = Math.max(1, options.maxConcurrentPasses ?? DEFAULT_MAX_CONCURRENT_PASSES);
     this.forceAiEveryNSkips = Math.max(1, options.forceAiEveryNSkips ?? DEFAULT_FORCE_AI_EVERY_N_SKIPS);
     this.logEnabled = options.logEnabled !== false;
     this.passExecutor = options.passExecutor;
     this.now = options.now ?? (() => Date.now());
+  }
+
+  hasActiveBranchesForGrantSession(sessionKey: string, deviceGrantSessionKey: string): boolean {
+    const key = String(deviceGrantSessionKey || '').trim();
+    if (!key) return false;
+    return this.store
+      .listForSession(sessionKey, false)
+      .some(rec => rec.status === 'active' && rec.deviceGrantSessionKey === key);
+  }
+
+  private notifyActiveCountChange(sessionKey: string): void {
+    if (!this.onActiveCountChange) return;
+    try {
+      const activeCount = this.store.listForSession(sessionKey, false).filter(rec => rec.status === 'active').length;
+      this.onActiveCountChange(sessionKey, activeCount);
+    } catch {
+      // Never let lifecycle hook errors disrupt Watch Branch scheduling.
+    }
   }
 
   private getOrCreateParentActivity(sessionKey: string): ParentSessionActivityState {
@@ -694,10 +730,21 @@ export class WatchBranchManager {
       ? clampWatchIntervalMs(input.initialDelaySec * 1000)
       : intervalMs;
 
+    const normalizedDeviceGrantSessionKey = typeof ctx.deviceGrantSessionKey === 'string' && ctx.deviceGrantSessionKey.trim()
+      ? normalizeBoundedText(ctx.deviceGrantSessionKey, 256)
+      : undefined;
+
     const existing = this.store.get(branchId);
     if (existing) {
       if (existing.sessionKey !== ctx.sessionKey) {
         return { ok: false, code: 'FORBIDDEN', error: `分支 ${branchId} 不属于当前会话` };
+      }
+      if (existing.deviceGrantSessionKey && existing.deviceGrantSessionKey !== normalizedDeviceGrantSessionKey) {
+        return {
+          ok: false,
+          code: 'FORBIDDEN',
+          error: `分支 ${branchId} 绑定于其他成员的设备授权会话，请使用新的 branch_id 创建独立分支`,
+        };
       }
       if (existing.status !== 'active') {
         return {
@@ -835,6 +882,7 @@ export class WatchBranchManager {
       configVersion: 1,
       branchId,
       sessionKey: ctx.sessionKey,
+      ...(normalizedDeviceGrantSessionKey ? { deviceGrantSessionKey: normalizedDeviceGrantSessionKey } : {}),
       topic: ctx.topic,
       workingDirectory: ctx.workingDirectory,
       goal,
@@ -870,6 +918,7 @@ export class WatchBranchManager {
     }
 
     this.armCheckTimer(branchId, record.nextCheckAt);
+    this.notifyActiveCountChange(ctx.sessionKey);
     Logger.info(`[${ctx.sessionKey}] 已启动长周期 Watch Branch ${branchId} (interval=${Math.round(intervalMs / 1000)}s, maxChecks=${maxChecks})`);
     return { ok: true, record, updated: false, watchPathDiagnostics };
   }
@@ -1295,10 +1344,12 @@ export class WatchBranchManager {
       // already-observed busy parent transitions back to idle (1 -> 0); transient 0 -> 1 mid-turn chat overlap
       // with unchanged disk keeps skipping so chat density never drains maxChecks (P2-5).
       const parentSkipBust = curAbnormalSeq !== prevAbnormalSeq || (prevBusy === '1' && curBusy === '0');
+      const externalPollDue = postFpRecord.externalPoll === true && this.probes.length > 0 && Boolean(this.probeExecutor);
       const canSkipZeroToken = (
         pathUnchanged
         && postFpRecord.checkCount > 0
         && !parentSkipBust
+        && !externalPollDue
         && postFpRecord.skippedCount < this.forceAiEveryNSkips
       );
       if (canSkipZeroToken) {
@@ -1331,6 +1382,8 @@ export class WatchBranchManager {
         } else if (pathChanged) {
           changeHint = '检测到监控路径（watch_paths）内的文件列表、大小或修改时间发生变化，请重点核查最新产出与日志。';
         }
+      } else if (externalPollDue) {
+        changeHint = '外部状态轮询周期到达，请调用 watch_run_probe 核实远程作业或外部任务状态。';
       } else if (postFpRecord.watchPaths.length > 0 && pathFp !== null && postFpRecord.skippedCount >= this.forceAiEveryNSkips) {
         changeHint = `连续 ${postFpRecord.skippedCount} 轮监控路径与主会话指纹未变，本次为定期强制兜底检查（如涉及外部集群状态请主动核验）。`;
       }
@@ -1368,6 +1421,8 @@ export class WatchBranchManager {
           logEnabled: this.logEnabled,
           changeHint,
           getParentStatus,
+          probes: this.probes,
+          probeExecutor: this.probeExecutor,
         });
         decision = await session.runPass();
       }
@@ -1453,6 +1508,7 @@ export class WatchBranchManager {
         cur.lastError = undefined;
         cur.memo = decision!.memo;
         cur.lastStatusSummary = decision!.statusSummary;
+        cur.externalPoll = decision!.externalPoll === true ? true : undefined;
         cur.boardStatus = resolveNextBoardStatus(cur, decision!.boardStatus, decision!.statusSummary, 'monitoring', 'none');
         if (cur.boardStatus.targetRef && !cur.targetRef) {
           cur.targetRef = cur.boardStatus.targetRef;
@@ -1499,6 +1555,7 @@ export class WatchBranchManager {
       cur.lastError = undefined;
       cur.memo = decision!.memo;
       cur.lastStatusSummary = normalizeBoundedText(decision!.summary, 500);
+      cur.externalPoll = undefined;
       cur.boardStatus = resolveNextBoardStatus(
         cur,
         decision!.boardStatus,
@@ -1638,6 +1695,7 @@ export class WatchBranchManager {
           branch_id: record.branchId,
           urgency: pending.urgency,
           target_status: pending.targetStatus,
+          ...(record.deviceGrantSessionKey ? { device_grant_session_key: record.deviceGrantSessionKey } : {}),
         },
       });
     } catch (enqueueErr: any) {
@@ -1676,6 +1734,7 @@ export class WatchBranchManager {
       return { result: true, persist: true };
     });
     if (pending.targetStatus !== 'active') {
+      this.notifyActiveCountChange(record.sessionKey);
       await this.reconcileTerminalBindings();
     }
   }
@@ -1688,15 +1747,19 @@ export class WatchBranchManager {
     const nextRetryCount = pending.retryCount + 1;
     if (nextRetryCount > MAX_QUEUE_FULL_RETRIES) {
       Logger.warning(`[WatchBranch ${branchId}] 待交付事件 ${pending.eventId} 重试耗尽 (${exhaustedError})`);
-      await this.store.mutate((draft) => {
+      const failedSessionKey = await this.store.mutate((draft) => {
         const cur = draft.branches[branchId];
-        if (!cur || cur.pendingNotification?.eventId !== pending.eventId) return { result: false, persist: false };
+        if (!cur || cur.pendingNotification?.eventId !== pending.eventId) return { result: undefined as string | undefined, persist: false };
         cur.pendingNotification = undefined;
         cur.status = 'failed';
+        cur.externalPoll = undefined;
         cur.lastError = normalizeBoundedText(exhaustedError, 512);
         cur.updatedAt = this.now();
-        return { result: true, persist: true };
-      }).catch(() => {});
+        return { result: cur.sessionKey, persist: true };
+      }).catch(() => undefined);
+      if (failedSessionKey) {
+        this.notifyActiveCountChange(failedSessionKey);
+      }
       await this.reconcileTerminalBindings();
       return;
     }
@@ -1737,6 +1800,7 @@ export class WatchBranchManager {
       this.armCheckTimer(branchId, updated.nextCheckAt);
     } else {
       this.clearTimer(branchId);
+      this.notifyActiveCountChange(updated.sessionKey);
       // Note: Do NOT immediately revoke binding if a wakeup inbox record is still in-flight!
       // reconcileTerminalBindings() revokes only once inFlight == 0 (e.g. urgent obs delivered
       // directly in-turn has 0 wakeup inbox records -> cleaned immediately; normal wakeup waits
@@ -1747,7 +1811,7 @@ export class WatchBranchManager {
 
   private async markBranchStoppedInternal(branchId: string, reason: string): Promise<WatchBranchRecord | undefined> {
     const nowMs = this.now();
-    return this.store.mutate((draft) => {
+    const updated = await this.store.mutate((draft) => {
       const cur = draft.branches[branchId];
       if (!cur) return { result: undefined as WatchBranchRecord | undefined, persist: false };
       if (cur.status === 'stopped' && !cur.pendingNotification) {
@@ -1756,8 +1820,13 @@ export class WatchBranchManager {
       cur.status = 'stopped';
       cur.stopReason = normalizeBoundedText(reason, 200);
       cur.pendingNotification = undefined;
+      cur.externalPoll = undefined;
       cur.updatedAt = nowMs;
       return { result: { ...cur, watchPaths: [...cur.watchPaths] }, persist: true };
     });
+    if (updated) {
+      this.notifyActiveCountChange(updated.sessionKey);
+    }
+    return updated;
   }
 }

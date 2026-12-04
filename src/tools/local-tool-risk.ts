@@ -48,7 +48,7 @@ const LOW_RISK_TOOLS = new Set([
   // so out-of-workspace watch_paths match read_file's confirmation boundary on CLI/strict).
   'list_watch_branches',
   'stop_watch_branch',
-  // Watch Branch internal sandboxed tools (only registered inside WatchBranchSession;
+  // Watch Branch internal sandboxed read/control tools (only registered inside WatchBranchSession;
   // enforce realpath root boundary, secret denylist, and managed attachment isolation).
   'watch_read_file',
   'watch_glob',
@@ -151,6 +151,21 @@ export function classifyLocalToolRisk(
       requiresConfirmation: false,
       risk: 'low',
       reason: '服务端已选定远程设备并下发短期 device grant，普通文件工具不需要本机二次确认。',
+    };
+  }
+
+  if (toolName === 'watch_run_probe') {
+    if (context.surface === 'agent') {
+      return {
+        requiresConfirmation: false,
+        risk: 'low',
+        reason: '运营方预配置的参数化 Watch Branch 探针（仅在 WatchBranchSession 后台巡检上下文注册，命令模板由运营方显式授权）。',
+      };
+    }
+    return {
+      requiresConfirmation: true,
+      risk: 'medium',
+      reason: 'watch_run_probe 会执行运营方配置的命令模板（含本地或会话设备 shell），非后台巡检上下文需确认。',
     };
   }
 
