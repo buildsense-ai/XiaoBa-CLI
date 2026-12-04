@@ -3,10 +3,7 @@ import { PathResolver } from '../utils/path-resolver';
 import { FileReceiptEntryStore, type ReceiptEntryStore } from './receipt-store';
 
 /**
- * Cats HPC 后台任务回执路由。
- *
- * 算力报价不是 service_run，因此单独按 quote_id 关联原对话。平台在资源释放、
- * 实际计量和积分结算完成后投递一次终态回执，客户端据此唤醒原 Agent。
+ * Cats 算力后台回执按 quote_id 关联原对话。Slurm 投递终态，ECS 在租用期间还会投递状态更新。
  */
 export interface PendingComputeTask {
   quoteId: string;
@@ -23,6 +20,12 @@ export interface PendingComputeTask {
    * 回合真的跑完（不论成败）才由 `complete()` 删除。
    */
   claimed?: ComputeTaskClaim;
+  ecs?: {
+    claims: Array<ComputeTaskClaim & { receipt: EcsComputeTaskReceipt }>;
+    acknowledgedIds: string[];
+    terminalAcknowledgedAt?: number;
+    confirmed?: true;
+  };
 }
 
 export interface ComputeTaskClaim {
@@ -30,16 +33,38 @@ export interface ComputeTaskClaim {
   claimedAt: number;
 }
 
-export interface ComputeTaskReceipt {
+interface ComputeTaskReceiptFields {
   contract_version?: string;
-  receipt_id?: string;
-  quote_id?: string;
   status?: string;
   state?: string;
   charged_units?: number;
   progress?: unknown;
   error?: string;
   created_at?: string;
+}
+
+export type EcsReceiptEvent = 'ready' | 'expiring' | 'settled' | 'failed';
+
+export interface EcsComputeTaskReceipt extends ComputeTaskReceiptFields {
+  kind: 'ecs';
+  event: EcsReceiptEvent;
+  receipt_id: string;
+  quote_id: string;
+  machine_index?: number;
+}
+
+export type ComputeTaskReceipt = EcsComputeTaskReceipt | (ComputeTaskReceiptFields & {
+  kind?: 'slurm' | 'hpc';
+  receipt_id?: string;
+  quote_id?: string;
+});
+
+export function isEcsComputeQuoteId(id: string): boolean {
+  return /^ecs_[0-9a-f]{32}$/.test(id) && id.length === 36;
+}
+
+function isTerminalEcsEvent(event: EcsReceiptEvent): boolean {
+  return event === 'settled' || event === 'failed';
 }
 
 export interface ConsumedComputeTaskReceipt {
@@ -71,8 +96,12 @@ const DEFAULT_MAX_ENTRIES = 4096;
 export class ComputeTaskReceiptRouter {
   private readonly pending = new Map<string, PendingComputeTask>();
   private readonly seenReceipts = new Map<string, number>();
+  private readonly seenEcsReceiptIds = new Set<string>();
+  private readonly deliveringEcsReceiptIds = new Set<string>();
+  private readonly provisionalEcsQuotes = new Set<string>();
   private store: PendingComputeTaskStore | null = null;
   private loaded = false;
+  private ecsEntryCount = 0;
 
   constructor(
     private readonly ttlMs = DEFAULT_RECEIPT_TTL_MS,
@@ -100,22 +129,29 @@ export class ComputeTaskReceiptRouter {
     let restored = 0;
     for (const entry of this.store.load()) {
       if (!entry || typeof entry.quoteId !== 'string' || entry.quoteId.length === 0) continue;
-      if (typeof entry.trackedAt !== 'number' || now - entry.trackedAt >= this.ttlMs) {
+      if (entry.ecs && (!Array.isArray(entry.ecs.claims) || !Array.isArray(entry.ecs.acknowledgedIds))) continue;
+      if (typeof entry.trackedAt !== 'number' || this.isExpired(entry, now)) {
         this.store.remove(entry.quoteId);
         continue;
       }
-      if (this.pending.size >= this.maxEntries) break;
+      if (!entry.ecs && this.pending.size - this.ecsEntryCount >= this.maxEntries) continue;
       this.pending.set(entry.quoteId, entry);
+      if (entry.ecs) {
+        this.ecsEntryCount += 1;
+        if (this.isProvisionalEcsQuote(entry)) this.provisionalEcsQuotes.add(entry.quoteId);
+        for (const id of entry.ecs.acknowledgedIds) this.seenEcsReceiptIds.add(id);
+        for (const claim of entry.ecs.claims) this.seenEcsReceiptIds.add(claim.receipt.receipt_id);
+      }
       restored += 1;
     }
+    this.enforceEcsQuoteLimit();
     if (restored > 0) {
       Logger.info(`[ComputeReceipt] 载入 ${restored} 条待回执登记（重启前登记的报价）`);
     }
   }
 
-  /** 写回一条登记；失败只告警，不影响回执投递。 */
-  private persist(entry: PendingComputeTask): void {
-    this.store?.upsert(entry);
+  private persist(entry: PendingComputeTask): boolean {
+    return this.store?.upsert(entry) !== false;
   }
 
   /** 从磁盘删掉一条登记（内存由调用方处理）。 */
@@ -129,11 +165,24 @@ export class ComputeTaskReceiptRouter {
     conversationSessionKey?: string;
     conversationTopic?: string;
     actorUserId?: string;
+    ecsConfirmed?: true;
   }): void {
     const quoteId = String(info.quoteId || '').trim();
     if (!quoteId) return;
     this.ensureLoaded();
+    const isEcs = isEcsComputeQuoteId(quoteId);
+    if (info.ecsConfirmed) {
+      const task = quoteId === info.quoteId ? this.pending.get(quoteId) : undefined;
+      if (task?.ecs && this.isProvisionalEcsQuote(task)) {
+        const updated: PendingComputeTask = { ...task, ecs: { ...task.ecs, confirmed: true } };
+        this.pending.set(quoteId, updated);
+        this.provisionalEcsQuotes.delete(quoteId);
+        this.persist(updated);
+      }
+      return;
+    }
     this.prune();
+    if (isEcs && (quoteId !== info.quoteId || this.pending.has(quoteId))) return;
     const entry: PendingComputeTask = {
       quoteId,
       toolName: info.toolName ?? 'catsco_compute',
@@ -141,22 +190,27 @@ export class ComputeTaskReceiptRouter {
       ...(info.conversationTopic ? { conversationTopic: info.conversationTopic } : {}),
       ...(info.actorUserId ? { actorUserId: info.actorUserId } : {}),
       trackedAt: this.now(),
+      ...(isEcs ? { ecs: { claims: [], acknowledgedIds: [] } } : {}),
     };
     this.pending.set(quoteId, entry);
     this.persist(entry);
-    while (this.pending.size > this.maxEntries) {
-      const oldest = this.pending.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.pending.delete(oldest);
-      this.forget(oldest);
+    if (isEcs) {
+      this.ecsEntryCount += 1;
+      this.provisionalEcsQuotes.add(quoteId);
+      this.enforceEcsQuoteLimit();
+      return;
+    }
+    if (this.pending.size - this.ecsEntryCount > this.maxEntries) {
+      const oldest = [...this.pending.values()].find(task => !task.ecs);
+      if (oldest) {
+        this.pending.delete(oldest.quoteId);
+        this.forget(oldest.quoteId);
+      }
     }
   }
 
   /**
-   * 认领一条回执：命中未过期且未被认领的登记项，标记 claimed 并写回磁盘。
-   *
-   * 重复 receipt_id、未登记的 quote、已经认领过的 quote 一律返回 null。
-   * 认领后登记留在磁盘上，直到 `complete()`；这是崩溃后能补说的前提。
+   * 认领后写入磁盘，供重启后重放。Slurm 按报价认领一次，ECS 按回执 ID 认领。
    */
   consume(receipt: ComputeTaskReceipt | null | undefined): ConsumedComputeTaskReceipt | null {
     if (!receipt) return null;
@@ -166,6 +220,8 @@ export class ComputeTaskReceiptRouter {
     this.ensureLoaded();
     const now = this.now();
     this.prune(now);
+    if (receipt.kind === 'ecs') return this.consumeEcs(receipt, now);
+    if (isEcsComputeQuoteId(quoteId)) return null;
     if (receiptId) {
       const seenAt = this.seenReceipts.get(receiptId);
       if (seenAt !== undefined && now - seenAt < this.ttlMs) return null;
@@ -178,14 +234,61 @@ export class ComputeTaskReceiptRouter {
     return { receipt, task };
   }
 
-  /**
-   * 这条回执的回合已经跑完（不论成败、是否真的回复了用户），删除登记。
-   *
-   * 回合没跑完就不要调用：留着才能在重启后重放。
-   */
-  complete(quoteId: string): void {
+  private consumeEcs(receipt: EcsComputeTaskReceipt, now: number): ConsumedComputeTaskReceipt | null {
+    const { event, receipt_id: id, quote_id: quoteId } = receipt;
+    if (typeof id !== 'string' || !id.trim() || typeof quoteId !== 'string' || !isEcsComputeQuoteId(quoteId)) return null;
+    if (event !== 'ready' && event !== 'expiring' && !isTerminalEcsEvent(event)) return null;
+    const task = this.pending.get(quoteId);
+    if (!task?.ecs || this.seenEcsReceiptIds.has(id) || task.ecs.terminalAcknowledgedAt !== undefined
+      || task.ecs.claims.some(claim => isTerminalEcsEvent(claim.receipt.event))) return null;
+
+    const { machine_index: machineIndex } = receipt;
+    // 仅保留租用回执展示需要的字段。登录凭据通过独立的工具调用交付。
+    const notice: EcsComputeTaskReceipt = {
+      kind: 'ecs', event, receipt_id: id, quote_id: quoteId,
+      ...(typeof machineIndex === 'number' && Number.isSafeInteger(machineIndex) && machineIndex >= 0
+        ? { machine_index: machineIndex } : {}),
+      ...(typeof receipt.charged_units === 'number' ? { charged_units: receipt.charged_units } : {}),
+    };
+    const updated = { ...task, ecs: { ...task.ecs, claims: [...task.ecs.claims, { receipt: notice, claimedAt: now }] } };
+    if (!this.persist(updated)) return null;
+    this.pending.set(quoteId, updated);
+    this.provisionalEcsQuotes.delete(quoteId);
+    this.seenEcsReceiptIds.add(id);
+    return { receipt: notice, task: updated };
+  }
+
+
+  /** 重连重放和实时投递共用同一份认领，已排队的回执只唤醒一次。 */
+  beginEcsDelivery(quoteId: string, receiptId: string): boolean {
+    const claims = this.pending.get(quoteId)?.ecs?.claims;
+    if (this.deliveringEcsReceiptIds.has(receiptId)
+      || !claims?.some(claim => claim.receipt.receipt_id === receiptId)) return false;
+    this.deliveringEcsReceiptIds.add(receiptId);
+    return true;
+  }
+  /** 回合结束后确认对应的回执。ECS 保留原对话，直到终态及已认领的通知均处理完毕。 */
+  complete(quoteId: string, receiptId?: string): void {
     const key = String(quoteId || '').trim();
     if (!key) return;
+    const task = this.pending.get(key);
+    if (isEcsComputeQuoteId(key)) {
+      if (!task?.ecs || !receiptId) return;
+      const claim = task.ecs.claims.find(item => item.receipt.receipt_id === receiptId);
+      if (!claim) return;
+      this.deliveringEcsReceiptIds.delete(receiptId);
+      const ecs = {
+        ...task.ecs,
+        claims: task.ecs.claims.filter(item => item !== claim),
+        acknowledgedIds: [...task.ecs.acknowledgedIds, receiptId],
+        ...(isTerminalEcsEvent(claim.receipt.event) ? { terminalAcknowledgedAt: this.now() } : {}),
+      };
+      const updated = ecs.terminalAcknowledgedAt !== undefined && ecs.claims.length === 0
+        ? { quoteId: task.quoteId, toolName: task.toolName, trackedAt: task.trackedAt, ecs }
+        : { ...task, ecs };
+      if (this.persist(updated)) this.pending.set(key, updated);
+      return;
+    }
     this.pending.delete(key);
     this.forget(key);
   }
@@ -195,26 +298,59 @@ export class ComputeTaskReceiptRouter {
     this.ensureLoaded();
     this.prune();
     return [...this.pending.values()]
-      .filter((entry): entry is PendingComputeTask & { claimed: ComputeTaskClaim } => !!entry.claimed)
-      .sort((a, b) => a.claimed.claimedAt - b.claimed.claimedAt)
-      .map(entry => ({ receipt: entry.claimed.receipt, task: entry }));
+      .flatMap(task => (task.ecs?.claims ?? (task.claimed ? [task.claimed] : []))
+        .map(claim => ({ ...claim, task })))
+      .sort((a, b) => a.claimedAt - b.claimedAt)
+      .map(({ receipt, task }) => ({ receipt, task }));
   }
 
   get pendingCount(): number {
     this.ensureLoaded();
     this.prune();
-    return this.pending.size;
+    return [...this.pending.values()].filter(task =>
+      task.ecs?.terminalAcknowledgedAt === undefined || task.ecs.claims.length > 0).length;
   }
 
   /** 测试用：清空内存状态（不动磁盘，避免误删真实登记）。 */
   reset(): void {
     this.pending.clear();
     this.seenReceipts.clear();
+    this.seenEcsReceiptIds.clear();
+    this.deliveringEcsReceiptIds.clear();
+    this.provisionalEcsQuotes.clear();
+    this.ecsEntryCount = 0;
+  }
+
+  private isProvisionalEcsQuote(entry: PendingComputeTask): boolean {
+    const ecs = entry.ecs;
+    return !!ecs && !ecs.confirmed && ecs.claims.length === 0 && ecs.acknowledgedIds.length === 0;
+  }
+
+  private enforceEcsQuoteLimit(): void {
+    for (const quoteId of this.provisionalEcsQuotes) {
+      if (this.provisionalEcsQuotes.size <= this.maxEntries) break;
+      this.provisionalEcsQuotes.delete(quoteId);
+      this.pending.delete(quoteId);
+      this.ecsEntryCount -= 1;
+      this.forget(quoteId);
+    }
+  }
+
+  private isExpired(entry: PendingComputeTask, now: number): boolean {
+    if (!entry.ecs || this.isProvisionalEcsQuote(entry)) return now - entry.trackedAt >= this.ttlMs;
+    const { terminalAcknowledgedAt, claims } = entry.ecs;
+    return terminalAcknowledgedAt !== undefined && claims.length === 0
+      && now - terminalAcknowledgedAt >= this.ttlMs;
   }
 
   private prune(now = this.now()): void {
     for (const [quoteId, entry] of this.pending) {
-      if (now - entry.trackedAt >= this.ttlMs) {
+      if (this.isExpired(entry, now)) {
+        if (entry.ecs) {
+          this.ecsEntryCount -= 1;
+          this.provisionalEcsQuotes.delete(quoteId);
+          for (const id of entry.ecs.acknowledgedIds) this.seenEcsReceiptIds.delete(id);
+        }
         this.pending.delete(quoteId);
         this.forget(quoteId);
       }
@@ -232,7 +368,7 @@ export class ComputeTaskReceiptRouter {
 
 /**
  * 全局单例使用文件登记：进程重启后仍能认领重启前发出的报价回执。
- * 首次真正用到登记时才创建文件 store（懒加载），创建或读写失败自动降级为纯内存。
+ * 首次使用时创建文件 store。HPC 保持原有的持久化失败降级行为。
  */
 export const computeTaskReceiptRouter = new ComputeTaskReceiptRouter(
   DEFAULT_RECEIPT_TTL_MS,
@@ -243,6 +379,10 @@ export const computeTaskReceiptRouter = new ComputeTaskReceiptRouter(
 
 export function buildComputeTaskReceiptPrompt(consumed: ConsumedComputeTaskReceipt): string {
   const { receipt, task } = consumed;
+  if (receipt.kind === 'ecs') {
+    return `（ECS 租用回执 ${receipt.event}）\n${buildEcsReceiptNotice(receipt)}\n` +
+      '请简要告知用户这次租用状态更新。收到通知无需重复提交租用或查询登录凭据。';
+  }
   const status = String(receipt.status || receipt.state || 'unknown');
   const evidence = JSON.stringify({
     quote_id: receipt.quote_id || task.quoteId,
@@ -274,6 +414,22 @@ const RECEIPT_STATUS_TEXT: Record<string, string> = {
   timeout: '超时',
 };
 
+const ECS_RECEIPT_EVENT_TEXT: Record<EcsReceiptEvent, string> = {
+  ready: '已就绪',
+  expiring: '即将到期',
+  settled: '已结算',
+  failed: '失败',
+};
+
+function buildEcsReceiptNotice(receipt: EcsComputeTaskReceipt): string {
+  const machine = receipt.machine_index === undefined ? '' : `，机器编号 ${receipt.machine_index}`;
+  const units = receipt.charged_units;
+  const charge = isTerminalEcsEvent(receipt.event) && units !== undefined && Number.isFinite(units) && units >= 0
+    ? `实际扣费 ${(units / 1_000_000).toFixed(2)} 积分。`
+    : '';
+  return `ECS 租用${ECS_RECEIPT_EVENT_TEXT[receipt.event]}（quote ${receipt.quote_id}${machine}）。${charge}`;
+}
+
 /** 从 progress 里取作业输出末尾（worker 只回传最后 4KB）。 */
 export function readComputeTaskOutput(progress: unknown): string {
   if (!progress || typeof progress !== 'object') return '';
@@ -294,6 +450,9 @@ export function computeTaskStatusLabel(status: string): string {
  */
 export function buildComputeTaskReceiptSummary(consumed: ConsumedComputeTaskReceipt): string {
   const { receipt, task } = consumed;
+  if (receipt.kind === 'ecs') {
+    return `${buildEcsReceiptNotice(receipt)}\n会话现在是暂停状态，原任务没有被唤醒。要继续查看租用状态的话，恢复会话后再问我。`;
+  }
   const status = String(receipt.status || receipt.state || 'unknown').trim() || 'unknown';
   const lines: string[] = [`算力任务结束：${computeTaskStatusLabel(status)}（quote ${task.quoteId}）。`];
 

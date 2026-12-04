@@ -1323,10 +1323,15 @@ test('算力报价没有合法 quote_id：不登记回执路由', async () => {
   assert.deepStrictEqual(pending, []);
 });
 
-test('parseComputeTaskQuoteId 只接受稳定的 HPC quote_id', () => {
+test('parseComputeTaskQuoteId 接受 HPC 和精确长度的小写 ECS quote_id', () => {
   assert.equal(parseComputeTaskQuoteId({ quote_id: 'hpc_0123456789abcdef0123456789abcdef' }), 'hpc_0123456789abcdef0123456789abcdef');
   assert.equal(parseComputeTaskQuoteId({ quote_id: 'hpc_invalid' }), null);
   assert.equal(parseComputeTaskQuoteId({ quote_id: 123 }), null);
+  const ecsId = 'ecs_0123456789abcdef0123456789abcdef';
+  assert.equal(parseComputeTaskQuoteId({ quote_id: ecsId }), ecsId);
+  for (const invalid of [ecsId.slice(0, -1), `${ecsId}0`, `${ecsId}\n`, ` ${ecsId}`, ecsId.toUpperCase()]) {
+    assert.equal(parseComputeTaskQuoteId({ quote_id: invalid }), null);
+  }
 });
 
 test('算力错误码 + 服务端说明：两句都要，不能把字段级原因吞掉', () => {
@@ -1352,6 +1357,10 @@ test('算力错误码覆盖：确认/过期/积分不足都有可操作话术', 
     'compute_task_unavailable',
     'no_priced_compute_shape',
     'bot_not_owned_by_caller',
+    'compute_rental_unavailable',
+    'invalid_compute_rental',
+    'compute_rental_not_ready',
+    'compute_rental_credentials_unavailable',
   ]) {
     const text = mapToolErrorMessage(code);
     assert.doesNotMatch(text, /^远端工具返回错误/, `${code} 没有策展文案`);
@@ -1407,6 +1416,10 @@ describe('算力 preview 的本机采样', () => {
         availableMemoryBytes: 9 * 1024 ** 3,
         sampledAt: new Date(1_700_000_000_000).toISOString(),
       });
+      await tool.execute({ mode: 'slurm', action: 'preview' }, context);
+      await tool.execute({ mode: 'ecs', action: 'preview' }, context);
+      assert.deepStrictEqual(executed[1].agent_runtime, args.agent_runtime);
+      assert.equal(executed[2].agent_runtime, undefined);
     } finally {
       __resetMachineResourceCacheForTest();
     }
@@ -1466,4 +1479,68 @@ describe('算力 preview 的本机采样', () => {
       else process.env.XIAOBA_MACHINE_RESOURCES = previous;
     }
   });
+});
+
+test('ECS 平台工具转发七种操作，报价登记原对话，登录凭据保留在授权工具结果', async () => {
+  const actions = ['catalog', 'preview', 'quote', 'confirm', 'status', 'release', 'credentials'];
+  const ecsId = 'ecs_0123456789abcdef0123456789abcdef';
+  const password = 'mock login phrase with punctuation: !';
+  const pending: Array<Record<string, unknown>> = [];
+  const { bridge, manager, clients } = createHarness({
+    resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
+    listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: {
+      mode: { type: 'string', enum: ['ecs', 'slurm'], default: 'slurm' },
+      action: { type: 'string', enum: actions },
+    } } }],
+    resolveBotUid: () => 982,
+    onComputeTaskPending: info => pending.push(info),
+    callTool: (_name, args) => ({
+      isError: false, contentText: 'mock result',
+      structured: { ...(args.action === 'confirm' ? {} : { quote_id: ecsId }), status: 'ready',
+        ...(args.action === 'credentials' ? { password } : {}) },
+    }),
+  });
+  await bridge.refresh();
+  const tool = manager.getTool('catsco_compute')!;
+  assert.deepEqual(tool.definition.parameters.properties.mode.enum, ['ecs', 'slurm']);
+  assert.equal(tool.definition.parameters.properties.mode.default, 'slurm');
+  assert.deepEqual(tool.definition.parameters.properties.action.enum, actions);
+  for (const action of actions) {
+    const args = { mode: 'ecs', action, ...(['confirm', 'status', 'release', 'credentials'].includes(action) ? { quote_id: ecsId } : {}) };
+    const result = await manager.executeTool({
+      id: action, type: 'function', function: { name: 'catsco_compute', arguments: JSON.stringify(args) },
+    }, [], { sessionId: action === 'quote' ? 'original-session' : 'other-session' });
+    assert.equal(result.ok, true);
+    assert.equal(result.sensitiveContent, action === 'credentials' ? true : undefined);
+    assert.equal(String(result.content).includes(password), action === 'credentials');
+    assert.deepEqual(clients.at(-1)?.calls[0].args, action === 'quote' ? { ...args, bot_uid: 982 } : args);
+  }
+  assert.deepEqual(pending, [
+    { quoteId: ecsId, toolName: 'catsco_compute', conversationSessionKey: 'original-session' },
+    { quoteId: ecsId, toolName: 'catsco_compute', conversationSessionKey: 'other-session', ecsConfirmed: true },
+  ]);
+});
+
+test('两种模式的 quote 带 bot_uid，ECS credentials 错误只保留公开错误信息', async () => {
+  const password = 'mock password value';
+  const { bridge, clients } = createHarness({
+    resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
+    resolveBotUid: () => 982,
+    callTool: (_name, args) => {
+      if (args.action !== 'credentials') return { isError: false, contentText: 'quoted' };
+      if (args.machine_index === 1) throw new Error(`transport response ${password}`);
+      return { isError: true, contentText: `compute_rental_not_ready: ${password}` };
+    },
+  });
+  for (const mode of ['ecs', 'slurm', undefined]) {
+    const args = { ...(mode ? { mode } : {}), action: 'quote' };
+    assert.equal((await bridge.executeRemoteTool('catsco_compute', args)).ok, true);
+    assert.deepEqual(clients.at(-1)?.calls[0].args, { ...args, bot_uid: 982 });
+  }
+  for (const [machineIndex, expectedCode] of [[0, 'compute_rental_not_ready'], [1, 'catsco_mcp_unreachable']]) {
+    const result = await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'credentials', machine_index: machineIndex });
+    assert.ok(!result.ok);
+    assert.equal(result.errorCode, expectedCode);
+    assert.ok(!result.message.includes(password));
+  }
 });

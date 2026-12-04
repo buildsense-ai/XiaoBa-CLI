@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Message } from '../types';
 import { ToolDefinition } from '../types/tool';
 import { estimateMessageTokens, estimateToolsTokens } from '../core/token-estimator';
@@ -121,6 +122,11 @@ export class ContextDebugLogger {
   // ─── SDK 边界记录（静态方法，供 provider 层直接调用） ───
 
   private static sdkDumpCounter = 0;
+  private static readonly privateSdkRequest = new AsyncLocalStorage<boolean>();
+
+  static withoutSdkDumps<T>(request: () => T): T {
+    return this.privateSdkRequest.run(true, request);
+  }
 
   /**
    * 记录 SDK 调用边界的原始数据
@@ -129,7 +135,7 @@ export class ContextDebugLogger {
    * @param data 原始数据（params 或 response）
    */
   static dumpSdkBoundary(stage: 'before' | 'after', requestId: string | undefined, data: object): void {
-    if (process.env.CONTEXT_DEBUG !== 'true') return;
+    if (process.env.CONTEXT_DEBUG !== 'true' || this.privateSdkRequest.getStore()) return;
     try {
       ContextDebugLogger.sdkDumpCounter++;
       const now = new Date();

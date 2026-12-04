@@ -10,7 +10,7 @@ import { Logger } from '../utils/logger';
  */
 export interface ReceiptEntryStore<T> {
   load(): T[];
-  upsert(entry: T): void;
+  upsert(entry: T): boolean | void;
   remove(id: string): void;
 }
 
@@ -64,15 +64,17 @@ export class FileReceiptEntryStore<T> implements ReceiptEntryStore<T> {
     return entries;
   }
 
-  upsert(entry: T): void {
+  upsert(entry: T): boolean {
     try {
       fs.mkdirSync(this.dir, { recursive: true });
       const file = path.join(this.dir, receiptEntryFileName(this.idOf(entry)));
       const tmp = `${file}.tmp-${process.pid}`;
       fs.writeFileSync(tmp, JSON.stringify({ version: FILE_VERSION, entry }), 'utf8');
       fs.renameSync(tmp, file);
+      return true;
     } catch (err: any) {
       Logger.warning(`[ReceiptStore] 写入${this.label}失败: ${err?.message || err}`);
+      return false;
     }
   }
 

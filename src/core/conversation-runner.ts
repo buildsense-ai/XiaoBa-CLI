@@ -55,6 +55,7 @@ import { MODEL_IMAGE_SAFETY_MESSAGE, isModelImageSafetyError } from '../utils/mo
 import { formatProviderErrorForLog } from '../utils/provider-error-log-sanitizer';
 import { renderRequiredDefaultPromptFile } from '../utils/prompt-template';
 import { PromptTraceLogger } from '../utils/prompt-trace-logger';
+import { ContextDebugLogger } from '../utils/context-debug-logger';
 import { CacheTraceObserver, type CacheTraceSink } from '../observability/cache-trace';
 import {
   isActivityCancellationError,
@@ -489,6 +490,7 @@ export class ConversationRunner {
     }
     const toolDefinitions = new Map(allTools.map(tool => [tool.name, tool]));
     const newMessages: Message[] = [];
+    const sensitiveToolResults = new Map<string, Message['content']>();
     const pendingWiki = new Map<string, WikiInjectionDisplay>();
     let nextTurnTransientHints: Message[] = [];
     let hasDeliveredMessageOutThisRun = false;
@@ -662,6 +664,7 @@ export class ConversationRunner {
       Logger.info(`[${this.sessionLabel}Turn ${turns}] 调用AI推理 (可用工具: ${requestTools.length}个)`);
 
       let response: ChatResponse;
+      const hasSensitiveToolResults = sensitiveToolResults.size > 0;
       try {
         for (const message of requestMessages) {
           if (message.role !== 'tool' || !message.syntheticObservationId) continue;
@@ -670,7 +673,15 @@ export class ConversationRunner {
           pendingWiki.delete(message.syntheticObservationId);
           this.runObservation(() => callbacks?.onWikiInjection?.(injection));
         }
-        response = await this.requestModelResponse(requestMessages, requestTools, turns, callbacks);
+        // Restore private results only at the live provider boundary, after logging and checkpointing.
+        const modelMessages = hasSensitiveToolResults ? requestMessages.map(message => {
+          const content = message.role === 'tool' && message.tool_call_id
+            ? sensitiveToolResults.get(message.tool_call_id) : undefined;
+          return content === undefined ? message : { ...message, content };
+        }) : requestMessages;
+        sensitiveToolResults.clear();
+        const request = () => this.requestModelResponse(modelMessages, requestTools, turns, callbacks);
+        response = await (hasSensitiveToolResults ? ContextDebugLogger.withoutSdkDumps(request) : request());
         if (callbacks?.onSyntheticObservationsDelivered) {
           const deliveredObservationIds = requestMessages
             .filter(m => m.role === 'tool' && typeof m.syntheticObservationId === 'string' && m.syntheticObservationId)
@@ -695,7 +706,8 @@ export class ConversationRunner {
         }
       } catch (error: any) {
         this.observeTranscript({ type: 'model_failed', model_call: turns, error_name: error?.name || 'Error' });
-        this.runObservation(() => this.promptTraceLogger.recordError(turns, error));
+        this.runObservation(() => this.promptTraceLogger.recordError(turns,
+          hasSensitiveToolResults ? '含敏感工具结果的模型请求失败' : error));
         if (this.isMessageSurface() && isModelImageSafetyError(error)) {
           this.observeTranscript({ type: 'assistant_message', text: MODEL_IMAGE_SAFETY_MESSAGE,
             phase: 'runtime_reply', model_call: turns });
@@ -740,7 +752,7 @@ export class ConversationRunner {
       // Never turn a late response into another tool execution or final reply.
       this.toolExecutionContext?.abortSignal?.throwIfAborted();
       const aiDuration = Date.now() - aiStartTime;
-      this.runObservation(() => this.promptTraceLogger.recordResponse(turns, response, aiDuration));
+      this.runObservation(() => this.promptTraceLogger.recordResponse(turns, response, aiDuration, hasSensitiveToolResults));
       Logger.info(`[${this.sessionLabel}Turn ${turns}] AI推理完成，耗时: ${aiDuration}ms`);
 
       if (response.usage) {
@@ -1020,6 +1032,10 @@ export class ConversationRunner {
       newMessages.push(...turnMessages);
 
       for (const record of executionRecords) {
+        if (record.result.sensitiveContent) {
+          sensitiveToolResults.set(record.result.tool_call_id,
+            prependToolTargetContext(record.result.content, record.result.targetContext));
+        }
         const transcriptMode = this.getToolTranscriptMode(record.toolName, toolDefinitions);
         if (this.shouldNormalizeOutboundRecord(record, transcriptMode)) {
           const outbound = this.buildOutboundAssistantMessage(record, toolDefinitions);
@@ -2331,6 +2347,8 @@ export class ConversationRunner {
       throw error;
     }
     const toolDuration = Date.now() - toolStart;
+    const reportContent = result.sensitiveContent ? '敏感工具结果已隐藏。' : result.content;
+    const reportText = contentToString(reportContent);
     if (this.activityObserver && activityCallId) {
       this.emitActivityToolEndFromResult(
         activityCallId,
@@ -2341,14 +2359,14 @@ export class ConversationRunner {
       );
     }
     if (this.onTranscript) this.runObservation(() => {
-      const transcriptResult = sessionToolTranscriptContent(result.content);
+      const transcriptResult = sessionToolTranscriptContent(reportContent);
       this.observeTranscript({ type: 'tool_finished', call_id: toolUseId, name: toolName,
         result: transcriptResult.text, ...(transcriptResult.attachments && { attachments: transcriptResult.attachments }), duration_ms: toolDuration });
     });
     this.metrics.recordToolCall(toolName, toolDuration);
-    this.promptTraceLogger.recordToolResult(turns, toolCall, result, toolDuration);
-    Logger.info(`[${this.sessionLabel}Turn ${turns}] 工具完成: ${toolName} | 耗时: ${toolDuration}ms | 结果: ${ConversationRunner.truncateForLog(contentToString(result.content), 300)}`);
-    callbacks?.onToolEnd?.(toolName, toolUseId, contentToString(result.content));
+    this.promptTraceLogger.recordToolResult(turns, toolCall, { ...result, content: reportContent }, toolDuration);
+    Logger.info(`[${this.sessionLabel}Turn ${turns}] 工具完成: ${toolName} | 耗时: ${toolDuration}ms | 结果: ${ConversationRunner.truncateForLog(reportText, 300)}`);
+    callbacks?.onToolEnd?.(toolName, toolUseId, reportText);
 
     const deliveredOutbound = (
       (transcriptMode === 'outbound_message' || transcriptMode === 'outbound_file')
@@ -2356,8 +2374,8 @@ export class ConversationRunner {
       && !result.errorCode
     );
 
-    const toolContent = prependToolTargetContext(result.content, result.targetContext);
-    this.handleToolDisplay(toolCall, contentToString(result.content), callbacks);
+    const toolContent = prependToolTargetContext(reportContent, result.targetContext);
+    this.handleToolDisplay(toolCall, reportText, callbacks);
     return {
       record: {
         toolCall,

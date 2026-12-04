@@ -1,17 +1,19 @@
-import { test, type TestContext } from 'node:test';
+import { after, test, type TestContext } from 'node:test';
 import * as assert from 'node:assert';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { CatsCompanyBot } from '../src/catscompany';
+import { CatsClient, type CatsComputeTaskReceipt } from '../src/catscompany/client';
 import { BUSY_MESSAGE } from '../src/core/agent-session';
 import { computeTaskReceiptRouter } from '../src/catscompany/compute-task-receipts';
 import { serviceRunReceiptRouter } from '../src/catscompany/service-run-receipts';
 
 // 回执单例第一次用到登记时才解析数据目录，所以这里必须在任何 track() 之前设好，
 // 免得测试把 pending 文件写进仓库。
-const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-compute-receipts-'));
+const dataRoot = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR ?? os.tmpdir(), 'xiaoba-compute-receipts-'));
 process.env.XIAOBA_USER_DATA_DIR = dataRoot;
+after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
 
 const TOPIC = 'p2p_38_982';
 const SESSION_KEY = `session:test:${TOPIC}`;
@@ -255,4 +257,63 @@ test('重启后重放已认领的服务回执，说完就删登记', async (t) =
 
   assert.deepEqual(replies, ['模型已经总结完毕']);
   assert.equal(serviceRunReceiptRouter.claimedTasks().length, 0);
+});
+
+test('ECS WebSocket 就绪、到期和结算回执各自确认，摘要不带登录凭据', async t => {
+  const { bot, replies, feedback } = harness(t, { paused: true });
+  const quoteId = `ecs_${'d'.repeat(32)}`;
+  trackQuote(quoteId);
+  const client = new CatsClient({ serverUrl: 'ws://127.0.0.1:1', apiKey: 'test-key' });
+  const deliveries: Promise<void>[] = [];
+  client.on('message', () => assert.fail('租用回执不应发出普通消息事件'));
+  client.on('compute_task_receipt', (receipt: CatsComputeTaskReceipt) => {
+    deliveries.push(bot.handleComputeTaskReceipt(receipt));
+  });
+  const ready = { kind: 'ecs', event: 'ready', receipt_id: 'ecs-ready', quote_id: quoteId, machine_index: 0,
+    progress: { password: 'synthetic password phrase' } };
+  const emitReceipt = async (receipt: object): Promise<void> => {
+    (client as any).handleMessage({ compute_task_receipt: receipt });
+    await deliveries.at(-1);
+  };
+  await emitReceipt(ready);
+  await emitReceipt(ready);
+  await emitReceipt({ ...ready, event: 'expiring', receipt_id: 'ecs-expiring' });
+  assert.equal(computeTaskReceiptRouter.pendingCount, 1);
+  await emitReceipt({ ...ready, event: 'settled', receipt_id: 'ecs-settled', charged_units: 3_000_000 });
+  assert.equal(deliveries.length, 4);
+  assert.equal(replies.length, 3);
+  assert.match(replies[0], /ECS 租用已就绪.*机器编号 0/);
+  assert.match(replies[1], /ECS 租用即将到期/);
+  assert.match(replies[2], /ECS 租用已结算.*实际扣费 3\.00 积分/);
+  assert.doesNotMatch(JSON.stringify({ replies, feedback }), /synthetic password phrase|Slurm/);
+  assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
+});
+
+test('ECS 重连不会重放正在投递的回执', async t => {
+  const { bot, replies } = harness(t, { paused: true });
+  const quoteId = `ecs_${'e'.repeat(32)}`;
+  trackQuote(quoteId);
+  const receipt: CatsComputeTaskReceipt = { kind: 'ecs', event: 'failed', quote_id: quoteId, receipt_id: 'ecs-reconnecting' };
+  let releaseReply!: () => void;
+  const replyInProgress = new Promise<void>(resolve => { releaseReply = resolve; });
+  let replyStarted!: () => void;
+  const started = new Promise<void>(resolve => { replyStarted = resolve; });
+  bot.sender.reply = async (_topic: string, text: string) => {
+    replies.push(text);
+    if (replies.length === 1) {
+      replyStarted();
+      await replyInProgress;
+    }
+  };
+  const delivery = bot.handleComputeTaskReceipt(receipt);
+  await started;
+  try {
+    await bot.replayPendingReceipts();
+    assert.equal(replies.length, 1);
+  } finally {
+    releaseReply();
+    await delivery;
+  }
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
 });

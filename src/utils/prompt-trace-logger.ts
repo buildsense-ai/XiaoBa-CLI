@@ -58,7 +58,7 @@ export class PromptTraceLogger {
     });
   }
 
-  recordResponse(turn: number, response: ChatResponse, durationMs: number): void {
+  recordResponse(turn: number, response: ChatResponse, durationMs: number, sensitiveRequest = false): void {
     if (!this.enabled) return;
 
     this.append({
@@ -72,8 +72,8 @@ export class PromptTraceLogger {
       usage: response.usage,
       stop_reason: response.stopReason,
       content_length: typeof response.content === 'string' ? response.content.length : 0,
-      content_preview: preview(response.content || '', responsePreviewLimit(this.env)),
-      tool_calls: summarizeToolCalls(response.toolCalls || [], this.env),
+      content_preview: sensitiveRequest ? undefined : preview(response.content || '', responsePreviewLimit(this.env)),
+      tool_calls: sensitiveRequest ? undefined : summarizeToolCalls(response.toolCalls || [], this.env),
     });
   }
 

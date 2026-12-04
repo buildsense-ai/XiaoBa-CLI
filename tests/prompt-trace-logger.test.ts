@@ -6,6 +6,7 @@ import * as path from 'path';
 import { ConversationRunner } from '../src/core/conversation-runner';
 import type { ChatResponse, Message } from '../src/types';
 import type { ToolCall, ToolDefinition, ToolExecutor, ToolResult } from '../src/types/tool';
+import { Logger } from '../src/utils/logger';
 
 function tool(name: string): ToolDefinition {
   return {
@@ -165,6 +166,51 @@ test('prompt trace stays silent when disabled', async () => {
     restoreEnv('XIAOBA_PROMPT_TRACE_DIR', originalTraceDir);
     fs.rmSync(traceDir, { recursive: true, force: true });
   }
+});
+
+test('sensitive tool output reaches only the live model input, with redacted summaries and trace previews', async t => {
+  const password = 'synthetic pass phrase, with punctuation !';
+  const traceDir = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR ?? os.tmpdir(), 'xiaoba-ecs-prompt-trace-'));
+  const traceEnv = {
+    XIAOBA_PROMPT_TRACE: 'true', XIAOBA_PROMPT_TRACE_CONTENT: 'true', XIAOBA_PROMPT_TRACE_DIR: traceDir,
+  };
+  for (const [key, value] of Object.entries(traceEnv)) {
+    const original = process.env[key];
+    t.after(() => restoreEnv(key, original));
+    process.env[key] = value;
+  }
+  t.after(() => fs.rmSync(traceDir, { recursive: true, force: true }));
+  const toolCall: ToolCall = { id: 'ecs-credentials', type: 'function', function: {
+    name: 'catsco_compute', arguments: '{"mode":"ecs","action":"credentials"}',
+  } };
+  const executor: ToolExecutor = {
+    getToolDefinitions: () => [tool('catsco_compute')],
+    executeTool: async () => ({ tool_call_id: toolCall.id, role: 'tool', name: toolCall.function.name,
+      ok: true, sensitiveContent: true, content: password }),
+  };
+  const summaries: string[] = [];
+  const logs: string[] = [];
+  t.mock.method(Logger, 'info', (message: string) => { logs.push(message); });
+  let calls = 0;
+  const runner = new ConversationRunner({
+    ...createTraceAI(),
+    async chatStream(messages: Message[]): Promise<ChatResponse> {
+      if (++calls === 1) return { content: '', toolCalls: [toolCall] };
+      assert.equal(messages.find(message => message.tool_call_id === toolCall.id)?.content, password);
+      return { content: 'Retrieved credentials.', toolCalls: [] };
+    },
+  } as any, executor, {
+    stream: true,
+    toolExecutionContext: { sessionId: 'prompt-trace:ecs', workingDirectory: traceDir },
+    beforeModelRequest: async messages => assert.ok(!JSON.stringify(messages).includes(password)),
+  });
+  const run = await runner.run([{ role: 'user', content: 'Fetch my rental login credentials.' }], {
+    onToolEnd: (_name, _id, result) => { summaries.push(result); },
+  });
+  assert.equal(calls, 2);
+  assert.deepEqual(summaries, ['敏感工具结果已隐藏。']);
+  assert.ok(logs.some(message => message.includes('敏感工具结果已隐藏。')));
+  assert.ok(!JSON.stringify({ logs, messages: run.newMessages, trace: readTraceEntries(traceDir) }).includes(password));
 });
 
 function readTraceEntries(root: string): any[] {
