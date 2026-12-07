@@ -3,6 +3,7 @@ import * as assert from 'node:assert';
 import {
   isPrimaryModelToolCallingCapable,
   isPrimaryModelVisionCapable,
+  resolvePrimaryModelVisionCapability,
 } from '../src/utils/model-capabilities';
 import { RELAY_MODEL_PROFILES, findRelayModelProfile } from '../src/utils/relay-model-profiles';
 
@@ -48,6 +49,34 @@ describe('model capabilities', () => {
       }),
       true,
     );
+  });
+
+  test('recognizes MiniMax M4 on known endpoints without requiring cloud metadata or a probe', async () => {
+    const config = { provider: 'anthropic' as const, model: ' MiniMax-M4 ' };
+    for (const apiUrl of [
+      'https://relay.catsco.cc/anthropic',
+      'https://relay.catsco.cn/anthropic',
+      'https://api.minimaxi.com/anthropic',
+      'https://api.minimax.io/anthropic',
+    ]) {
+      const model = { ...config, apiUrl };
+      assert.strictEqual(isPrimaryModelVisionCapable(model), true, apiUrl);
+      assert.strictEqual(await resolvePrimaryModelVisionCapability(model), 'supported', apiUrl);
+    }
+
+    const disabled = {
+      ...config, apiUrl: 'https://relay.catsco.cc/anthropic', modelCapabilities: { vision: false },
+    };
+    assert.strictEqual(isPrimaryModelVisionCapable(disabled), false);
+    assert.strictEqual(await resolvePrimaryModelVisionCapability(disabled), 'unsupported');
+    const responses = {
+      ...config, provider: 'openai' as const, openaiApiMode: 'responses' as const, apiUrl: 'https://relay.catsco.cc/v1',
+    };
+    assert.strictEqual(isPrimaryModelVisionCapable(responses), false);
+    assert.strictEqual(await resolvePrimaryModelVisionCapability(responses), 'unknown');
+    assert.strictEqual(await resolvePrimaryModelVisionCapability({
+      ...config, apiUrl: 'https://api.minimax.io.example.com/anthropic',
+    }), 'unknown');
   });
 
   test('uses explicit relay model profiles for CatsCo relay vision capabilities', () => {

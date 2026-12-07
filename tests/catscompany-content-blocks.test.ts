@@ -697,7 +697,7 @@ describe('CatsCo content blocks', () => {
     assert.equal(bot.messageQueue.has('session:v2:catscompany:p2p:p2p_1_2:agent:usr43'), false);
   });
 
-  test('builds direct image blocks for MiniMax M3 relay model', async () => {
+  test('builds direct image blocks for the MiniMax M4 relay model without cloud metadata', async () => {
     const bot = Object.create(CatsCompanyBot.prototype) as any;
     const temp = createTempPng('red-blue.png');
 
@@ -706,7 +706,7 @@ describe('CatsCo content blocks', () => {
         {
           provider: 'anthropic',
           apiUrl: 'https://relay.catsco.cc/anthropic',
-          model: 'MiniMax-M3',
+          model: 'MiniMax-M4',
         },
         () => bot.buildMultimodalMessage('看图', [{
           type: 'image',

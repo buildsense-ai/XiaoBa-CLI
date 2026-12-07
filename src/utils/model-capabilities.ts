@@ -35,11 +35,19 @@ function includesAny(value: string, patterns: RegExp[]): boolean {
   return patterns.some(pattern => pattern.test(value));
 }
 
-export function isPrimaryModelVisionCapable(config: Pick<ChatConfig, 'apiUrl' | 'model' | 'provider' | 'modelCapabilities'>): boolean {
+function isKnownMiniMaxM4VisionModel(model: string, apiUrl: string, config: Pick<ChatConfig, 'provider' | 'openaiApiMode'>): boolean {
+  if (config.provider === 'openai' && config.openaiApiMode === 'responses') return false;
+  return model === 'minimax-m4' && (
+    isCatsRelayApiBase(apiUrl) || /^https:\/\/api\.minimax(?:i\.com|\.io)(?:\/|$)/.test(apiUrl)
+  );
+}
+
+export function isPrimaryModelVisionCapable(config: Pick<ChatConfig, 'apiUrl' | 'model' | 'provider' | 'openaiApiMode' | 'modelCapabilities'>): boolean {
   if (config.modelCapabilities?.vision !== undefined) return config.modelCapabilities.vision;
   const apiUrl = (config.apiUrl || '').toLowerCase();
   const model = (config.model || '').trim();
   const modelKey = model.toLowerCase();
+  if (isKnownMiniMaxM4VisionModel(modelKey, apiUrl, config)) return true;
   const isRelay = isCatsRelayApiBase(apiUrl);
   if (isRelay) {
     const relayProfile = findRelayModelProfile(model);
@@ -76,6 +84,7 @@ export async function resolvePrimaryModelVisionCapability(
   const apiUrl = (config.apiUrl || '').toLowerCase();
   const model = (config.model || '').trim();
   const modelKey = model.toLowerCase();
+  if (isKnownMiniMaxM4VisionModel(modelKey, apiUrl, config)) return 'supported';
   if (isCatsRelayApiBase(apiUrl)) {
     const relayProfile = findRelayModelProfile(model);
     if (relayProfile?.capabilities.vision !== undefined) {
