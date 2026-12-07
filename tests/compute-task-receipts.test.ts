@@ -9,6 +9,7 @@ import {
   buildComputeTaskReceiptBusySummary,
   buildComputeTaskReceiptPrompt,
   buildComputeTaskReceiptSummary,
+  type ConsumedComputeTaskReceipt,
   type EcsComputeTaskReceipt,
   type PendingComputeTask,
   type PendingComputeTaskStore,
@@ -319,6 +320,32 @@ describe('buildComputeTaskReceiptBusySummary', () => {
     assert.doesNotMatch(text, /暂停/);
     assert.doesNotMatch(text, /请把最终结果和实际扣费简要告知用户/);
   });
+});
+
+test('历史 Slurm 回执保留作业结果与小额扣费，隐藏内部操作信息', () => {
+  const consumed: ConsumedComputeTaskReceipt = {
+    receipt: {
+      status: 'failed', charged_units: 120, error: 'EOP request ID private-request',
+      progress: {
+        slurm_job_id: '42', slurm_state: 'FAILED', slurm_exit_code: '1:0',
+        released_at: '2026-12-07T00:00:00Z', output: 'job output',
+        master_order_id: 'private-order', instance_ids: ['private-instance'],
+        problem: 'Slurm ended in FAILED with exit code 1:0',
+      },
+    },
+    task: { quoteId: 'hpc_legacy', toolName: 'catsco_compute', trackedAt: 0 },
+  };
+  const prompt = buildComputeTaskReceiptPrompt(consumed);
+  assert.match(prompt, /"slurm_job_id":"42"/);
+  assert.match(prompt, /"released_at"/);
+  for (const text of [prompt, buildComputeTaskReceiptSummary(consumed)]) {
+    assert.match(text, /job output/);
+    assert.match(text, /Slurm ended in FAILED with exit code 1:0/);
+    assert.match(text, /实际扣费 0\.00012 积分/);
+    assert.doesNotMatch(text, /private-|master_order_id|instance_ids|EOP/);
+  }
+  const zero = buildComputeTaskReceiptSummary({ ...consumed, receipt: { ...consumed.receipt, charged_units: 0 } });
+  assert.match(zero, /实际扣费 0\.00 积分/);
 });
 
 describe('buildComputeTaskReceiptPrompt 的扣费口径', () => {

@@ -167,12 +167,12 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   invalid_compute_requirements: 'preview 的资源需求写法不合法：topology 只能是 independent_shards 或 distributed（independent_shards 用 shards，distributed 用 nodes），logical_cpus / memory_mib 必须大于 0。',
   compute_task_not_found: '找不到这个报价或任务：确认 quote_id 是否正确、是否属于当前账号；过期报价请重新报价。',
   compute_task_unavailable: '算力服务当前不可用（平台侧未就绪或未配置）。告诉用户稍后再试，不要反复重试。',
-  compute_credit_insufficient: '积分不足，预占不了这笔上限：告诉用户余额不够，可以减小节点数或时限后重新报价。',
-  compute_action_required: '缺少 action。Slurm 支持 catalog / preview / quote / status / confirm，ECS 另支持 release / credentials。',
-  compute_rental_unavailable: 'ECS 租用服务暂不可用，请稍后再试。',
-  invalid_compute_rental: 'ECS 租用参数不合法，请用 mode=ecs 的 catalog 核对可用规格和参数。',
-  compute_rental_not_ready: 'ECS 实例尚未就绪，请查询租用状态或等待就绪通知。',
-  compute_rental_credentials_unavailable: '当前无法获取 ECS 登录凭据，请查询租用状态。',
+  compute_credit_insufficient: '积分不足，无法按报价上限预占。可缩短使用时长，按任务需求减少机器台数或作业节点数，再重新报价。',
+  compute_action_required: '请指定 action。算力任务和按量云主机支持 catalog、preview、quote、confirm、status，按量云主机还支持 release 和 credentials。',
+  compute_rental_unavailable: '按量云主机暂不可用，请稍后再试。',
+  invalid_compute_rental: '云主机租用参数不合法。先用 mode=ecs、action=catalog 查询选项，再按任务需求填写配置。',
+  compute_rental_not_ready: '云主机尚未就绪，请查询租用状态或等待就绪通知。',
+  compute_rental_credentials_unavailable: '当前无法获取云主机登录凭据，请查询租用状态。',
   bot_not_owned_by_caller: '上报的 bot 不属于当前登录账号，平台拒绝了这次调用。',
 };
 
@@ -636,7 +636,7 @@ export class CatsCoMcpToolBridge {
         const content = text && structured && text !== structured
           ? `${text}\n\n${structured}` : text || structured;
         if (content) return { ok: true, content, ...(isCredentials ? { sensitiveContent: true } : {}) };
-        return { ok: false, errorCode: 'catsco_empty_result', message: '平台未返回 ECS 租用结果。' };
+        return { ok: false, errorCode: 'catsco_empty_result', message: '平台未返回云主机租用结果。' };
       }
       let envelope = parseServiceRunEnvelope(first.structured);
       // degraded：轮询通道坏了导致「仍在运行」这个结论不可信时，把原因带给结果文本。
@@ -670,7 +670,7 @@ export class CatsCoMcpToolBridge {
       return result;
     } catch (error: any) {
       if (isCredentials) {
-        return { ok: false, errorCode: 'catsco_mcp_unreachable', message: 'ECS 登录凭据请求失败，请稍后再试。', retryable: true };
+        return { ok: false, errorCode: 'catsco_mcp_unreachable', message: '云主机登录凭据请求失败，请稍后再试。', retryable: true };
       }
       // 协议级 unknown tool（-32602）：平台在会话期间被撤订阅/工具下线的典型表现
       // （服务端每请求重建工具面，旧工具面里的工具名会直接被拒）。这不是网络问题，
