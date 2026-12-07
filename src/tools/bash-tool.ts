@@ -7,6 +7,7 @@ import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from 
 import { Logger } from '../utils/logger';
 import { withArtifactContextRefEnvironment } from '../utils/artifact-context-ref';
 import { withArtifactTaskRefEnvironment } from '../utils/artifact-task-ref';
+import { PathResolver } from '../utils/path-resolver';
 import { resolveRuntimeEnvironment } from '../utils/runtime-environment';
 import { isToolAllowed, isBashCommandAllowed } from '../utils/safety';
 import { executeRouteIfRemote, resolveExecutionRoute, targetParameterDescription } from './execution-router';
@@ -240,7 +241,8 @@ export class ShellTool implements Tool {
 
     const startTime = Date.now();
     const runtimeEnvironment = resolveRuntimeEnvironment({
-      env: process.env,
+      // Child commands can run in a workspace outside the Agent's data root.
+      env: { ...process.env, XIAOBA_USER_DATA_DIR: PathResolver.getRuntimeDataRoot() },
       probeVersion: false,
     });
     const isolatedEnvironment = withTrustedBotSkillConnectorEnvironment(

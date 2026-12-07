@@ -104,6 +104,24 @@ describe('trusted Bot Skill script execution', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
+  test('passes the Agent data root to shell scripts run from another directory', async () => {
+    const previousLegacyRoot = process.env.CATSCO_USER_DATA_DIR;
+    const script = path.join(workspaceRoot, 'print-runtime-root.mjs');
+    fs.writeFileSync(script, 'console.log(JSON.stringify([process.cwd(), process.env.XIAOBA_USER_DATA_DIR]));');
+    delete process.env.XIAOBA_USER_DATA_DIR;
+    process.env.CATSCO_USER_DATA_DIR = runtimeRoot;
+    try {
+      const result = await new ShellTool().execute({ command: `node "${script}"`, cwd: workspaceRoot }, catsContext());
+      assert.equal(result.ok, true);
+      assert.ok(result.ok && String(result.content).includes(JSON.stringify([workspaceRoot, runtimeRoot])));
+      assert.equal(process.env.XIAOBA_USER_DATA_DIR, undefined);
+    } finally {
+      process.env.XIAOBA_USER_DATA_DIR = runtimeRoot;
+      if (previousLegacyRoot === undefined) delete process.env.CATSCO_USER_DATA_DIR;
+      else process.env.CATSCO_USER_DATA_DIR = previousLegacyRoot;
+    }
+  });
+
   test('runs the current Bot verified SkillHub Node entrypoint without a shell', async () => {
     const output = path.join(workspaceRoot, 'direct-run.json');
     const command = `node "${scriptPath}" "${output}" "hello world"`;
