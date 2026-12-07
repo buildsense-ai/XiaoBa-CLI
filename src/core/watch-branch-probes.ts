@@ -31,6 +31,8 @@ export interface WatchBranchProbeExecutionRequest {
   branchId: string;
   sessionKey: string;
   deviceGrantSessionKey?: string;
+  /** Optional disambiguation hint passed by watch_run_probe when the branch is unpinned and no session default device is selected. */
+  targetDeviceId?: string;
   probe: WatchBranchProbeTemplate;
   command: string;
   params: Record<string, string>;

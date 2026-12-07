@@ -13,6 +13,7 @@ import {
   normalizeBoundedText,
   normalizeTargetRef,
   normalizeWatchBranchBoardStatus,
+  parseExplicitTargetDeviceId,
   sanitizeBranchId,
   WatchBranchBoardStatus,
   WatchBranchPendingNotification,
@@ -104,6 +105,7 @@ export interface StartWatchBranchInput {
   watchPaths?: string[];
   replaceExisting?: boolean;
   targetRef?: string;
+  targetDeviceId?: string;
   initialBoardStatus?: WatchBranchBoardStatus;
 }
 
@@ -126,6 +128,11 @@ export interface WatchBranchManagerOptions {
   probes?: readonly WatchBranchProbeTemplate[];
   /** Runtime executor for operator-approved Watch Branch probes. */
   probeExecutor?: WatchBranchProbeExecutor;
+  /** Optional host hook to canonicalize an explicit target_device_id (e.g. displayName -> stable deviceId + ownerUserId) at bind time. */
+  resolveTargetDevice?: (
+    ctx: WatchBranchSessionContext,
+    rawTargetDevice: string,
+  ) => { ok: true; deviceId: string; ownerUserId?: string } | { ok: false; code: string; error: string };
   /** Optional lifecycle hook invoked when a session's active Watch Branch count changes. */
   onActiveCountChange?: (sessionKey: string, activeCount: number) => void;
   maxConcurrentPasses?: number;
@@ -340,6 +347,7 @@ export class WatchBranchManager {
   private readonly getParentSessionStatus?: (sessionKey: string) => WatchBranchParentSessionRuntimeInfo | undefined;
   private readonly probes: readonly WatchBranchProbeTemplate[];
   private readonly probeExecutor?: WatchBranchProbeExecutor;
+  private readonly resolveTargetDevice?: WatchBranchManagerOptions['resolveTargetDevice'];
   private readonly onActiveCountChange?: (sessionKey: string, activeCount: number) => void;
   private readonly maxConcurrentPasses: number;
   private readonly forceAiEveryNSkips: number;
@@ -368,6 +376,7 @@ export class WatchBranchManager {
     this.getParentSessionStatus = options.getParentSessionStatus;
     this.probes = options.probes ? [...options.probes] : [];
     this.probeExecutor = options.probeExecutor;
+    this.resolveTargetDevice = options.resolveTargetDevice;
     this.onActiveCountChange = options.onActiveCountChange;
     this.maxConcurrentPasses = Math.max(1, options.maxConcurrentPasses ?? DEFAULT_MAX_CONCURRENT_PASSES);
     this.forceAiEveryNSkips = Math.max(1, options.forceAiEveryNSkips ?? DEFAULT_FORCE_AI_EVERY_N_SKIPS);
@@ -725,6 +734,24 @@ export class WatchBranchManager {
       ? Array.from(new Set(input.watchPaths.map(p => String(p || '').trim()).filter(Boolean))).slice(0, MAX_WATCH_PATHS)
       : [];
     const targetRef = normalizeTargetRef(input.targetRef);
+    const parsedTargetDevice = parseExplicitTargetDeviceId(input.targetDeviceId);
+    if (parsedTargetDevice.kind === 'invalid') {
+      return { ok: false, code: 'INVALID_ARGUMENTS', error: parsedTargetDevice.error };
+    }
+    let resolvedTargetDeviceId: string | undefined;
+    let resolvedTargetDeviceOwnerId: string | undefined;
+    if (parsedTargetDevice.kind === 'valid') {
+      if (this.resolveTargetDevice) {
+        const canonical = this.resolveTargetDevice(ctx, parsedTargetDevice.value);
+        if (!canonical.ok) {
+          return { ok: false, code: canonical.code, error: canonical.error };
+        }
+        resolvedTargetDeviceId = canonical.deviceId;
+        resolvedTargetDeviceOwnerId = canonical.ownerUserId;
+      } else {
+        resolvedTargetDeviceId = parsedTargetDevice.value;
+      }
+    }
     const initialBoardStatus = normalizeWatchBranchBoardStatus(input.initialBoardStatus, nowMs);
     const initialDelayMs = typeof input.initialDelaySec === 'number' && Number.isFinite(input.initialDelaySec)
       ? clampWatchIntervalMs(input.initialDelaySec * 1000)
@@ -795,6 +822,13 @@ export class WatchBranchManager {
           if (cur.boardStatus) {
             cur.boardStatus = { ...cur.boardStatus, targetRef, updatedAt: nowMs };
           }
+        }
+        if (parsedTargetDevice.kind === 'clear') {
+          cur.targetDeviceId = undefined;
+          cur.targetDeviceOwnerId = undefined;
+        } else if (parsedTargetDevice.kind === 'valid') {
+          cur.targetDeviceId = resolvedTargetDeviceId;
+          cur.targetDeviceOwnerId = resolvedTargetDeviceOwnerId;
         }
         if (initialBoardStatus) {
           cur.boardStatus = {
@@ -890,6 +924,8 @@ export class WatchBranchManager {
       memo: '',
       lastStatusSummary: resolvedBoardStatus?.headline || '已启动值守，等待首次巡检',
       ...(targetRef ? { targetRef } : {}),
+      ...(resolvedTargetDeviceId ? { targetDeviceId: resolvedTargetDeviceId } : {}),
+      ...(resolvedTargetDeviceId && resolvedTargetDeviceOwnerId ? { targetDeviceOwnerId: resolvedTargetDeviceOwnerId } : {}),
       ...(resolvedBoardStatus ? { boardStatus: resolvedBoardStatus } : {}),
       intervalMs,
       nextCheckAt: nowMs + initialDelayMs,

@@ -1,5 +1,5 @@
 import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
-import type { WatchBranchRecord } from '../core/watch-branch-store';
+import { parseExplicitTargetDeviceId, type WatchBranchRecord } from '../core/watch-branch-store';
 
 function formatBranchLine(rec: WatchBranchRecord): string {
   const nextStr = rec.status === 'active'
@@ -12,6 +12,7 @@ function formatBranchLine(rec: WatchBranchRecord): string {
     `- [${rec.status}] ${rec.branchId}`,
     `进度=${rec.checkCount}/${rec.maxChecks}`,
     `间隔=${Math.round(rec.intervalMs / 1000)}s`,
+    ...(rec.targetDeviceId ? [`目标设备=${rec.targetDeviceId}`] : []),
     nextStr,
     `最新状态=${rec.lastStatusSummary || '(无)'}${memoPreview}`,
   ].join(' | ');
@@ -65,6 +66,10 @@ export class StartWatchBranchTool implements Tool {
           type: 'string',
           description: '可选。关联的外部目标标识（如案例 ID、作业 ID 或请求 ID，最多 128 字符），用于实时看板关联展示。',
         },
+        target_device_id: {
+          type: 'string',
+          description: '可选。当会话中存在多台已授权远程设备且未指定默认设备时，显式绑定只读探针要访问的目标设备 ID 或精确设备名（如 PC-20250808YJEP）；仍受发起者本人的有效授权校验。传空字符串可清除已有绑定。',
+        },
       },
       required: ['goal'],
     },
@@ -80,6 +85,15 @@ export class StartWatchBranchTool implements Tool {
       };
     }
 
+    const parsedTargetDevice = parseExplicitTargetDeviceId(args?.target_device_id);
+    if (parsedTargetDevice.kind === 'invalid') {
+      return {
+        ok: false,
+        errorCode: 'INVALID_TOOL_ARGUMENTS',
+        message: `启动 Watch Branch 失败（INVALID_ARGUMENTS）：${parsedTargetDevice.error}`,
+      };
+    }
+
     const res = await runtime.startOrUpdate({
       branchId: typeof args?.branch_id === 'string' ? args.branch_id : undefined,
       goal: String(args?.goal || ''),
@@ -90,6 +104,9 @@ export class StartWatchBranchTool implements Tool {
       watchPaths: Array.isArray(args?.watch_paths) ? args.watch_paths.map((v: unknown) => String(v || '')) : undefined,
       replaceExisting: args?.replace_existing === true,
       targetRef: typeof args?.target_ref === 'string' ? args.target_ref : undefined,
+      targetDeviceId: parsedTargetDevice.kind === 'clear'
+        ? ''
+        : (parsedTargetDevice.kind === 'valid' ? parsedTargetDevice.value : undefined),
     }, context.workingDirectory);
 
     if (!res.ok) {
@@ -111,6 +128,7 @@ export class StartWatchBranchTool implements Tool {
         : '',
       '权限模式：严格只读沙箱 (watch_read_file/watch_glob/watch_grep/watch_parent_status)',
       rec.targetRef ? `关联目标标识：${rec.targetRef}` : '',
+      rec.targetDeviceId ? `绑定探针目标设备：${rec.targetDeviceId}` : '',
     ];
     if (diag && diag.resolved.length > 0) {
       lines.push(`监控路径（已就绪）：${diag.resolved.join(', ')}`);
