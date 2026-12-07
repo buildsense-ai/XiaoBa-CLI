@@ -192,6 +192,32 @@ describe('AnthropicProvider runtime feedback boundary', () => {
     assert.deepStrictEqual(seenParams.output_config, { effort: 'max' });
   });
 
+  test('sends the selected MiniMax M4 effort through the Anthropic provider', async () => {
+    for (const effort of ['low', 'medium', 'high', 'xhigh', 'max', 'default', 'disabled', 'none', 'minimal'] as const) {
+      const provider = new AnthropicProvider({
+        apiKey: 'test-key',
+        apiUrl: 'https://relay.catsco.cc/anthropic',
+        model: 'MiniMax-M4',
+        reasoningEffort: effort,
+      });
+      let seenParams: any;
+      (provider as any).client.messages.create = async (params: any) => {
+        seenParams = params;
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        };
+      };
+
+      await provider.chat([{ role: 'user', content: 'hello' }]);
+
+      const supported = ['low', 'medium', 'high', 'xhigh', 'max'].includes(effort);
+      assert.deepStrictEqual(seenParams.output_config, supported ? { effort } : undefined, effort);
+      assert.equal(seenParams.thinking, undefined, effort);
+    }
+  });
+
   test('does not inject Anthropic-compatible reasoning fields for default or unsupported models', async () => {
     const deepseekDefault = new AnthropicProvider({
       apiKey: 'test-key',

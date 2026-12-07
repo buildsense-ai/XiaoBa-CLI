@@ -153,7 +153,7 @@ describe('ToolManager - ToolExecutionResult 统一处理', () => {
     }
   });
 
-  test('read_file returns a direct image block for MiniMax M3 relay model', async () => {
+  test('read_file returns a direct image block for MiniMax M4 without cloud metadata', async () => {
     const previousConfigPath = process.env.XIAOBA_CONFIG_PATH;
     const previousProvider = process.env.GAUZ_LLM_PROVIDER;
     const previousApiBase = process.env.GAUZ_LLM_API_BASE;
@@ -161,14 +161,14 @@ describe('ToolManager - ToolExecutionResult 统一处理', () => {
     process.env.XIAOBA_CONFIG_PATH = path.join(testRoot, 'missing-config.json');
     process.env.GAUZ_LLM_PROVIDER = 'anthropic';
     process.env.GAUZ_LLM_API_BASE = 'https://relay.catsco.cc/anthropic';
-    process.env.GAUZ_LLM_MODEL = 'MiniMax-M3';
+    process.env.GAUZ_LLM_MODEL = 'MiniMax-M4';
 
     try {
-      const filePath = path.join(testRoot, 'm3-image.png');
+      const filePath = path.join(testRoot, 'm4-image.png');
       fs.writeFileSync(filePath, Buffer.from(ONE_PIXEL_PNG_BASE64, 'base64'));
 
       const result = await manager.executeTool(
-        { id: 't2_m3_img', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ file_path: filePath }) } },
+        { id: 't2_m4_img', type: 'function', function: { name: 'read_file', arguments: JSON.stringify({ file_path: filePath }) } },
         [{ role: 'user', content: '帮我看看图里有什么' }],
       );
 

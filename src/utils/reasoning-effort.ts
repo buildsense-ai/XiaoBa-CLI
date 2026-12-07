@@ -62,6 +62,13 @@ export function applyAnthropicReasoningOptions(params: Record<string, unknown>, 
   const effort = normalizeReasoningEffort(config.reasoningEffort);
   if (!effort || effort === 'default') return;
 
+  if (config.model?.trim().toLowerCase() === 'minimax-m4') {
+    if (['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
+      params.output_config = { effort };
+    }
+    return;
+  }
+
   const family = inferReasoningModelFamily(config);
   if (!family) return;
   if (family === 'gpt56') return;
