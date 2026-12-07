@@ -9,6 +9,7 @@ import { CreditTaskRuntime, isCatsCoCreditProvider } from './credit-task-runtime
 import {
   clampWatchIntervalMs,
   normalizeBoundedText,
+  normalizeTargetDeviceId,
   normalizeWatchBranchBoardStatus,
   type WatchBranchBoardStatus,
   type WatchBranchRecord,
@@ -494,6 +495,7 @@ function buildWatchUserMessage(record: WatchBranchRecord, changeHint?: string): 
     `当前时间：${new Date().toISOString()}`,
     `巡检进度：第 ${record.checkCount + 1} / ${record.maxChecks} 次（距硬截止还剩约 ${remainingMin} 分钟）`,
     `工作目录：${record.workingDirectory}`,
+    record.targetDeviceId ? `已绑定探针目标设备：${record.targetDeviceId}` : '',
     record.watchPaths.length > 0 ? `重点监控路径：${record.watchPaths.join(', ')}` : '',
     `【原始盯梢目标】\n${record.goal}`,
     `【唤醒主 Agent 条件】\n${record.wakeCondition || '任务完成、失败、异常卡住或需要主 Agent 决策时唤醒'}`,
@@ -933,6 +935,10 @@ export class WatchBranchSession extends BranchSession {
               type: 'object',
               description: '传递给该探针模板的参数对象（所有值必须符合安全字符集与模板正则）。',
             },
+            target_device_id: {
+              type: 'string',
+              description: '可选。仅当分支未由主 Agent 绑定 target_device_id 且当前会话存在多台远程设备未选定默认设备时，可传入目标设备 ID 或精确设备名（如 PC-20250808YJEP）以消除路由歧义。',
+            },
           },
           required: ['probe_id'],
         },
@@ -965,6 +971,15 @@ export class WatchBranchSession extends BranchSession {
             message: rendered.message,
           };
         }
+        const rawTargetDevice = typeof args?.target_device_id === 'string' ? args.target_device_id.trim() : '';
+        const requestedTargetDeviceId = rawTargetDevice ? normalizeTargetDeviceId(rawTargetDevice) : undefined;
+        if (rawTargetDevice && !requestedTargetDeviceId) {
+          return {
+            ok: false,
+            errorCode: 'INVALID_PROBE_PARAMS',
+            message: 'target_device_id 非法（长度不能超过 128 且不可含控制字符）。',
+          };
+        }
         if (!this.probeExecutor) {
           return {
             ok: false,
@@ -979,6 +994,7 @@ export class WatchBranchSession extends BranchSession {
             branchId: this.record.branchId,
             sessionKey: this.record.sessionKey,
             ...(this.record.deviceGrantSessionKey ? { deviceGrantSessionKey: this.record.deviceGrantSessionKey } : {}),
+            ...(requestedTargetDeviceId ? { targetDeviceId: requestedTargetDeviceId } : {}),
             probe,
             command: rendered.command,
             params: rendered.params,

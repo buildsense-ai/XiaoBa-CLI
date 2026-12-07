@@ -46,6 +46,8 @@ export interface WatchBranchRecord {
   memo: string;
   lastStatusSummary: string;
   targetRef?: string;
+  /** Optional explicit remote target device (deviceId or exact deviceDisplayName) pinned for session_device probes. */
+  targetDeviceId?: string;
   boardStatus?: WatchBranchBoardStatus;
   intervalMs: number;
   nextCheckAt: number;
@@ -94,6 +96,8 @@ export interface WatchBranchLiveSummaryItem {
   hasPendingNotification: boolean;
   lastStatusSummary: string;
   targetRef?: string;
+  /** Optional explicit remote target device (deviceId or exact deviceDisplayName) pinned for session_device probes. */
+  targetDeviceId?: string;
   boardStatus?: WatchBranchBoardStatus;
   updatedAt: number;
 }
@@ -274,6 +278,15 @@ export function normalizeTargetRef(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
+export function normalizeTargetDeviceId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_TARGET_REF_CHARS || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
+
 export function normalizeWatchBranchBoardStatus(
   raw: unknown,
   fallbackUpdatedAt: number = Date.now(),
@@ -384,6 +397,7 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
     : [];
   const pendingNotification = normalizePendingNotification(obj.pendingNotification);
   const targetRef = normalizeTargetRef(obj.targetRef);
+  const targetDeviceId = normalizeTargetDeviceId(obj.targetDeviceId);
   const boardStatus = normalizeWatchBranchBoardStatus(obj.boardStatus, updatedAt);
 
   return {
@@ -403,6 +417,7 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
     memo: normalizeBoundedText(obj.memo, MAX_MEMO_CHARS),
     lastStatusSummary: normalizeBoundedText(obj.lastStatusSummary, MAX_STATUS_SUMMARY_CHARS),
     ...(targetRef ? { targetRef } : {}),
+    ...(targetDeviceId ? { targetDeviceId } : {}),
     ...(boardStatus ? { boardStatus } : {}),
     intervalMs,
     nextCheckAt,

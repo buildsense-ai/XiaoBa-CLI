@@ -2856,4 +2856,288 @@ test('CatsCompanyBot actor-isolated device grants for watch_run_probe and watch_
   assert.ok(elapsed < 4_000, `local probe timeout should settle promptly, took ${elapsed}ms`);
 });
 
+test('CatsCompany multi-device group Watch Branch target_device_id pinning, disambiguation & security boundaries', async (t) => {
+  const dir = makeTempDir('xiaoba-wb-multidev-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const { getDeviceAuthorizationSessionKey } = require('../src/core/device-grants') as typeof import('../src/core/device-grants');
+
+  const bot = Object.create(CatsCompanyBot.prototype) as any;
+  bot.botUid = 'usr1529';
+  bot.shuttingDown = false;
+  bot.connectorReady = true;
+  bot.localControlConfig = { enabled: false, storeFilePath: path.join(dir, 'wakeup.json') };
+  bot.watchBranchAutoStartRules = [];
+  bot.watchBranchProbes = [];
+  bot.sessionWatchDeviceContexts = new Map();
+  bot.wakeupStartupRecovered = false;
+  bot.watchBranchStartupRecovered = false;
+  bot.sessionClearGeneration = new Map();
+  bot.sessionStopGeneration = new Map();
+  bot.runtime = {
+    profile: { workingDirectory: dir },
+    services: { aiService: createScriptedAiService([]) },
+  };
+  bot.sessionManager = { peek: () => undefined, destroy: async () => {} };
+  bot.messageQueue = new Map();
+  bot.pendingAttachments = new Map();
+  bot.subAgentEventRoutes = new Map();
+  bot.subAgentCompletionBatches = new Map();
+  bot.activeConversationTasks = new Map();
+
+  const rpcCalls: any[] = [];
+  bot.bot = {
+    disconnect: () => {},
+    supportsThinToolRpc: true,
+    supportsDeviceGrantRenewal: true,
+    supportsRemoteShellTimeout: true,
+    sendThinToolRpcRequest: async (req: any) => {
+      rpcCalls.push(req);
+      return { result: { ok: true, content: `PROBED:${req.target_device_id}` } };
+    },
+    renewDeviceGrant: async (grant: any) => grant,
+  };
+  bot.stopDeviceRegistrationRefresh = () => {};
+  bot.waitForActiveHandlersToQuiesce = async () => {};
+  bot.finishActiveConversationTasksForShutdown = async () => {};
+  t.after(async () => { await bot.destroy().catch(() => {}); });
+
+  const storeFilePath = path.join(dir, 'wb.json');
+  bot.initWatchBranchManager({ storeFilePath });
+
+  const sessionKey = 'cc_group:grp_bioinfo';
+  const topic = 'grp_bioinfo';
+  const now = Date.now();
+  const kuaiScope: import('../src/types/session-identity').ExecutionScope = {
+    source: 'catscompany',
+    channelSource: 'catscompany',
+    isTrusted: true,
+    identityTrust: 'server_canonical',
+    identitySource: 'server_metadata',
+    sessionKey,
+    topicId: topic,
+    topicType: 'group',
+    actorUserId: 'usr_kuai',
+    agentId: 'usr1529',
+  };
+  const kuaiGrantKey = getDeviceAuthorizationSessionKey(kuaiScope);
+
+  const makeGroupGrant = (
+    grantId: string,
+    deviceId: string,
+    displayName: string,
+    ownerUserId = 'usr_kuai',
+  ): import('../src/types/session-identity').ScopedDeviceGrant => {
+    const delegated = ownerUserId !== 'usr_kuai';
+    return {
+      grantId,
+      kind: 'device_rpc',
+      source: 'catscompany',
+      status: 'active',
+      identityTrust: 'server_canonical',
+      identitySource: delegated ? 'group_device_share' : 'server_metadata',
+      ...(delegated ? { shareId: `share-${deviceId}`, shareRevision: 1 } : {}),
+      deviceId,
+      deviceDisplayName: displayName,
+      ownerUserId,
+      sessionKey: kuaiGrantKey,
+      topicId: topic,
+      topicType: 'group',
+      actorUserId: 'usr_kuai',
+      agentId: 'usr1529',
+      targetScope: 'default_device',
+      operations: ['execute_shell', 'read_file'],
+      createdAt: now - 1000,
+      expiresAt: now + 600_000,
+    };
+  };
+
+  const jumpPcGrant = makeGroupGrant('grant-jump-pc', 'device_b1b81eb27fce', 'PC-20250808YJEP', 'usr_david');
+  const kuaiMacGrant = makeGroupGrant('grant-kuai-mac', 'device_kuai_mac', 'Kuai-MacBook', 'usr_kuai');
+
+  // Multi-device group session WITHOUT session default device selected (exact scenario behind DEVICE_AMBIGUOUS).
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: kuaiScope,
+    deviceGrants: [jumpPcGrant, kuaiMacGrant],
+    deviceSelection: {
+      actorUserId: 'usr_kuai',
+      status: 'needs_selection',
+      revision: '',
+    },
+  });
+
+  const probeTemplate: import('../src/core/watch-branch-probes').WatchBranchProbeTemplate = {
+    id: 'sge_job_status',
+    description: 'test',
+    execution: 'session_device',
+    timeoutSec: 30,
+    maxOutputBytes: 4096,
+    parameters: { job_id: { required: true, pattern: '^[0-9]+$', maxLength: 12 } },
+    commandTemplate: 'qacct -j {{job_id}}',
+  };
+
+  // 1) Invalid control chars in targetDeviceId rejected at startOrUpdateBranch
+  const badTarget = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: kuaiGrantKey },
+    { branchId: 'wb-bad-dev', goal: 'Invalid device', targetDeviceId: 'PC-1\nrm' },
+  );
+  assert.equal(badTarget.ok, false);
+  assert.equal(badTarget.code, 'INVALID_ARGUMENTS');
+
+  // 2) Unpinned branch without session default returns DEVICE_AMBIGUOUS with actionable candidates list
+  const startUnpinned = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: kuaiGrantKey },
+    { branchId: 'wb-unpinned', goal: 'Monitor job 62459', intervalSec: 60 },
+  );
+  assert.equal(startUnpinned.ok, true);
+  const ambigRes = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62459',
+    params: { job_id: '62459' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(ambigRes.ok, false);
+  assert.equal(ambigRes.errorCode, 'DEVICE_AMBIGUOUS');
+  assert.match(ambigRes.output, /PC-20250808YJEP \[device_b1b81eb27fce\]/);
+  assert.match(ambigRes.output, /Kuai-MacBook \[device_kuai_mac\]/);
+
+  // 3) Unpinned branch without session default CAN disambiguate via watch_run_probe target_device_id strictly within shellGrants
+  const probeDisambig = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    targetDeviceId: 'PC-20250808YJEP',
+    probe: probeTemplate,
+    command: 'qacct -j 62459',
+    params: { job_id: '62459' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(probeDisambig.ok, true);
+  assert.equal(rpcCalls.at(-1).target_device_id, 'device_b1b81eb27fce');
+  assert.equal(rpcCalls.at(-1).grant_id, 'grant-jump-pc');
+
+  // 4) Main agent pins target_device_id via start_watch_branch (by display name) -> persisted across store reload & authoritative!
+  const pinUpdate = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: kuaiGrantKey },
+    { branchId: 'wb-unpinned', goal: 'Monitor job 62459 pinned', targetDeviceId: 'PC-20250808YJEP' },
+  );
+  assert.equal(pinUpdate.ok, true);
+  assert.equal(pinUpdate.record.targetDeviceId, 'PC-20250808YJEP');
+
+  // Verify persistence in a fresh WatchBranchStore loaded from disk
+  const reloadedStore = new WatchBranchStore({ filePath: storeFilePath });
+  assert.equal(reloadedStore.get('wb-unpinned')?.targetDeviceId, 'PC-20250808YJEP');
+
+  // Updating goal without targetDeviceId preserves existing pin
+  const preserveUpdate = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: kuaiGrantKey },
+    { branchId: 'wb-unpinned', goal: 'Monitor job 62460' },
+  );
+  assert.equal(preserveUpdate.ok, true);
+  assert.equal(preserveUpdate.record.targetDeviceId, 'PC-20250808YJEP');
+
+  // Untrusted probe arg attempting to redirect to Kuai-MacBook MUST NOT override main-agent's pin!
+  const pinnedProbe = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    targetDeviceId: 'device_kuai_mac',
+    probe: probeTemplate,
+    command: 'qacct -j 62460',
+    params: { job_id: '62460' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(pinnedProbe.ok, true);
+  assert.equal(rpcCalls.at(-1).target_device_id, 'device_b1b81eb27fce');
+
+  // 5) Pinned unknown/revoked device MUST return DEVICE_UNAVAILABLE and NEVER silently fall back to another device
+  const pinMissing = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: kuaiGrantKey },
+    { branchId: 'wb-unpinned', goal: 'Monitor missing', targetDeviceId: 'device_not_authorized' },
+  );
+  assert.equal(pinMissing.ok, true);
+  const missingProbe = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    probe: probeTemplate,
+    command: 'qacct -j 62460',
+    params: { job_id: '62460' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(missingProbe.ok, false);
+  assert.equal(missingProbe.errorCode, 'DEVICE_UNAVAILABLE');
+
+  // Clearing pin via empty string restores unpinned mode
+  const clearPin = await bot.watchBranchManager.startOrUpdateBranch(
+    { sessionKey, topic, workingDirectory: dir, deviceGrantSessionKey: kuaiGrantKey },
+    { branchId: 'wb-unpinned', goal: 'Monitor cleared', targetDeviceId: '' },
+  );
+  assert.equal(clearPin.ok, true);
+  assert.equal(clearPin.record.targetDeviceId, undefined);
+
+  // 6) When user DID select a session default device, unpinned probe arg CANNOT override user's selectedDeviceId
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: kuaiScope,
+    deviceGrants: [jumpPcGrant, kuaiMacGrant],
+    deviceSelection: {
+      actorUserId: 'usr_kuai',
+      selectedDeviceId: 'device_kuai_mac',
+      selectedOwnerUserId: 'usr_kuai',
+      revision: '',
+    },
+  });
+  const sessionDefaultWins = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    targetDeviceId: 'PC-20250808YJEP',
+    probe: probeTemplate,
+    command: 'qacct -j 62460',
+    params: { job_id: '62460' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(sessionDefaultWins.ok, true);
+  assert.equal(rpcCalls.at(-1).target_device_id, 'device_kuai_mac');
+
+  // 7) Duplicate displayName across two distinct devices returns DEVICE_AMBIGUOUS and exact deviceId resolves cleanly
+  const dupA = makeGroupGrant('grant-dup-a', 'device_work_a', 'Work-PC', 'usr_kuai');
+  const dupB = makeGroupGrant('grant-dup-b', 'device_work_b', 'Work-PC', 'usr_david');
+  bot.recordSessionWatchDeviceContext(sessionKey, topic, {
+    executionScope: kuaiScope,
+    deviceGrants: [dupA, dupB],
+    deviceSelection: { actorUserId: 'usr_kuai', status: 'needs_selection', revision: '' },
+  });
+  const dupByName = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    targetDeviceId: 'Work-PC',
+    probe: probeTemplate,
+    command: 'qacct -j 62461',
+    params: { job_id: '62461' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(dupByName.ok, false);
+  assert.equal(dupByName.errorCode, 'DEVICE_AMBIGUOUS');
+  assert.match(dupByName.output, /device_work_a/);
+  assert.match(dupByName.output, /device_work_b/);
+
+  const dupByExactId = await bot.executeWatchBranchProbe({
+    branchId: 'wb-unpinned',
+    sessionKey,
+    deviceGrantSessionKey: kuaiGrantKey,
+    targetDeviceId: 'device_work_b',
+    probe: probeTemplate,
+    command: 'qacct -j 62461',
+    params: { job_id: '62461' },
+    timeoutMs: 30_000,
+  });
+  assert.equal(dupByExactId.ok, true);
+  assert.equal(rpcCalls.at(-1).target_device_id, 'device_work_b');
+});
+
 

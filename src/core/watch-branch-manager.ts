@@ -11,6 +11,7 @@ import {
   DEFAULT_MAX_CONSECUTIVE_FAILURES,
   MAX_WATCH_PATHS,
   normalizeBoundedText,
+  normalizeTargetDeviceId,
   normalizeTargetRef,
   normalizeWatchBranchBoardStatus,
   sanitizeBranchId,
@@ -104,6 +105,7 @@ export interface StartWatchBranchInput {
   watchPaths?: string[];
   replaceExisting?: boolean;
   targetRef?: string;
+  targetDeviceId?: string;
   initialBoardStatus?: WatchBranchBoardStatus;
 }
 
@@ -725,6 +727,12 @@ export class WatchBranchManager {
       ? Array.from(new Set(input.watchPaths.map(p => String(p || '').trim()).filter(Boolean))).slice(0, MAX_WATCH_PATHS)
       : [];
     const targetRef = normalizeTargetRef(input.targetRef);
+    const hasTargetDeviceInput = input.targetDeviceId !== undefined;
+    const rawTargetDeviceInput = typeof input.targetDeviceId === 'string' ? input.targetDeviceId.trim() : '';
+    const targetDeviceId = normalizeTargetDeviceId(input.targetDeviceId);
+    if (hasTargetDeviceInput && rawTargetDeviceInput && !targetDeviceId) {
+      return { ok: false, code: 'INVALID_ARGUMENTS', error: 'target_device_id 非法（长度不能超过 128 且不可含控制字符）' };
+    }
     const initialBoardStatus = normalizeWatchBranchBoardStatus(input.initialBoardStatus, nowMs);
     const initialDelayMs = typeof input.initialDelaySec === 'number' && Number.isFinite(input.initialDelaySec)
       ? clampWatchIntervalMs(input.initialDelaySec * 1000)
@@ -795,6 +803,9 @@ export class WatchBranchManager {
           if (cur.boardStatus) {
             cur.boardStatus = { ...cur.boardStatus, targetRef, updatedAt: nowMs };
           }
+        }
+        if (hasTargetDeviceInput) {
+          cur.targetDeviceId = targetDeviceId;
         }
         if (initialBoardStatus) {
           cur.boardStatus = {
@@ -890,6 +901,7 @@ export class WatchBranchManager {
       memo: '',
       lastStatusSummary: resolvedBoardStatus?.headline || '已启动值守，等待首次巡检',
       ...(targetRef ? { targetRef } : {}),
+      ...(targetDeviceId ? { targetDeviceId } : {}),
       ...(resolvedBoardStatus ? { boardStatus: resolvedBoardStatus } : {}),
       intervalMs,
       nextCheckAt: nowMs + initialDelayMs,
