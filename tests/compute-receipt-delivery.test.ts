@@ -282,10 +282,10 @@ test('ECS WebSocket 就绪、到期和结算回执各自确认，摘要不带登
   await emitReceipt({ ...ready, event: 'settled', receipt_id: 'ecs-settled', charged_units: 3_000_000 });
   assert.equal(deliveries.length, 4);
   assert.equal(replies.length, 3);
-  assert.match(replies[0], /ECS 租用已就绪.*机器编号 0/);
-  assert.match(replies[1], /ECS 租用即将到期/);
-  assert.match(replies[2], /ECS 租用已结算.*实际扣费 3\.00 积分/);
-  assert.doesNotMatch(JSON.stringify({ replies, feedback }), /synthetic password phrase|Slurm/);
+  assert.match(replies[0], /云主机租用已就绪.*第 1 台/);
+  assert.match(replies[1], /云主机租用即将到期/);
+  assert.match(replies[2], /云主机租用已结算.*实际扣费 3\.00 积分/);
+  assert.doesNotMatch(JSON.stringify({ replies, feedback }), /synthetic password phrase|Slurm|ECS/);
   assert.equal(computeTaskReceiptRouter.pendingCount, 0);
   assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
 });

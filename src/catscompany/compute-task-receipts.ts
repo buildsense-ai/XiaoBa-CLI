@@ -377,10 +377,45 @@ export const computeTaskReceiptRouter = new ComputeTaskReceiptRouter(
   () => new FilePendingComputeTaskStore(),
 );
 
+function publicComputeReceiptProblem(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  const message = value.trim();
+  const publicMessages = [
+    '正在核对作业或资源回收状态。', '排队超时，未能在截止前分配节点。', '已核实作业未提交。',
+    '作业运行时间超过报价时限。', '未能为作业分配所需的节点。', '正在等待可用的集群资源。',
+    'Slurm found no submitted job after the recovery window', 'Slurm elapsed time exceeded the quoted wall limit',
+    'queue timeout: capacity did not free before the queue deadline', 'Slurm job failed',
+  ];
+  if (publicMessages.includes(message) || /^Slurm ended in [A-Z_]+ with exit code \d+:\d+$/.test(message)) return message;
+  return '作业或资源操作遇到问题，请查看作业状态和输出。';
+}
+
+// Older servers and locally persisted receipts may carry worker-only progress fields.
+function publicComputeReceiptProgress(value: unknown): Record<string, string | number | boolean> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const source = value as Record<string, unknown>;
+  const progress: Record<string, string | number | boolean> = {};
+  for (const key of [
+    'phase', 'slurm_job_id', 'slurm_state', 'slurm_exit_code', 'slurm_elapsed_seconds',
+    'slurm_allocated_cpus', 'slurm_requested_memory', 'slurm_done_at', 'released_at', 'settled_at', 'released', 'output',
+  ]) {
+    const field = source[key];
+    if (typeof field === 'string' || typeof field === 'number' || typeof field === 'boolean') progress[key] = field;
+  }
+  const problem = publicComputeReceiptProblem(source.problem);
+  if (problem) progress.problem = problem;
+  return progress;
+}
+
+function formatComputeReceiptCredits(units: number): string {
+  const credits = units / 1_000_000;
+  return credits > 0 && credits < 0.01 ? credits.toFixed(6).replace(/0+$/, '') : credits.toFixed(2);
+}
+
 export function buildComputeTaskReceiptPrompt(consumed: ConsumedComputeTaskReceipt): string {
   const { receipt, task } = consumed;
   if (receipt.kind === 'ecs') {
-    return `（ECS 租用回执 ${receipt.event}）\n${buildEcsReceiptNotice(receipt)}\n` +
+    return `（按量云主机回执）\n${buildEcsReceiptNotice(receipt)}\n` +
       '请简要告知用户这次租用状态更新。收到通知无需重复提交租用或查询登录凭据。';
   }
   const status = String(receipt.status || receipt.state || 'unknown');
@@ -388,18 +423,18 @@ export function buildComputeTaskReceiptPrompt(consumed: ConsumedComputeTaskRecei
     quote_id: receipt.quote_id || task.quoteId,
     status,
     charged_units: receipt.charged_units,
-    progress: receipt.progress,
-    error: receipt.error,
+    progress: publicComputeReceiptProgress(receipt.progress),
+    error: publicComputeReceiptProblem(receipt.error),
   });
   // charged_units 是平台单位（1 积分 = 1,000,000 units）。模型只看到这个整数时
   // 很容易把 1000000 units 说成「扣了 100 万积分」，所以换算和口径要写进提示词。
-  const units = Number(receipt.charged_units);
-  const charge = Number.isFinite(units) && units >= 0
-    ? `实际扣费 ${(units / 1_000_000).toFixed(2)} 积分（回执里的 charged_units=${units} 是平台单位，` +
+  const units = receipt.charged_units;
+  const charge = typeof units === 'number' && Number.isFinite(units) && units >= 0
+    ? `实际扣费 ${formatComputeReceiptCredits(units)} 积分（回执里的 charged_units=${units} 是平台单位，` +
       '1 积分 = 1,000,000 units；不要把 charged_units 原样当成积分数报给用户）。'
     : '平台没有给出实际扣费数额。';
   return `（算力后台任务回执：工具 ${task.toolName}，quote_id ${task.quoteId}，状态 ${status}）\n` +
-    `平台已经根据 Slurm 终态、资源释放证据和实际占用完成结算。${charge}\n完整回执：${evidence}\n` +
+    `平台已按作业实际运行时间结算。${charge}\n回执：${evidence}\n` +
     (status === 'completed'
       ? '请把最终结果和实际扣费简要告知用户，然后结束当前回合。不要重复提交同一算力任务。'
       : '请把失败原因、资源回收状态和实际扣费简要告知用户，然后结束当前回合。不要重复提交同一算力任务。');
@@ -422,15 +457,15 @@ const ECS_RECEIPT_EVENT_TEXT: Record<EcsReceiptEvent, string> = {
 };
 
 function buildEcsReceiptNotice(receipt: EcsComputeTaskReceipt): string {
-  const machine = receipt.machine_index === undefined ? '' : `，机器编号 ${receipt.machine_index}`;
+  const machine = receipt.machine_index === undefined ? '' : `，第 ${receipt.machine_index + 1} 台`;
   const units = receipt.charged_units;
   const charge = isTerminalEcsEvent(receipt.event) && units !== undefined && Number.isFinite(units) && units >= 0
-    ? `实际扣费 ${(units / 1_000_000).toFixed(2)} 积分。`
+    ? `实际扣费 ${formatComputeReceiptCredits(units)} 积分。`
     : '';
-  return `ECS 租用${ECS_RECEIPT_EVENT_TEXT[receipt.event]}（quote ${receipt.quote_id}${machine}）。${charge}`;
+  return `云主机租用${ECS_RECEIPT_EVENT_TEXT[receipt.event]}（租用编号 ${receipt.quote_id}${machine}）。${charge}`;
 }
 
-/** 从 progress 里取作业输出末尾（worker 只回传最后 4KB）。 */
+/** 从 progress 里取作业输出末尾。 */
 export function readComputeTaskOutput(progress: unknown): string {
   if (!progress || typeof progress !== 'object') return '';
   const output = (progress as { output?: unknown }).output;
@@ -456,18 +491,18 @@ export function buildComputeTaskReceiptSummary(consumed: ConsumedComputeTaskRece
   const status = String(receipt.status || receipt.state || 'unknown').trim() || 'unknown';
   const lines: string[] = [`算力任务结束：${computeTaskStatusLabel(status)}（quote ${task.quoteId}）。`];
 
-  const units = Number(receipt.charged_units);
-  if (Number.isFinite(units) && units >= 0) {
-    lines.push(`实际扣费 ${(units / 1_000_000).toFixed(2)} 积分。`);
+  const units = receipt.charged_units;
+  if (typeof units === 'number' && Number.isFinite(units) && units >= 0) {
+    lines.push(`实际扣费 ${formatComputeReceiptCredits(units)} 积分。`);
   }
   const output = readComputeTaskOutput(receipt.progress);
   if (output) {
     const tail = output.length > 1200 ? `…${output.slice(-1200)}` : output;
     lines.push(`作业输出（末尾）：\n${tail}`);
   }
-  const error = typeof receipt.error === 'string' ? receipt.error.trim() : '';
-  if (error) {
-    lines.push(`错误：${error.length > 500 ? `${error.slice(0, 500)}…` : error}`);
+  const problem = publicComputeReceiptProgress(receipt.progress)?.problem || publicComputeReceiptProblem(receipt.error);
+  if (problem) {
+    lines.push(`错误：${problem}`);
   }
   lines.push('会话现在是暂停状态，原任务没有被唤醒。要继续分析结果的话，恢复会话后再问我。');
   return lines.join('\n');
