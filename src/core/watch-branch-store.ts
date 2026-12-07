@@ -46,8 +46,10 @@ export interface WatchBranchRecord {
   memo: string;
   lastStatusSummary: string;
   targetRef?: string;
-  /** Optional explicit remote target device (deviceId or exact deviceDisplayName) pinned for session_device probes. */
+  /** Optional explicit remote target device (canonical deviceId, or displayName when bound offline) pinned for session_device probes. */
   targetDeviceId?: string;
+  /** Optional canonical ownerUserId paired with targetDeviceId when resolved at bind time. */
+  targetDeviceOwnerId?: string;
   boardStatus?: WatchBranchBoardStatus;
   intervalMs: number;
   nextCheckAt: number;
@@ -96,8 +98,6 @@ export interface WatchBranchLiveSummaryItem {
   hasPendingNotification: boolean;
   lastStatusSummary: string;
   targetRef?: string;
-  /** Optional explicit remote target device (deviceId or exact deviceDisplayName) pinned for session_device probes. */
-  targetDeviceId?: string;
   boardStatus?: WatchBranchBoardStatus;
   updatedAt: number;
 }
@@ -278,13 +278,34 @@ export function normalizeTargetRef(value: unknown): string | undefined {
   return trimmed || undefined;
 }
 
-export function normalizeTargetDeviceId(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed.length > MAX_TARGET_REF_CHARS || /[\u0000-\u001f\u007f]/.test(trimmed)) {
-    return undefined;
+export type ParsedTargetDeviceId =
+  | { kind: 'omitted' }
+  | { kind: 'clear' }
+  | { kind: 'valid'; value: string }
+  | { kind: 'invalid'; error: string };
+
+export function parseExplicitTargetDeviceId(raw: unknown): ParsedTargetDeviceId {
+  if (raw === undefined) return { kind: 'omitted' };
+  if (typeof raw !== 'string') {
+    return { kind: 'invalid', error: 'target_device_id 必须为字符串。' };
   }
-  return trimmed;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    return { kind: 'invalid', error: 'target_device_id 不可包含控制字符或换行符。' };
+  }
+  if (raw.length === 0) return { kind: 'clear' };
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { kind: 'invalid', error: 'target_device_id 不能仅包含空白字符；如需清除绑定请传空字符串 ""。' };
+  }
+  if (trimmed.length > MAX_TARGET_REF_CHARS) {
+    return { kind: 'invalid', error: `target_device_id 长度不能超过 ${MAX_TARGET_REF_CHARS} 字符。` };
+  }
+  return { kind: 'valid', value: trimmed };
+}
+
+export function normalizeTargetDeviceId(value: unknown): string | undefined {
+  const parsed = parseExplicitTargetDeviceId(value);
+  return parsed.kind === 'valid' ? parsed.value : undefined;
 }
 
 export function normalizeWatchBranchBoardStatus(
@@ -398,6 +419,7 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
   const pendingNotification = normalizePendingNotification(obj.pendingNotification);
   const targetRef = normalizeTargetRef(obj.targetRef);
   const targetDeviceId = normalizeTargetDeviceId(obj.targetDeviceId);
+  const targetDeviceOwnerId = normalizeTargetDeviceId(obj.targetDeviceOwnerId);
   const boardStatus = normalizeWatchBranchBoardStatus(obj.boardStatus, updatedAt);
 
   return {
@@ -418,6 +440,7 @@ function normalizePersistedRecord(raw: unknown): WatchBranchRecord | null {
     lastStatusSummary: normalizeBoundedText(obj.lastStatusSummary, MAX_STATUS_SUMMARY_CHARS),
     ...(targetRef ? { targetRef } : {}),
     ...(targetDeviceId ? { targetDeviceId } : {}),
+    ...(targetDeviceId && targetDeviceOwnerId ? { targetDeviceOwnerId } : {}),
     ...(boardStatus ? { boardStatus } : {}),
     intervalMs,
     nextCheckAt,

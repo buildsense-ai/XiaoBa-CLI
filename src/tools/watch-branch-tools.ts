@@ -1,5 +1,5 @@
 import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
-import type { WatchBranchRecord } from '../core/watch-branch-store';
+import { parseExplicitTargetDeviceId, type WatchBranchRecord } from '../core/watch-branch-store';
 
 function formatBranchLine(rec: WatchBranchRecord): string {
   const nextStr = rec.status === 'active'
@@ -85,6 +85,15 @@ export class StartWatchBranchTool implements Tool {
       };
     }
 
+    const parsedTargetDevice = parseExplicitTargetDeviceId(args?.target_device_id);
+    if (parsedTargetDevice.kind === 'invalid') {
+      return {
+        ok: false,
+        errorCode: 'INVALID_TOOL_ARGUMENTS',
+        message: `启动 Watch Branch 失败（INVALID_ARGUMENTS）：${parsedTargetDevice.error}`,
+      };
+    }
+
     const res = await runtime.startOrUpdate({
       branchId: typeof args?.branch_id === 'string' ? args.branch_id : undefined,
       goal: String(args?.goal || ''),
@@ -95,7 +104,9 @@ export class StartWatchBranchTool implements Tool {
       watchPaths: Array.isArray(args?.watch_paths) ? args.watch_paths.map((v: unknown) => String(v || '')) : undefined,
       replaceExisting: args?.replace_existing === true,
       targetRef: typeof args?.target_ref === 'string' ? args.target_ref : undefined,
-      targetDeviceId: typeof args?.target_device_id === 'string' ? args.target_device_id : undefined,
+      targetDeviceId: parsedTargetDevice.kind === 'clear'
+        ? ''
+        : (parsedTargetDevice.kind === 'valid' ? parsedTargetDevice.value : undefined),
     }, context.workingDirectory);
 
     if (!res.ok) {

@@ -9,8 +9,8 @@ import { CreditTaskRuntime, isCatsCoCreditProvider } from './credit-task-runtime
 import {
   clampWatchIntervalMs,
   normalizeBoundedText,
-  normalizeTargetDeviceId,
   normalizeWatchBranchBoardStatus,
+  parseExplicitTargetDeviceId,
   type WatchBranchBoardStatus,
   type WatchBranchRecord,
   type WatchBranchUrgency,
@@ -971,15 +971,17 @@ export class WatchBranchSession extends BranchSession {
             message: rendered.message,
           };
         }
-        const rawTargetDevice = typeof args?.target_device_id === 'string' ? args.target_device_id.trim() : '';
-        const requestedTargetDeviceId = rawTargetDevice ? normalizeTargetDeviceId(rawTargetDevice) : undefined;
-        if (rawTargetDevice && !requestedTargetDeviceId) {
+        const parsedTargetDevice = parseExplicitTargetDeviceId(args?.target_device_id);
+        if (parsedTargetDevice.kind === 'invalid' || parsedTargetDevice.kind === 'clear') {
           return {
             ok: false,
             errorCode: 'INVALID_PROBE_PARAMS',
-            message: 'target_device_id 非法（长度不能超过 128 且不可含控制字符）。',
+            message: parsedTargetDevice.kind === 'invalid'
+              ? parsedTargetDevice.error
+              : 'target_device_id 不能为空字符串。',
           };
         }
+        const requestedTargetDeviceId = parsedTargetDevice.kind === 'valid' ? parsedTargetDevice.value : undefined;
         if (!this.probeExecutor) {
           return {
             ok: false,

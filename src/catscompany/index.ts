@@ -31,7 +31,7 @@ import {
 import { WakeupDispatcher, type WakeupDispatchOutcome } from './wakeup-dispatcher';
 import { WakeupStore, validateCatsCoWakeupRoute, type WakeupInboxRecord, type WakeupRevokeReason } from './wakeup-store';
 import { WatchBranchManager, type WatchBranchWakeupBridge } from '../core/watch-branch-manager';
-import { normalizeTargetDeviceId, WatchBranchStore } from '../core/watch-branch-store';
+import { normalizeTargetDeviceId, parseExplicitTargetDeviceId, WatchBranchStore } from '../core/watch-branch-store';
 import {
   loadWatchBranchAutoStartConfig,
   matchWatchBranchAutoStartRules,
@@ -6043,6 +6043,7 @@ export class CatsCompanyBot {
         probeExecutor: this.watchBranchProbes.length > 0
           ? (req) => this.executeWatchBranchProbe(req)
           : undefined,
+        resolveTargetDevice: (ctx, rawTargetDevice) => this.resolveWatchBranchTargetDevice(ctx, rawTargetDevice),
         onActiveCountChange: (sessionKey) => {
           this.syncSessionWatchDeviceLeaseTimersForSession(sessionKey);
         },
@@ -6417,6 +6418,122 @@ export class CatsCompanyBot {
     }
   }
 
+  private dedupeWatchShellGrantsByTarget(grants: readonly ScopedDeviceGrant[]): ScopedDeviceGrant[] {
+    const byKey = new Map<string, ScopedDeviceGrant>();
+    for (const grant of grants) {
+      const key = `${grant.ownerUserId}\u0000${grant.deviceId}`;
+      const existing = byKey.get(key);
+      if (!existing || grant.expiresAt > existing.expiresAt) {
+        byKey.set(key, grant);
+      }
+    }
+    return Array.from(byKey.values());
+  }
+
+  private formatWatchGrantCandidates(grants: readonly ScopedDeviceGrant[]): string {
+    return this.dedupeWatchShellGrantsByTarget(grants)
+      .slice(0, 8)
+      .map(g => (g.deviceDisplayName ? `${g.deviceDisplayName} [${g.deviceId}]` : g.deviceId))
+      .join(', ');
+  }
+
+  private matchWatchProbeShellGrant(
+    allShellGrants: readonly ScopedDeviceGrant[],
+    targetDevice: string,
+    now: number,
+    options?: { requiredOwnerId?: string; preferredOwnerId?: string; allowDisplayName?: boolean },
+  ): { ok: true; grant: ScopedDeviceGrant } | { ok: false; errorCode: 'DEVICE_AMBIGUOUS' | 'DEVICE_UNAVAILABLE'; output: string } {
+    const raw = targetDevice.trim();
+    const lower = raw.toLowerCase();
+    const activeGrants = allShellGrants.filter(g => Number.isFinite(g.expiresAt) && g.expiresAt > now);
+    const candidatesText = this.formatWatchGrantCandidates(activeGrants);
+    const availableSuffix = candidatesText ? `可用设备：${candidatesText}。` : '';
+
+    const requiredOwner = options?.requiredOwnerId;
+    const preferredOwner = options?.preferredOwnerId;
+    const ownerFilter = (g: ScopedDeviceGrant) => !requiredOwner || g.ownerUserId === requiredOwner;
+
+    const exactActive = this.dedupeWatchShellGrantsByTarget(activeGrants.filter(g => g.deviceId === raw && ownerFilter(g)));
+    if (exactActive.length === 1) {
+      return { ok: true, grant: exactActive[0] };
+    }
+    if (exactActive.length > 1) {
+      const owned = preferredOwner ? exactActive.filter(g => g.ownerUserId === preferredOwner) : [];
+      if (owned.length === 1) return { ok: true, grant: owned[0] };
+      return {
+        ok: false,
+        errorCode: 'DEVICE_AMBIGUOUS',
+        output: `目标设备 "${raw}" 匹配到多位所有者的授权，拒绝模糊路由探针。${availableSuffix}`,
+      };
+    }
+
+    // Preserve explicit DEVICE_GRANT_EXPIRED when an exact deviceId only has expired grants.
+    const exactAny = this.dedupeWatchShellGrantsByTarget(allShellGrants.filter(g => g.deviceId === raw && ownerFilter(g)));
+    if (exactAny.length === 1) {
+      return { ok: true, grant: exactAny[0] };
+    }
+
+    if (options?.allowDisplayName !== false && !requiredOwner) {
+      const displayMatches = this.dedupeWatchShellGrantsByTarget(
+        activeGrants.filter(g => (g.deviceDisplayName || '').trim().toLowerCase() === lower),
+      );
+      if (displayMatches.length === 1) {
+        return { ok: true, grant: displayMatches[0] };
+      }
+      if (displayMatches.length > 1) {
+        return {
+          ok: false,
+          errorCode: 'DEVICE_AMBIGUOUS',
+          output: `目标设备名 "${raw}" 匹配到多台设备，请改传精确 device_id：${this.formatWatchGrantCandidates(displayMatches)}。`,
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      errorCode: 'DEVICE_UNAVAILABLE',
+      output: `当前会话授权中未找到目标设备 "${raw}"，拒绝跨设备回退执行探针。${availableSuffix}`,
+    };
+  }
+
+  private resolveWatchBranchTargetDevice(
+    ctx: { sessionKey: string; deviceGrantSessionKey?: string },
+    rawTargetDevice: string,
+  ): { ok: true; deviceId: string; ownerUserId?: string } | { ok: false; code: string; error: string } {
+    const grantSessionKey = String(ctx.deviceGrantSessionKey || '').trim();
+    if (!grantSessionKey) {
+      return { ok: true, deviceId: rawTargetDevice };
+    }
+    const entry = this.sessionWatchDeviceContexts?.get(grantSessionKey);
+    if (!entry || entry.sessionKey !== ctx.sessionKey || entry.grantSessionKey !== grantSessionKey) {
+      return { ok: true, deviceId: rawTargetDevice };
+    }
+    const now = Date.now();
+    const allShellGrants = entry.deviceGrants.filter(
+      g => g.status === 'active'
+        && g.identityTrust === 'server_canonical'
+        && g.sessionKey === grantSessionKey
+        && g.operations.includes('execute_shell'),
+    );
+    const preferredOwnerId = entry.deviceSelection?.selectedOwnerUserId || entry.deviceSelection?.actorUserId;
+    const matched = this.matchWatchProbeShellGrant(allShellGrants, rawTargetDevice, now, { preferredOwnerId });
+    if (!matched.ok) {
+      return { ok: false, code: matched.errorCode, error: matched.output };
+    }
+    if (!Number.isFinite(matched.grant.expiresAt) || matched.grant.expiresAt <= now) {
+      return {
+        ok: false,
+        code: 'DEVICE_GRANT_EXPIRED',
+        error: `目标设备 "${rawTargetDevice}" 的授权已过期，请在会话中重新授权后再绑定。`,
+      };
+    }
+    return {
+      ok: true,
+      deviceId: matched.grant.deviceId,
+      ownerUserId: matched.grant.ownerUserId,
+    };
+  }
+
   private async executeWatchBranchProbe(
     req: WatchBranchProbeExecutionRequest,
   ): Promise<WatchBranchProbeExecutionResult> {
@@ -6596,110 +6713,73 @@ export class CatsCompanyBot {
       };
     }
 
-    const shellGrants = entry.deviceGrants.filter(
+    const parsedReqTarget = parseExplicitTargetDeviceId(req.targetDeviceId);
+    if (parsedReqTarget.kind === 'invalid' || parsedReqTarget.kind === 'clear') {
+      return {
+        ok: false,
+        errorCode: 'INVALID_PROBE_PARAMS',
+        output: parsedReqTarget.kind === 'invalid' ? parsedReqTarget.error : 'target_device_id 不能为空字符串。',
+      };
+    }
+
+    const now = Date.now();
+    const allShellGrants = entry.deviceGrants.filter(
       g => g.status === 'active'
         && g.identityTrust === 'server_canonical'
         && g.sessionKey === grantSessionKey
         && g.operations.includes('execute_shell'),
     );
-    const dedupeShellGrantsByTarget = (grants: readonly ScopedDeviceGrant[]): ScopedDeviceGrant[] => {
-      const byKey = new Map<string, ScopedDeviceGrant>();
-      for (const grant of grants) {
-        const key = `${grant.ownerUserId}\u0000${grant.deviceId}`;
-        const existing = byKey.get(key);
-        if (!existing || grant.expiresAt > existing.expiresAt) {
-          byKey.set(key, grant);
-        }
-      }
-      return Array.from(byKey.values());
-    };
-    const formatGrantCandidates = (grants: readonly ScopedDeviceGrant[]): string => {
-      const unique = dedupeShellGrantsByTarget(grants).slice(0, 8);
-      return unique
-        .map(g => (g.deviceDisplayName ? `${g.deviceDisplayName} [${g.deviceId}]` : g.deviceId))
-        .join(', ');
-    };
-    const matchTargetDevice = (
-      targetDevice: string,
-      preferredOwnerId?: string,
-    ): { ok: true; grant: ScopedDeviceGrant } | { ok: false; errorCode: 'DEVICE_AMBIGUOUS' | 'DEVICE_UNAVAILABLE'; output: string } => {
-      const raw = targetDevice.trim();
-      const lower = raw.toLowerCase();
-      const candidatesText = formatGrantCandidates(shellGrants);
-      const availableSuffix = candidatesText ? `可用设备：${candidatesText}。` : '';
-
-      const exactIdMatches = dedupeShellGrantsByTarget(shellGrants.filter(g => g.deviceId === raw));
-      if (exactIdMatches.length === 1) {
-        return { ok: true, grant: exactIdMatches[0] };
-      }
-      if (exactIdMatches.length > 1) {
-        const owned = preferredOwnerId ? exactIdMatches.filter(g => g.ownerUserId === preferredOwnerId) : [];
-        if (owned.length === 1) {
-          return { ok: true, grant: owned[0] };
-        }
-        return {
-          ok: false,
-          errorCode: 'DEVICE_AMBIGUOUS',
-          output: `目标设备 "${raw}" 匹配到多位所有者的授权，拒绝模糊路由探针。${availableSuffix}`,
-        };
-      }
-
-      const displayNameMatches = dedupeShellGrantsByTarget(
-        shellGrants.filter(g => (g.deviceDisplayName || '').trim().toLowerCase() === lower),
-      );
-      if (displayNameMatches.length === 1) {
-        return { ok: true, grant: displayNameMatches[0] };
-      }
-      if (displayNameMatches.length > 1) {
-        return {
-          ok: false,
-          errorCode: 'DEVICE_AMBIGUOUS',
-          output: `目标设备名 "${raw}" 匹配到多台设备，请改传精确 device_id：${formatGrantCandidates(displayNameMatches)}。`,
-        };
-      }
-
-      return {
-        ok: false,
-        errorCode: 'DEVICE_UNAVAILABLE',
-        output: `当前会话授权中未找到目标设备 "${raw}"，拒绝跨设备回退执行探针。${availableSuffix}`,
-      };
-    };
+    const activeShellGrants = allShellGrants.filter(g => Number.isFinite(g.expiresAt) && g.expiresAt > now);
 
     let selectedGrant: ScopedDeviceGrant | undefined;
     const pinnedTargetDevice = normalizeTargetDeviceId(postAwaitBranch?.targetDeviceId);
+    const pinnedTargetOwner = normalizeTargetDeviceId(postAwaitBranch?.targetDeviceOwnerId);
     const selectedDeviceId = entry.deviceSelection?.selectedDeviceId;
     const selectedOwnerId = entry.deviceSelection?.selectedOwnerUserId || entry.deviceSelection?.actorUserId;
-    const requestedTargetDevice = normalizeTargetDeviceId(req.targetDeviceId);
+    const requestedTargetDevice = parsedReqTarget.kind === 'valid' ? parsedReqTarget.value : undefined;
 
     if (pinnedTargetDevice) {
       // Main-agent pin on the Watch Branch is authoritative and cannot be overridden by an untrusted branch pass.
-      const resolved = matchTargetDevice(pinnedTargetDevice, selectedOwnerId);
+      const resolved = this.matchWatchProbeShellGrant(allShellGrants, pinnedTargetDevice, now, {
+        ...(pinnedTargetOwner ? { requiredOwnerId: pinnedTargetOwner, allowDisplayName: false } : {}),
+        preferredOwnerId: selectedOwnerId,
+      });
       if (!resolved.ok) {
         return resolved;
       }
       selectedGrant = resolved.grant;
     } else if (selectedDeviceId) {
-      const selectedMatches = dedupeShellGrantsByTarget(shellGrants.filter(g => g.deviceId === selectedDeviceId));
-      selectedGrant = selectedMatches.find(
+      const selectedActive = this.dedupeWatchShellGrantsByTarget(activeShellGrants.filter(g => g.deviceId === selectedDeviceId));
+      const selectedPool = selectedActive.length > 0
+        ? selectedActive
+        : this.dedupeWatchShellGrantsByTarget(allShellGrants.filter(g => g.deviceId === selectedDeviceId));
+      selectedGrant = selectedPool.find(
         g => !selectedOwnerId || g.ownerUserId === selectedOwnerId,
-      ) || selectedMatches[0];
+      ) || selectedPool[0];
     } else if (requestedTargetDevice) {
-      // Unpinned branch in a multi-device session without a session default: allow disambiguating strictly within initiator's own shellGrants.
-      const resolved = matchTargetDevice(requestedTargetDevice, selectedOwnerId);
+      // Unpinned branch in a multi-device session without a session default: disambiguate strictly within initiator's own shellGrants.
+      const resolved = this.matchWatchProbeShellGrant(allShellGrants, requestedTargetDevice, now, {
+        preferredOwnerId: selectedOwnerId,
+      });
       if (!resolved.ok) {
         return resolved;
       }
       selectedGrant = resolved.grant;
-    } else if (shellGrants.length > 0) {
-      const uniqueTargets = dedupeShellGrantsByTarget(shellGrants);
+    } else if (activeShellGrants.length > 0) {
+      const uniqueTargets = this.dedupeWatchShellGrantsByTarget(activeShellGrants);
       if (uniqueTargets.length > 1) {
         return {
           ok: false,
           errorCode: 'DEVICE_AMBIGUOUS',
-          output: `当前会话存在多个远程设备且未指定默认设备，拒绝模糊路由探针。可用设备：${formatGrantCandidates(uniqueTargets)}。可在 start_watch_branch 或 watch_run_probe 中传入 target_device_id，或在当前会话选定默认设备。`,
+          output: `当前会话存在多个远程设备且未指定默认设备，拒绝模糊路由探针。可用设备：${this.formatWatchGrantCandidates(uniqueTargets)}。可在 start_watch_branch 或 watch_run_probe 中传入 target_device_id，或在当前会话选定默认设备。`,
         };
       }
       selectedGrant = uniqueTargets[0];
+    } else if (allShellGrants.length > 0) {
+      const uniqueExpired = this.dedupeWatchShellGrantsByTarget(allShellGrants);
+      if (uniqueExpired.length === 1) {
+        selectedGrant = uniqueExpired[0];
+      }
     }
     if (!selectedGrant) {
       return {
@@ -6709,7 +6789,6 @@ export class CatsCompanyBot {
       };
     }
 
-    const now = Date.now();
     const validation = validateDeviceGrant(
       {
         executionScope: entry.executionScope,
