@@ -1526,7 +1526,7 @@ export class BotSkillSyncService {
       entries = stagedLocal.map(entry => {
         const packageValue = packageByLocalID.get(entry.localSkillId);
         if (!packageValue || packageValue.contentHash !== entry.contentHash || !entry.reference) {
-          throw new Error(`Restored Bot Skill failed verification: ${entry.name}`);
+          throw new Error(describeRestoredSkillMismatch(entry, packageValue));
         }
         return {
           localSkillId: entry.localSkillId,
@@ -2133,6 +2133,46 @@ function copyUnmanagedWorkspaceContent(
  * They stay ordinary local Skills, so the next routine sync() may still publish
  * them, and Base only records them once that publish actually happened.
  */
+/**
+ * A bare Skill name cannot be acted on: the mismatch is either the Cloud
+ * package disagreeing with its own bytes or this runtime hashing a different
+ * file set. Name the reason and the first differing files so the operator can
+ * tell which side to repair.
+ */
+function describeRestoredSkillMismatch(
+  entry: LocalBotSkillManifestEntry,
+  packageValue: BotSkillPackage | undefined,
+): string {
+  const reference = entry.reference
+    ? `${entry.reference.skillId}@${entry.reference.version}`
+    : 'none';
+  const reason = !packageValue
+    ? 'no Cloud package matched the restored workspace entry'
+    : !entry.reference
+      ? 'the Cloud reference was not retained for the restored files'
+      : 'the Cloud content hash does not describe the restored files';
+  const differing: string[] = [];
+  if (packageValue) {
+    const localHashes = new Map(entry.files.map(file => [file.path, file.sha256]));
+    for (const file of packageValue.files) {
+      const localHash = localHashes.get(file.path);
+      if (localHash === undefined) differing.push(`missing:${file.path}`);
+      else if (localHash !== file.sha256) differing.push(`differs:${file.path}`);
+    }
+    const cloudPaths = new Set(packageValue.files.map(file => file.path));
+    for (const path of localHashes.keys()) {
+      if (!cloudPaths.has(path)) differing.push(`unexpected:${path}`);
+    }
+  }
+  return [
+    `Restored Bot Skill failed verification: ${entry.name}`,
+    `(localSkillId=${entry.localSkillId}, reference=${reference}, `
+      + `contentHash=${entry.contentHash}, package=${packageValue?.contentHash ?? 'none'}):`,
+    `${reason}.`,
+    differing.length ? `Differing files: ${differing.slice(0, 8).join(', ')}.` : '',
+  ].filter(Boolean).join(' ');
+}
+
 function verifiedRestoredEntries(
   stagedSkills: readonly LocalBotSkillManifestEntry[],
   packages: BotSkillPackage[],
