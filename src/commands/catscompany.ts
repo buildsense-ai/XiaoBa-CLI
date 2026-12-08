@@ -490,6 +490,18 @@ function skillActivationAckWarning(code: BotSkillActivationAckWarningCode): stri
   }
 }
 
+/**
+ * A model or prompt change must land even when one Skill package cannot be
+ * represented locally. Without this, a single package the runtime cannot
+ * re-verify blocks every retry of an unrelated model switch: the runtime
+ * isolates that package (reported as degraded) and applies the rest. A pure
+ * Skill change keeps the fail-closed path, so an operator still sees a broken
+ * package instead of silently losing a Skill.
+ */
+export function degradeInvalidSkillsOnApply(modelOrPromptChanged: boolean): boolean {
+  return Boolean(modelOrPromptChanged);
+}
+
 export async function applyCloudModelRuntimeSelection(
   options: ApplyCloudModelRuntimeSelectionOptions,
 ): Promise<'applied' | 'deferred'> {
@@ -676,7 +688,7 @@ async function applyCloudBotDefinitionSelection(
       acknowledgeCloudSelection: false,
       preserveSkills,
       reuseAppliedSkills,
-      degradeInvalidSkills: reuseAppliedSkills && modelOrPromptChanged,
+      degradeInvalidSkills: degradeInvalidSkillsOnApply(modelOrPromptChanged),
       preserveLocalOnlySkills,
       requireCloud: true,
     });

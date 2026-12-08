@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { CatsCompanyBot } from '../src/catscompany';
 import { createCatsCoLocalConfigService } from '../src/catscompany/local-config';
-import { applyCloudModelRuntimeSelection } from '../src/commands/catscompany';
+import { applyCloudModelRuntimeSelection, degradeInvalidSkillsOnApply } from '../src/commands/catscompany';
 import { pullCloudBotModelSelection } from '../src/bot-definition/cloud-client';
 import { CloudBotModelRuntimeReloadController } from '../src/bot-definition/runtime-reload';
 import { createBotDefinitionSyncService } from '../src/bot-definition/service';
@@ -1155,6 +1155,14 @@ const TEST_SKILL_REFERENCE: BotSkillRef = {
   version: 'sha256-server-local',
   contentHash: 'a'.repeat(64),
 };
+
+test('a model or prompt change isolates an unrepresentable Skill package; a Skill-only change stays fail-closed', () => {
+  // zh-work 2026-12-08: a newly added Skill package that the runtime could not
+  // re-verify aborted every retry of an unrelated model switch, leaving the Bot
+  // on the old model. The model/prompt path must degrade that package instead.
+  assert.equal(degradeInvalidSkillsOnApply(true), true);
+  assert.equal(degradeInvalidSkillsOnApply(false), false);
+});
 
 function writeVerifiedSkillBase(
   runtimeRoot: string,
