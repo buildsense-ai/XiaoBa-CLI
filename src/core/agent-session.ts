@@ -84,6 +84,7 @@ import {
   splitDurableAndTransient,
 } from './checkpoint-compaction';
 import { estimateToolsTokens } from './token-estimator';
+import { fitMessagesToBudget } from './context-budget';
 import {
   CHECKPOINT_CANDIDATE_DEADLINE_MS,
   CheckpointCandidate,
@@ -2553,9 +2554,9 @@ export class AgentSession {
     // Restore/history hydration is not a user goal. Defer paid compaction until admission.
     if (phase === 'restore' && !currentCreditTask()
       && isCatsCoCreditProvider(this.services.aiService.getConfig?.() ?? {})) {
-      return { messages, compacted: false };
+      return this.fitMessagesForSend({ messages, compacted: false });
     }
-    return this.checkpointCompactionCoordinator.compactIfNeeded(messages, {
+    const compacted = await this.checkpointCompactionCoordinator.compactIfNeeded(messages, {
       sessionKey: this.key,
       phase,
       force,
@@ -2564,6 +2565,45 @@ export class AgentSession {
       onStatus: this.createContextCompactionNotifier(callbacks),
       metrics: this.metrics,
     });
+    return this.fitMessagesForSend(compacted);
+  }
+
+  /**
+   * Final guard between the transcript and the request that leaves the process.
+   *
+   * Checkpoint compaction is best effort by design: it is skipped for unchanged
+   * transcripts, and it keeps the original transcript whenever the summary is
+   * missing or is not actually smaller. Neither case bounds the payload, and a
+   * single oversized tool result - one `sed -n` over a minified HTML file is
+   * enough - makes the provider reject the whole request with a 400 before the
+   * turn even starts.
+   *
+   * This pass trims only the copy that is about to be sent. `this.messages` and
+   * the persisted session stay intact, so the detail is still on disk and can be
+   * read back when it is actually needed.
+   */
+  private async fitMessagesForSend<T extends { messages: Message[] }>(
+    compacted: T,
+  ): Promise<T> {
+    try {
+      const modelConfig = typeof (this.services.aiService as any).getConfig === 'function'
+        ? (this.services.aiService as any).getConfig()
+        : {};
+      const window = resolveModelContextWindow(modelConfig);
+      const budgeted = await fitMessagesToBudget(compacted.messages, {
+        contextWindowTokens: window.contextWindowTokens,
+      });
+      if (budgeted.untouched) return compacted;
+      Logger.info(
+        `[会话 ${this.key}] 发送前上下文兜底裁剪: 消息 ${compacted.messages.length}->${budgeted.messages.length}, `
+        + `截断 ${budgeted.trimmedChars} 字符, 折叠工具结果 ${budgeted.stubbedToolResults} 条, `
+        + `丢弃最早 ${budgeted.droppedMessages} 条`,
+      );
+      return { ...compacted, messages: budgeted.messages };
+    } catch (err) {
+      Logger.warning(`[会话 ${this.key}] 发送前上下文兜底裁剪失败，按原样发送: ${err}`);
+      return compacted;
+    }
   }
 
   private getToolDefinitionTokens(): number {
