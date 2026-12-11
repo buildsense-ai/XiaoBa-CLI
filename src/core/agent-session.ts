@@ -2578,9 +2578,11 @@ export class AgentSession {
    * enough - makes the provider reject the whole request with a 400 before the
    * turn even starts.
    *
-   * This pass trims only the copy that is about to be sent. `this.messages` and
-   * the persisted session stay intact, so the detail is still on disk and can be
-   * read back when it is actually needed.
+   * Callers assign the result back to `this.messages` and persist it, so every
+   * step here has to be lossless: folded tool results point at the spill file,
+   * trimmed messages keep their head, their tail and that path, and dropping the
+   * oldest turns is disabled. A 400 is cheaper than a silently shortened
+   * conversation, but not cheaper than a pointer the model can read back.
    */
   private async fitMessagesForSend<T extends { messages: Message[] }>(
     compacted: T,
@@ -2592,6 +2594,7 @@ export class AgentSession {
       const window = resolveModelContextWindow(modelConfig);
       const budgeted = await fitMessagesToBudget(compacted.messages, {
         contextWindowTokens: window.contextWindowTokens,
+        dropOldestTurns: false,
       });
       if (budgeted.untouched) return compacted;
       Logger.info(

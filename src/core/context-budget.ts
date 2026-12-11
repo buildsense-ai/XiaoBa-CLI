@@ -30,6 +30,11 @@ export interface ContextBudgetOptions {
   ratio?: number;
   /** Keep this many of the newest tool results untouched. */
   keepToolResults?: number;
+  /**
+   * Drop the oldest turns when trimming is not enough. This is the only lossy
+   * step, so callers that persist the result turn it off. Defaults to true.
+   */
+  dropOldestTurns?: boolean;
   /** Optional summariser; receives the messages it should collapse. */
   summarize?: (messages: Message[]) => Promise<Message[]> | Message[];
 }
@@ -123,25 +128,34 @@ export async function fitMessagesToBudget(
     }
   }
 
-  // Tier 3 — one message larger than the whole budget is trimmed first: dropping
-  // the history around it would answer with no context at all.
+  // Tier 3 — a single message larger than the whole budget is trimmed first:
+  // dropping the history around it would answer with no context at all. Every
+  // trimmed message keeps its head and tail plus the path of the spilled file,
+  // so the detail survives even though callers persist this result.
   let trimmed = 0;
-  const largest = working.reduce((worst, message, position) => (
-    messageChars(message) > messageChars(working[worst]) ? position : worst
-  ), 0);
-  if (messageChars(working[largest]) > budget) {
-    const target = working[largest];
+  const perMessageBudget = Math.max(2_000, Math.floor(budget / 8));
+  const bySize = working
+    .map((message, index) => ({ index, chars: messageChars(message) }))
+    .sort((left, right) => right.chars - left.chars);
+  for (const entry of bySize) {
+    if (totalChars(working) <= budget) break;
+    const target = working[entry.index];
     const text = contentText(target);
-    const preview = previewLongOutput(text, { budgetChars: Math.floor(budget / 2), label: 'message-trim' });
-    working[largest] = { ...target, content: preview.text } as Message;
-    trimmed = Math.max(0, text.length - preview.text.length);
+    if (text.length <= perMessageBudget) continue;
+    const preview = previewLongOutput(text, { budgetChars: perMessageBudget, label: 'message-trim' });
+    working[entry.index] = { ...target, content: preview.text } as Message;
+    trimmed += Math.max(0, text.length - preview.text.length);
   }
 
   // Tier 4 — still over: drop the oldest turns, always keeping the newest one.
+  // This is the only lossy step, so callers whose result is persisted pass
+  // `dropOldestTurns: false`: history is never deleted behind the user's back.
   let dropped = 0;
-  while (working.length > 1 && totalChars(working) > budget) {
-    working.shift();
-    dropped += 1;
+  if (options.dropOldestTurns !== false) {
+    while (working.length > 1 && totalChars(working) > budget) {
+      working.shift();
+      dropped += 1;
+    }
   }
 
   return {

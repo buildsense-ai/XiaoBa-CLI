@@ -68,3 +68,17 @@ test('a single oversized message is trimmed only as the last resort', async () =
   assert.ok(String(longest.content).length < 400_000);
   assert.match(String(longest.content), /已省略/);
 });
+
+test('a persisted transcript is trimmed, never shortened by dropping turns', async () => {
+  const messages = Array.from({ length: 6 }, (_, index) => msg('user', `${index}:${'q'.repeat(60_000)}`));
+  const result = await fitMessagesToBudget(messages, {
+    contextWindowTokens: 20_000, // budget ~ 24k chars
+    reserveTokens: 0,
+    dropOldestTurns: false,
+  });
+
+  assert.equal(result.droppedMessages, 0);
+  assert.equal(result.messages.length, messages.length, 'no turn disappears');
+  assert.ok(result.trimmedChars > 0);
+  assert.match(String(result.messages[0].content), /已省略/);
+});
