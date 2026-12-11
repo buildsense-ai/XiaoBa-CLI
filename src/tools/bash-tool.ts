@@ -6,6 +6,7 @@ import * as path from 'path';
 import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
 import { Logger } from '../utils/logger';
 import { withArtifactContextRefEnvironment } from '../utils/artifact-context-ref';
+import { previewLongOutput } from './long-output';
 import { withArtifactTaskRefEnvironment } from '../utils/artifact-task-ref';
 import { PathResolver } from '../utils/path-resolver';
 import { resolveRuntimeEnvironment } from '../utils/runtime-environment';
@@ -1313,14 +1314,21 @@ export class ShellTool implements Tool {
       result.resourceNote ? `resource_note: ${result.resourceNote}` : '',
     ].filter(line => line !== '');
 
+    // Shell output is unbounded: a `sed` over a minified file once put 1.36M
+    // characters into one message, and every later model request in that
+    // conversation then blew past the upstream input limit. Keep a head + tail
+    // preview and spill the full text to a file, rather than cutting it away.
+    const stdout = previewLongOutput(result.stdout || '(empty)', { label: 'shell-stdout' });
+    const stderr = previewLongOutput(result.stderr || '(empty)', { label: 'shell-stderr' });
+
     return [
       ...header,
       '',
       'stdout:',
-      result.stdout || '(empty)',
+      stdout.text,
       '',
       'stderr:',
-      result.stderr || '(empty)',
+      stderr.text,
     ].join('\n');
   }
 
