@@ -325,6 +325,71 @@ test('ECS 重连不会重放正在投递的回执', async t => {
   assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
 });
 
+test('ECS 忙碌积压：九条回执只唤醒有附件的作业和结算，重放不重复', async t => {
+  const { bot, replies, queue } = harness(t);
+  const quote_id = `ecs_${'b1'.repeat(16)}`;
+  trackQuote(quote_id);
+  const session = bot.sessionManager.get(SESSION_KEY);
+  session.isBusy = () => true;
+  const observed: string[] = [];
+  session.handleRuntimeObservation = async (text: string) => {
+    observed.push(text);
+    return { text: '已处理', visibleToUser: true };
+  };
+  const events = ['ready', 'install', 'mesh', 'mesh2', 'mesh3', 'mesh_v2', 'mesh_v3', 'mesh_v3', 'settled'];
+  const receipts = events.map((name, i) => ({
+    kind: 'ecs', quote_id, receipt_id: `backlog-${i}`, machine_index: 0,
+    event: i === 0 || i === 8 ? name : 'job_completed', charged_units: 169583334,
+    ...(i > 0 && i < 8 ? { job_id: name, progress: {
+      output: `job_id=${name} state=completed saved_files=${i === 7 ? 1 : 0} problem=。用 exec_status/exec_logs 复核`,
+    } } : {}),
+  }));
+  for (const r of receipts) await bot.handleComputeTaskReceipt(r);
+  assert.equal(observed.length, 0);
+  session.isBusy = () => false;
+  await bot.drainMessageQueue(SESSION_KEY);
+  await bot.replayPendingReceipts();
+  for (const r of receipts) await bot.handleComputeTaskReceipt(r);
+  assert.equal(observed.length, 2);
+  assert.match(observed[0], /job_id=mesh_v3 state=completed saved_files=1/);
+  assert.match(observed[0], /租用已结束/);
+  assert.match(observed[0], /deliver_to_chat=true/);
+  assert.match(observed[1], /实际扣费 169\.58 积分/);
+  assert.equal(replies.length, 2);
+  assert.equal(queue().length, 0);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
+});
+
+test('ECS 重启重放：只合并同机已被覆盖的通知，保留失败、未知格式和其他机器', async t => {
+  const { bot } = harness(t);
+  const quote_id = `ecs_${'b2'.repeat(16)}`;
+  trackQuote(quote_id);
+  const observed: string[] = [];
+  bot.sessionManager.get(SESSION_KEY).handleRuntimeObservation = async (text: string) => {
+    observed.push(text);
+    return { text: '处理', visibleToUser: true };
+  };
+  const claim = (id: string, event: 'job_completed' | 'job_failed' | 'job_reminder', job_id: string, machine_index: number, output: string) => {
+    assert.ok(computeTaskReceiptRouter.consume({ kind: 'ecs', quote_id, receipt_id: `replay-${id}`,
+      event, job_id, machine_index, progress: { output } }));
+  };
+  claim('remind', 'job_reminder', 'stage', 0, 'stale');
+  claim('first', 'job_completed', 'stage', 0, 'job_id=stage state=completed saved_files=0 problem=。');
+  claim('error', 'job_failed', 'failed', 0, 'failure evidence');
+  claim('other', 'job_completed', 'other', 1, 'job_id=other state=completed saved_files=0 problem=。');
+  claim('legacy', 'job_completed', 'legacy', 0, 'unknown format: job_id=legacy state=completed saved_files=0 problem=。');
+  claim('collect', 'job_completed', 'stage', 0, 'job_id=stage state=completed saved_files=1 problem=。');
+  assert.ok(computeTaskReceiptRouter.consume({ kind: 'ecs', quote_id, receipt_id: 'replay-end', event: 'settled' }));
+  await bot.replayPendingReceipts();
+  assert.equal(observed.length, 5);
+  assert.match(observed[0], /failure evidence/);
+  assert.match(observed[1], /job_id=other/);
+  assert.match(observed[2], /unknown format/);
+  assert.match(observed[3], /saved_files=1/);
+  assert.match(observed[4], /已结算/);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
+});
+
 test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保留回执，提醒和产物回原会话', async t => {
   const { CatsCoMcpToolBridge } = await import('../src/mcp/mcp-tool-bridge');
   const { ToolManager } = await import('../src/tools/tool-manager');

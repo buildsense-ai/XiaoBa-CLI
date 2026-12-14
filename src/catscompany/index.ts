@@ -5443,6 +5443,17 @@ export class CatsCompanyBot {
       return;
     }
 
+    if (msg.ecsReceipt) {
+      const prompt = computeTaskReceiptRouter.prepareEcsTurn(msg.ecsReceipt);
+      if (prompt === null) {
+        queue.shift();
+        if (!queue.length) this.messageQueue.delete(sessionKey);
+        this.finishReceiptTurn(msg);
+        await this.drainMessageQueue(sessionKey);
+        return;
+      }
+      msg.userMessage = prompt;
+    }
     if (msg.ecsReceipt && session.isCreditTaskPaused?.()) {
       this.scheduleEcsReceiptRetry(sessionKey, msg);
       const next = queue.findIndex(item => !item.ecsReceipt);

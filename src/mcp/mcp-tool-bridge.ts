@@ -583,7 +583,10 @@ export class CatsCoMcpToolBridge {
   ): Promise<ToolExecutionResult> {
     const isEcs = toolName === 'catsco_compute' && args.mode === 'ecs';
     if (!checkEcsReceiptCall(toolName, args, route?.conversationSessionKey, route?.conversationTopic)) {
-      return { ok: false, errorCode: 'ecs_receipt_scope', message: '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
+      const attachment = isEcs && (args.action === 'get_artifact' || args.action === 'list_artifacts');
+      return { ok: false, errorCode: 'ecs_receipt_scope', message: attachment
+        ? '当前回合无权读取或发送该作业的附件。请等原会话中对应作业的回执再核对交付，不要重试跨作业读取。此限制不代表产物丢失或永久不可取。'
+        : '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
     }
     if (toolName === 'catsco_compute' && args.deliver_to_chat === false) {
       args = { ...args };
