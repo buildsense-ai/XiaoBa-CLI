@@ -326,6 +326,29 @@ describe('MessageSessionManager', () => {
     }
   });
 
+  test('ttl cleanup preserves the interrupt target until the main turn is idle', async () => {
+    const { MessageSessionManager } = loadSessionManagerModules();
+    const manager = new MessageSessionManager(buildMockServices(), 'ttl-stop-test', { ttl: 10 });
+    const key = 'user:ttl-stop';
+    const session = manager.getOrCreate(key);
+    const controller = new AbortController();
+    try {
+      session.lastActiveAt = 100;
+      (session as any).busy = true;
+      (session as any).activeAbortController = controller;
+      await (manager as any).cleanupExpiredSessions(111);
+      assert.ok(manager.get(key) === session, 'stop must still resolve the running session');
+      manager.getOrCreate(key).requestInterrupt({ keepMemory: true });
+      assert.equal(controller.signal.aborted, true);
+      (session as any).busy = false;
+      await (manager as any).cleanupExpiredSessions(session.lastActiveAt + 11);
+      assert.ok(!manager.get(key));
+    } finally {
+      (session as any).busy = false;
+      await manager.destroy();
+    }
+  });
+
   test('ttl cleanup keeps sessions with active subagents', async () => {
     const { MessageSessionManager, SubAgentManager } = loadSessionManagerModules();
     const manager = new MessageSessionManager(buildMockServices(), 'ttl-active-subagent-test', { ttl: 10 });

@@ -164,6 +164,11 @@ export class MessageSessionManager {
     for (const [key, session] of this.sessions) {
       if (this.destroying.has(key)) continue;
       if (now - session.lastActiveAt <= this.ttl) continue;
+      // Long turns can outlive the TTL. Keep the live interrupt target reachable.
+      if (session.isBusy()) {
+        session.lastActiveAt = now;
+        continue;
+      }
       if (SubAgentManager.getInstance().hasActiveForParent(key)) {
         session.lastActiveAt = now;
         session.runWithLogContext(() => Logger.info(`会话仍有后台子任务运行，跳过过期清理: ${key}`));
