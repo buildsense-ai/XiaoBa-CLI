@@ -1382,6 +1382,29 @@ test('quote_id 形状不符时留日志，不静默失去认领能力', () => {
   }
 });
 
+test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和交付规则', async () => {
+  for (const modes of [['slurm'], ['slurm', 'ecs']]) {
+    const { bridge, manager } = createHarness({
+      resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
+      listTools: () => [{ name: 'catsco_compute', description: '服务端计费规则', inputSchema: {
+        properties: { mode: { type: 'string', enum: modes } },
+      } }],
+    });
+    await bridge.refresh();
+    const description = manager.getTool('catsco_compute')!.definition.description;
+    assert.match(description, /服务端计费规则/);
+    assert.match(description, /deliver_to_chat=true/);
+    const prefix = description.split('服务端计费规则')[0];
+    if (modes.includes('ecs')) {
+      assert.match(prefix, /local_compute_resources.*小任务无需询价/);
+      assert.match(prefix, /安装权限.*预计超期.*catalog.*preview/);
+      assert.match(prefix, /反复失败.*资源瓶颈.*不得 confirm/);
+    } else {
+      assert.equal(prefix, '');
+    }
+  }
+});
+
 describe('算力 preview 的本机采样', () => {
   test('preview 自动带上 agent_runtime，不用模型先去调 local_compute_resources', async () => {
     setMachineResourceSnapshotForTest({
