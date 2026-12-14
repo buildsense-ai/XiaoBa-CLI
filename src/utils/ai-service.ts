@@ -17,6 +17,7 @@ import {
   prepareProviderRequestMessages,
   type ProviderRequestPreflightSummary,
 } from '../providers/request-preflight';
+import { isActivityCancellationError } from '../observability/session-activity';
 import { Logger } from './logger';
 import { isPrimaryModelToolCallingCapable } from './model-capabilities';
 import { resolveModelContextWindow } from './model-context-window';
@@ -884,10 +885,8 @@ export class AIService {
     });
   }
 
-  private isAbortError(error: any): boolean {
-    return error?.name === 'AbortError'
-      || error?.code === 'ERR_CANCELED'
-      || /aborted|aborterror|canceled|cancelled/i.test(String(error?.message || ''));
+  private isAbortError(error: unknown): boolean {
+    return isActivityCancellationError(error);
   }
 
   private createAbortError(): Error {
