@@ -1503,6 +1503,38 @@ describe('算力 preview 的本机采样', () => {
     }
   });
 });
+test('ECS 试算和报价拒绝 rental.provider，保留顶层默认值和逐机选择', async () => {
+  const calls: Record<string, unknown>[] = [];
+  const { bridge, manager } = createHarness({
+    resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
+    listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: {
+      mode: { type: 'string', enum: ['slurm', 'ecs'] },
+      rental: { type: 'object', description: '平台限制', properties: { machines: { type: 'array' } } },
+    } } }],
+    callTool: (_name, args) => {
+      calls.push(args);
+      return { isError: false, contentText: 'preview ok' };
+    },
+  });
+  await bridge.refresh();
+  const definition = manager.getTool('catsco_compute')!.definition;
+  assert.match(definition.parameters.properties.rental.description ?? '', /单机也用数组.*provider.*平台限制/);
+  for (const action of ['preview', 'quote']) {
+    const result = await bridge.executeRemoteTool('catsco_compute', {
+      mode: 'ecs', action, rental: { provider: 'ctyun', machines: [{ flavor: 'cpu' }] },
+    });
+    assert.ok(!result.ok);
+    assert.equal(result.errorCode, 'ecs_provider_location');
+    assert.match(result.message, /未发送.*machines\[i\]\.provider/);
+  }
+  assert.equal(calls.length, 0);
+  const args = { mode: 'ecs', action: 'preview', provider: 'ctyun',
+    rental: { machines: [{ flavor: 'cpu' }, { provider: 'aliyun', flavor: 'gpu' }] } };
+  const expected = structuredClone(args);
+  assert.ok((await bridge.executeRemoteTool('catsco_compute', args)).ok);
+  assert.deepEqual(calls, [expected]);
+});
+
 
 test('ECS 平台工具转发七种操作，报价登记原对话，登录凭据保留在授权工具结果', async () => {
   const actions = ['catalog', 'preview', 'quote', 'confirm', 'status', 'release', 'credentials'];
