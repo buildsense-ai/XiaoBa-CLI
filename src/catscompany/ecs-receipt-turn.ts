@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { McpBridgeClient } from '../mcp/mcp-tool-bridge';
 import type { ChannelCallbacks, ToolExecutionResult } from '../types/tool';
+import { packEcsArtifact } from './ecs-artifact-zip';
 
 interface EcsReceiptTurn {
   quoteId: string;
@@ -39,11 +40,45 @@ export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>,
   }
 }
 
+function isSafeFilename(name: string): boolean {
+  return name.length > 0 && Buffer.byteLength(name) <= 255
+    && !/[/\\:*?"<>|\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name)
+    && !/[. ]$/.test(name) && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(\.|$)/i.test(name);
+}
+
+// Only a definitive rejection from uploadCatsLocalFile precedes chat publication.
+// A generic send failure (including an unknown acknowledgement) must never trigger a retry.
+function isUploadTypeRejection(error: unknown): boolean {
+  if (!(error instanceof Error) || (error as Error & { status?: number }).status !== 400) return false;
+  const body = /^Upload failed: (?:Upload failed: )?400 - ([\s\S]+)$/.exec(error.message)?.[1];
+  if (!body) return false;
+  try {
+    const reason = JSON.parse(body)?.error;
+    return reason === 'file type not allowed' || reason === 'invalid image type';
+  } catch { return false; }
+}
+
+const failureMessages = {
+  ecs_receipt_scope: '仅可在对应 ECS 作业的有效回执中交付附件。',
+  ecs_delivery_cancelled: '原会话回合已失效，已停止交付附件。',
+  ecs_artifact_read_failed: '产物分块读取失败或元数据无效，未发送附件。',
+  ecs_artifact_hash_mismatch: '产物 SHA-256 校验不一致，未发送附件。',
+  ecs_zip_failed: '聊天不支持原文件类型，ZIP 打包失败，未发送附件。',
+  ecs_type_unsupported: '聊天不支持此 ZIP 文件类型，未发送附件。',
+  ecs_chat_send_failed: '聊天附件发送失败或未确认，请核对原聊天记录，勿重复发送。',
+};
+
+function fail(errorCode: keyof typeof failureMessages): ToolExecutionResult {
+  return { ok: false, errorCode, message: failureMessages[errorCode], retryable: false };
+}
+
 export async function deliverEcsArtifact(client: McpBridgeClient, args: Record<string, unknown>): Promise<ToolExecutionResult> {
   const turn = turns.getStore();
-  const failed: ToolExecutionResult = { ok: false, errorCode: 'ecs_delivery_failed', message: '未确认附件交付，请核对原任务和聊天记录，勿重复发送。' };
-  if (!turn?.active || !turn.jobId || args.job_id !== turn.jobId || args.quote_id !== turn.quoteId
-    || args.action !== 'get_artifact' || typeof args.artifact_id !== 'string') return failed;
+  if (!turn || args.deliver_to_chat !== true || typeof args.artifact_id !== 'string' || !args.artifact_id
+    || !checkEcsReceiptCall('catsco_compute', args, turn.sessionKey, turn.topic)) return fail('ecs_receipt_scope');
+  const isCurrent = () => turn.active && turn.isCurrent();
+  const readFailed = fail('ecs_artifact_read_failed');
+  const cancelled = fail('ecs_delivery_cancelled');
   let dir: string | undefined;
   try {
     dir = await mkdtemp(join(tmpdir(), 'ecs-result-'));
@@ -57,38 +92,59 @@ export async function deliverEcsArtifact(client: McpBridgeClient, args: Record<s
     const limit = 1024 * 1024;
     try {
       do {
-        if (!turn.active || !turn.isCurrent()) return failed;
+        if (!isCurrent()) return cancelled;
         const reply = await client.callTool('catsco_compute', {
           mode: 'ecs', action: 'get_artifact', quote_id: turn.quoteId, job_id: turn.jobId,
           artifact_id: args.artifact_id, offset_bytes: offset, max_bytes: limit,
         });
+        if (!isCurrent()) return cancelled;
         const data = reply.structured as Record<string, unknown> | undefined;
         if (reply.isError || !data || data.artifact_id !== args.artifact_id || data.offset_bytes !== offset
-          || typeof data.content_base64 !== 'string' || data.content_base64.length > 4 * Math.ceil(limit / 3)) return failed;
+          || typeof data.content_base64 !== 'string' || data.content_base64.length > 4 * Math.ceil(limit / 3)) return readFailed;
         if (offset === 0) {
           if (typeof data.size !== 'number' || !Number.isSafeInteger(data.size) || data.size < 0 || data.size > 256 * limit
             || typeof data.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.sha256)
-            || typeof data.name !== 'string' || !/^[^/\\:\x00-\x1f\x7f]{1,255}$/.test(data.name) || /[. ]$/.test(data.name)) return failed;
+            || typeof data.name !== 'string' || !isSafeFilename(data.name)) return readFailed;
           size = data.size;
           sha = data.sha256;
           name = data.name;
         }
         const bytes = Buffer.from(data.content_base64, 'base64');
-        if (data.sha256 !== sha || data.size !== size || data.name !== name || bytes.length !== Math.min(limit, size - offset)
-          || bytes.toString('base64') !== data.content_base64) return failed;
+        if (data.sha256 !== sha) return fail('ecs_artifact_hash_mismatch');
+        if (data.size !== size || data.name !== name || bytes.length !== Math.min(limit, size - offset)
+          || bytes.toString('base64') !== data.content_base64) return readFailed;
         offset += bytes.length;
-        if (data.next_offset_bytes !== (offset < size ? offset : undefined)) return failed;
+        if (data.next_offset_bytes !== (offset < size ? offset : undefined)) return readFailed;
         await handle.writeFile(bytes);
         hash.update(bytes);
       } while (offset < size);
     } finally { await handle.close(); }
-    if (hash.digest('hex') !== sha) return failed;
+    if (hash.digest('hex') !== sha) return fail('ecs_artifact_hash_mismatch');
     const target = join(dir, name);
     if (file !== target) await rename(file, target);
-    if (!turn.active || !turn.isCurrent()) return failed;
-    await turn.channel.sendFile(turn.topic, target, name);
-    return { ok: true, content: JSON.stringify({ delivered: true, name, size, sha256: sha }) };
-  } catch { return failed; } finally {
-    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    if (!isCurrent()) return cancelled;
+    const original = { name, size, sha256: sha };
+    try {
+      await turn.channel.sendFile(turn.topic, target, name);
+      return { ok: true, content: JSON.stringify({ delivered: true, ...original }) };
+    } catch (error) {
+      if (!isUploadTypeRejection(error)) return fail('ecs_chat_send_failed');
+      if (/\.zip$/i.test(name)) return fail('ecs_type_unsupported');
+    }
+    if (!isCurrent()) return cancelled;
+    const attachment = await packEcsArtifact(dir, original, isCurrent).catch(() => null);
+    if (!isCurrent()) return cancelled;
+    if (attachment === null) return fail('ecs_zip_failed');
+    if (!attachment) return fail('ecs_artifact_hash_mismatch');
+    try {
+      await turn.channel.sendFile(turn.topic, join(dir, attachment.name), attachment.name);
+    } catch (error) {
+      return fail(isUploadTypeRejection(error) ? 'ecs_type_unsupported' : 'ecs_chat_send_failed');
+    }
+    return { ok: true, content: JSON.stringify({ delivered: true, ...original, packaging: 'zip',
+      reason: 'unsupported_file_type', attachment }) };
+  } catch { return readFailed; } finally {
+    // Cleanup must not turn a confirmed send into a retry or expose the temporary path.
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
 }
