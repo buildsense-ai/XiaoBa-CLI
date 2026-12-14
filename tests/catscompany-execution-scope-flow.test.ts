@@ -1936,55 +1936,37 @@ describe('CatsCompany execution scope flow', () => {
     );
   });
 
-  test('uses the latest queued Artifact context ref and can explicitly clear the previous one', () => {
+  test('batches only a FIFO prefix of matching sidebar Apps and senders', () => {
     const { bot } = createHarness();
+    const topic = 'p2p_7_43';
     const scope = createExecutionScope(createCatsCoMessageEnvelope({
-      topic: 'p2p_7_43',
-      senderId: 'usr7',
-      text: 'first',
-      metadata: canonicalMetadata('usr7', 'p2p_7_43'),
-      botUid: 'usr43',
+      topic, senderId: 'usr7', text: 'first', metadata: canonicalMetadata('usr7', topic), botUid: 'usr43',
     }));
-    const firstRef = `acr_${'a'.repeat(43)}`;
-    const secondRef = `acr_${'b'.repeat(43)}`;
-
-    bot.messageQueue.set(scope.sessionKey, [{
-      userMessage: '先看第一版',
-      topic: 'p2p_7_43',
-      senderId: 'usr7',
-      seq: 13,
-      executionScope: scope,
-      artifactContextRef: firstRef,
-      receivedAt: Date.now(),
-      source: 'user',
-    }, {
-      userMessage: '以现在页面为准',
-      topic: 'p2p_7_43',
-      senderId: 'usr7',
-      seq: 14,
-      executionScope: scope,
-      artifactContextRef: secondRef,
-      receivedAt: Date.now() + 1,
-      source: 'user',
-    }]);
-
-    const replaced = (bot as any).consumeQueuedUserInput(scope.sessionKey, scope);
-    assert.equal(replaced.artifactContextRef, secondRef);
-    assert.doesNotMatch(JSON.stringify(replaced.content), /acr_[A-Za-z0-9_-]{43}/);
-
-    bot.messageQueue.set(scope.sessionKey, [{
-      userMessage: '页面已经关掉了',
-      topic: 'p2p_7_43',
-      senderId: 'usr7',
-      seq: 15,
-      executionScope: scope,
-      artifactContextRef: undefined,
-      receivedAt: Date.now() + 2,
-      source: 'user',
-    }]);
-    const cleared = (bot as any).consumeQueuedUserInput(scope.sessionKey, scope);
-    assert.equal(Object.prototype.hasOwnProperty.call(cleared, 'artifactContextRef'), true);
-    assert.equal(cleared.artifactContextRef, undefined);
+    const a = 'app-a';
+    const b = 'app-b';
+    const add = (seq: number, id?: string, senderId = 'usr7') => ({
+      userMessage: `input ${seq}`, topic, senderId, seq, sidebarArtifact: id ? { id, title: id } : undefined, source: 'user', receivedAt: seq,
+    });
+    const queue = [add(1, a), add(2, a), add(3, b), add(4, a), add(5), add(6, undefined, 'usr8'), add(7)];
+    bot.messageQueue.set(scope.sessionKey, queue);
+    const take = (current?: string, senderId = 'usr7') => bot.consumeQueuedUserInput(
+      scope.sessionKey, scope, undefined, undefined, undefined, { sidebarArtifact: current ? { id: current, title: current } : undefined, senderId },
+    );
+    assert.equal(take(), null);
+    assert.equal(take(a, 'usr8'), null);
+    const merged = take(a);
+    assert.equal(merged.artifactContextRef, undefined);
+    assert.match(merged.content, /input 1[\s\S]*input 2/);
+    assert.doesNotMatch(merged.content, /acr_|input [34567]/);
+    assert.deepEqual(bot.messageQueue.get(scope.sessionKey), queue.slice(2));
+    assert.equal(take(a), null); // Do not skip B to merge the later A.
+    assert.match(take(b).content, /input 3/);
+    assert.match(take(a).content, /input 4/);
+    assert.match(take().content, /input 5/);
+    assert.equal(take(), null); // Fallback scope may be missing; sender still gates.
+    assert.match(take(undefined, 'usr8').content, /input 6/);
+    assert.match(take().content, /input 7/);
+    assert.equal(bot.messageQueue.has(scope.sessionKey), false);
   });
 
   test('preserves latest device selection when queued CatsCompany user input is merged', () => {

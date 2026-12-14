@@ -234,6 +234,7 @@ export interface RunAgentTurnParams {
   executionScope?: ExecutionScope;
   currentUserApprovalInputs?: CurrentUserApprovalInput[] | null;
   artifactContextRef?: string;
+  resolveSidebarArtifact?: import('./sidebar-artifact-hint').SidebarArtifactResolver;
   artifactTaskRef?: string;
   skillConnectorGrants?: SkillConnectorGrant[];
   localDeviceGrant?: ScopedLocalDeviceGrant;
@@ -522,10 +523,15 @@ export class AgentTurnController {
           }
         : baseActivityObserver;
 
+      const sidebarArtifactHint = surface === 'catscompany' && !params.runtimeObservationSource
+        && !params.dispatchedAsTool && !params.abortSignal?.aborted && params.resolveSidebarArtifact
+        ? await params.resolveSidebarArtifact(this.options.workspaceRoot, params.abortSignal)
+        : undefined;
       const runner = this.createRunner({
         channel: params.channel,
         executionScope: params.executionScope,
         artifactContextRef: params.artifactContextRef,
+        sidebarArtifactHint,
         artifactTaskRef: params.artifactTaskRef,
         skillConnectorGrants: params.skillConnectorGrants,
         localDeviceGrant: params.localDeviceGrant,
@@ -789,6 +795,7 @@ export class AgentTurnController {
     channel?: ChannelCallbacks;
     executionScope?: ExecutionScope;
     artifactContextRef?: string;
+    sidebarArtifactHint?: import('./sidebar-artifact-hint').SidebarArtifactHint;
     artifactTaskRef?: string;
     skillConnectorGrants?: SkillConnectorGrant[];
     localDeviceGrant?: ScopedLocalDeviceGrant;
@@ -822,6 +829,7 @@ export class AgentTurnController {
       this.options.services.toolManager,
       {
         shouldContinue: options.shouldContinue,
+        sidebarArtifactHint: options.sidebarArtifactHint,
         pendingUserInputProvider: options.pendingUserInputProvider,
         taskFollowupProvider: options.taskFollowupProvider,
         onTranscript: options.onTranscript,

@@ -50,6 +50,7 @@ import {
   buildTransientEnvironmentHint,
 } from './transient-environment';
 import { resolveProviderTransientPolicy } from './transient-injection-policy';
+import { buildSidebarArtifactHint, type SidebarArtifactHint } from './sidebar-artifact-hint';
 import { calculateSummaryBudgetTokens, resolveModelPromptBudgetTokens } from '../utils/model-context-window';
 import { MODEL_IMAGE_SAFETY_MESSAGE, isModelImageSafetyError } from '../utils/model-error-classifier';
 import { formatProviderErrorForLog } from '../utils/provider-error-log-sanitizer';
@@ -248,6 +249,7 @@ export interface RunnerOptions {
   /** Pulls user messages that arrived while the current run was busy. */
   pendingUserInputProvider?: PendingUserInputProvider;
   taskFollowupProvider?: TaskFollowupProvider;
+  sidebarArtifactHint?: SidebarArtifactHint;
   /** Non-blocking runtime observations produced by sidecar branches. */
   syntheticObservationProvider?: SyntheticObservationProvider;
   /** Non-durable runtime system context produced by sidecar branches. */
@@ -351,6 +353,8 @@ export class ConversationRunner {
   private sessionLabel: string;
   private pendingUserInputProvider?: PendingUserInputProvider;
   private taskFollowupProvider?: TaskFollowupProvider;
+  private sidebarArtifactMessage?: Message;
+  private readonly sidebarArtifactTokens: number;
   private stagedPendingInput?: PendingUserInput;
   private stagedTaskFollowup?: PendingUserInput;
   private readonly onTranscript?: (event: SessionTranscriptEvent) => { event_id: string; timestamp: string } | void;
@@ -400,6 +404,8 @@ export class ConversationRunner {
     this.inheritedTargetResolutionState = options?.toolExecutionContext?.targetResolutionState;
     this.pendingUserInputProvider = options?.pendingUserInputProvider;
     this.taskFollowupProvider = options?.taskFollowupProvider;
+    this.sidebarArtifactMessage = options?.sidebarArtifactHint && buildSidebarArtifactHint(options.sidebarArtifactHint);
+    this.sidebarArtifactTokens = this.sidebarArtifactMessage ? estimateMessagesTokens([this.sidebarArtifactMessage]) : 0;
     this.syntheticObservationProvider = options?.syntheticObservationProvider;
     this.runtimeTransientProvider = options?.runtimeTransientProvider;
     this.episodeId = options?.episodeId;
@@ -600,7 +606,7 @@ export class ConversationRunner {
       nextTurnTransientHints = [];
       let promptOverheadTokens = estimateMessagesTokens(
         splitDurableAndTransient(requestMessages).transient,
-      );
+      ) + this.sidebarArtifactTokens;
       if (this.onCheckpointCandidateBoundary) {
         const nextMessages = await this.onCheckpointCandidateBoundary(
           messages,
@@ -616,7 +622,7 @@ export class ConversationRunner {
           });
           promptOverheadTokens = estimateMessagesTokens(
             splitDurableAndTransient(requestMessages).transient,
-          );
+          ) + this.sidebarArtifactTokens;
         }
       }
       const needsPromptOverheadCompaction = this.checkpointCompactionCoordinator
@@ -648,7 +654,7 @@ export class ConversationRunner {
       }
       await this.beforeModelRequest?.(messages, requestTools, promptOverheadTokens);
       if (this.beforeModelRequest
-        && estimateMessagesTokens(requestMessages) + estimateToolsTokens(requestTools) > this.maxPromptTokens) {
+        && estimateMessagesTokens(requestMessages) + estimateToolsTokens(requestTools) + this.sidebarArtifactTokens > this.maxPromptTokens) {
         throw new Error('CONTEXT_CHECKPOINT_BLOCKED');
       }
       const promptTrimmed = this.ensurePromptBudget(requestMessages, requestTools);
@@ -681,7 +687,8 @@ export class ConversationRunner {
         }) : requestMessages;
         sensitiveToolResults.clear();
         const request = () => this.requestModelResponse(modelMessages, requestTools, turns, callbacks);
-        response = await (hasSensitiveToolResults ? ContextDebugLogger.withoutSdkDumps(request) : request());
+        response = await (hasSensitiveToolResults || this.sidebarArtifactMessage
+          ? ContextDebugLogger.withoutSdkDumps(request) : request());
         if (callbacks?.onSyntheticObservationsDelivered) {
           const deliveredObservationIds = requestMessages
             .filter(m => m.role === 'tool' && typeof m.syntheticObservationId === 'string' && m.syntheticObservationId)
@@ -707,7 +714,7 @@ export class ConversationRunner {
       } catch (error: any) {
         this.observeTranscript({ type: 'model_failed', model_call: turns, error_name: error?.name || 'Error' });
         this.runObservation(() => this.promptTraceLogger.recordError(turns,
-          hasSensitiveToolResults ? '含敏感工具结果的模型请求失败' : error));
+          hasSensitiveToolResults || this.sidebarArtifactMessage ? '含私有上下文的模型请求失败' : error));
         if (this.isMessageSurface() && isModelImageSafetyError(error)) {
           this.observeTranscript({ type: 'assistant_message', text: MODEL_IMAGE_SAFETY_MESSAGE,
             phase: 'runtime_reply', model_call: turns });
@@ -1978,6 +1985,8 @@ export class ConversationRunner {
       },
       streamOutputMode: callbacks?.onText ? 'live' as const : 'buffered' as const,
     };
+    // Project only at the live boundary, including an overflow retry after trimming.
+    const project = () => this.sidebarArtifactMessage ? [...messages, this.sidebarArtifactMessage] : messages;
     try {
       if (this.stream) {
         const streamCallbacks: StreamCallbacks = {
@@ -1985,9 +1994,9 @@ export class ConversationRunner {
           onTextObserved,
           ...(callbacks?.onText ? { onText: callbacks.onText } : {}),
         };
-        return await this.aiService.chatStream(messages, activeTools, streamCallbacks, requestOptions);
+        return await this.aiService.chatStream(project(), activeTools, streamCallbacks, requestOptions);
       }
-      return await this.aiService.chat(messages, activeTools, requestOptions);
+      return await this.aiService.chat(project(), activeTools, requestOptions);
     } catch (error: any) {
       if (streamedText) {
         this.observeTranscript({ type: 'assistant_message', text: streamedText, phase: 'partial', model_call: episodeNumber });
@@ -2016,19 +2025,19 @@ export class ConversationRunner {
           ...(callbacks?.onText ? { onText: callbacks.onText } : {}),
         };
         try {
-          return await this.aiService.chatStream(messages, activeTools, streamCallbacks, requestOptions);
+          return await this.aiService.chatStream(project(), activeTools, streamCallbacks, requestOptions);
         } catch (retryError) {
           if (streamedText) this.observeTranscript({ type: 'assistant_message', text: streamedText, phase: 'partial', model_call: episodeNumber });
           throw retryError;
         }
       }
-      return await this.aiService.chat(messages, activeTools, requestOptions);
+      return await this.aiService.chat(project(), activeTools, requestOptions);
     }
   }
 
   private ensurePromptBudget(messages: Message[], tools: ToolDefinition[]): boolean {
     const toolTokens = estimateToolsTokens(tools);
-    const messageBudget = Math.max(1, this.maxPromptTokens - toolTokens);
+    const messageBudget = Math.max(1, this.maxPromptTokens - toolTokens - this.sidebarArtifactTokens);
     let messageTokens = estimateMessagesTokens(messages);
 
     if (messageTokens <= messageBudget) {
