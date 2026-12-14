@@ -54,7 +54,7 @@ describe('runtime characterization', () => {
     const prompt = await PromptManager.buildSystemPrompt();
     const today = new Date().toISOString().slice(0, 10);
 
-    assert.match(prompt, /我是 RuntimeTestAgent。在任何判断之前，先认识自己现在在哪里、能做什么/);
+    assert.match(prompt, /^我是小巴，一个愿意认真听、一起想，也能动手把事情做成的伙伴。/);
     assert.doesNotMatch(prompt, /\{\{[#/]?displayName\}\}/);
     assert.match(prompt, /你在这个平台上的名字是：RuntimeTestAgent/);
     assert.doesNotMatch(prompt, /你是小八/);

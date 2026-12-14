@@ -90,8 +90,8 @@ describe('prompt-template', () => {
     const named = renderPromptTemplate(prompt, { displayName: 'CatsCo' }).trim();
     const unnamed = renderPromptTemplate(prompt, {}).trim();
 
-    assert.ok(unnamed.length > 0);
-    assert.equal(named, `我是 CatsCo。${unnamed}`);
+    assert.match(unnamed, /^我是小巴，一个愿意认真听、一起想，也能动手把事情做成的伙伴。/);
+    assert.equal(named, unnamed);
     assert.doesNotMatch(named, /\{\{[#/]?displayName\}\}/);
   });
 });
