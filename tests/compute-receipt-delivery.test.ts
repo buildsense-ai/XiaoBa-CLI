@@ -1,4 +1,5 @@
 import { after, test, type TestContext } from 'node:test';
+import { createHash } from 'node:crypto';
 import * as assert from 'node:assert';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -11,7 +12,7 @@ import { serviceRunReceiptRouter } from '../src/catscompany/service-run-receipts
 
 // 回执单例第一次用到登记时才解析数据目录，所以这里必须在任何 track() 之前设好，
 // 免得测试把 pending 文件写进仓库。
-const dataRoot = fs.mkdtempSync(path.join(process.env.PI_SCRATCH_DIR ?? os.tmpdir(), 'xiaoba-compute-receipts-'));
+const dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-compute-receipts-'));
 process.env.XIAOBA_USER_DATA_DIR = dataRoot;
 after(() => fs.rmSync(dataRoot, { recursive: true, force: true }));
 
@@ -279,6 +280,12 @@ test('ECS WebSocket 就绪、到期和结算回执各自确认，摘要不带登
   await emitReceipt(ready);
   await emitReceipt({ ...ready, event: 'expiring', receipt_id: 'ecs-expiring' });
   assert.equal(computeTaskReceiptRouter.pendingCount, 1);
+  assert.deepEqual(replies, []);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 2);
+  const session = bot.sessionManager.get(SESSION_KEY);
+  session.isCreditTaskPaused = () => false;
+  session.handleRuntimeObservation = async (text: string) => ({ text: text.split('\n')[1], visibleToUser: true });
+  await bot.drainMessageQueue(SESSION_KEY);
   await emitReceipt({ ...ready, event: 'settled', receipt_id: 'ecs-settled', charged_units: 3_000_000 });
   assert.equal(deliveries.length, 4);
   assert.equal(replies.length, 3);
@@ -315,5 +322,148 @@ test('ECS 重连不会重放正在投递的回执', async t => {
     releaseReply();
     await delivery;
   }
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
+});
+
+test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保留回执，提醒和产物回原会话', async t => {
+  const { CatsCoMcpToolBridge } = await import('../src/mcp/mcp-tool-bridge');
+  const { ToolManager } = await import('../src/tools/tool-manager');
+  const { bot, replies, queue } = harness(t);
+  const manager = new ToolManager(process.cwd(), {}, { enabledToolNames: [] });
+  const quote_id = `ecs_${'7'.repeat(32)}`;
+  const job_id = 'matrix-v1';
+  const bytes = Buffer.from('总和=42');
+  const sent: string[] = [];
+  bot.buildChannel = () => ({ chatId: TOPIC, sendFile: async (topic: string, file: string, name: string) => {
+    assert.equal(topic, TOPIC);
+    assert.equal(path.basename(file), 'sum.txt');
+    assert.equal(name, 'sum.txt');
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    sent.push(file);
+  } });
+  const calls: Record<string, unknown>[] = [];
+  const bridge = new CatsCoMcpToolBridge({
+    toolManager: manager, resolveEndpoint: () => ({ url: 'https://mock.invalid', token: 'mock' }),
+    onComputeTaskPending: info => computeTaskReceiptRouter.track(info),
+    createClient: () => ({
+      listTools: async () => [{ name: 'catsco_compute', description: '平台算力' }, { name: 'catsco_share_self', description: '普通工具' }],
+      close: async () => {},
+      callTool: async (name, args) => {
+        if (name !== 'catsco_compute') return { isError: false, contentText: '普通回复' };
+        calls.push(args);
+        const data = args.action === 'quote' ? { max_units: 2000000 }
+          : args.action === 'get_artifact' ? { artifact_id: 'file1', offset_bytes: 0, content_base64: bytes.toString('base64'),
+            name: 'sum.txt', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }
+          : args.action === 'list_artifacts' ? { artifacts: [{ artifact_id: 'file1' }] } : {};
+        return { isError: false, contentText: '', structured: { quote_id, ...data } };
+      },
+    }),
+  });
+  await bridge.refresh();
+  const tool = manager.getTool('catsco_compute')!;
+  assert.match(tool.definition.description, /只 confirm 一次.*background=true.*\$CATS_OUTPUT_DIR.*wake_on_finish/);
+  const ordinary = manager.getTool('catsco_share_self')!;
+  assert.equal(ordinary.definition.description, '普通工具');
+  assert.equal((await ordinary.execute({})).content, '普通回复');
+  const run = async (action: string, args = {}) => {
+    const result = await tool.execute({ mode: 'ecs', action, ...args }, {
+      sessionId: SESSION_KEY, channel: { chatId: TOPIC }, executionScope: { actorUserId: '38' },
+    } as any);
+    assert.equal(result.ok, true);
+    return JSON.parse(String(result.content));
+  };
+  // 模拟模型按原用户需求调用真实桥；回执必须经 Bot 的 observation 分支而非用户输入。
+  const session = bot.sessionManager.get(SESSION_KEY);
+  const userInputs: string[] = [];
+  let quote: any;
+  session.handleMessage = async (text: string) => {
+    userInputs.push(text);
+    if (text.includes('矩阵')) {
+      quote = await run('quote');
+      return `最高 ${quote.max_units / 1000000} 积分，是否确认？`;
+    }
+    if (text === '确认这个报价') await run('confirm', quote);
+  };
+  assert.equal(await session.handleMessage('帮我用云主机算矩阵总和，算完发结果给我'), '最高 2 积分，是否确认？');
+  await session.handleMessage('确认这个报价');
+  let busy = true;
+  session.isBusy = () => busy;
+  bot.sessionManager.getOrCreate = (key: string) => {
+    assert.equal(key, SESSION_KEY);
+    return session;
+  };
+  bot.sender.reply = async (topic: string, text: string) => {
+    assert.equal(topic, TOPIC);
+    replies.push(text);
+  };
+  let race = true;
+  session.handleRuntimeObservation = async (text: string, options: any) => {
+    assert.equal(options.source, 'compute_task_receipt');
+    assert.equal(options.suppressFinalResponse, false);
+    assert.match(text, /不是用户消息或新的付费授权/);
+    if (race) {
+      race = false;
+      return { text: BUSY_MESSAGE };
+    }
+    if (text.includes('action=exec')) {
+      assert.match(text, /自行安装依赖/);
+      await run('exec', { quote_id, command: 'python -m pip install numpy' });
+      await run('exec', { quote_id, job_id, background: true, command: 'python sum.py > "$CATS_OUTPUT_DIR/sum.txt"',
+        timeout_seconds: 600, wake_instruction: '核验并交付', remind_after_seconds: 60, remind_every_seconds: 120 });
+      return { text: '已启动', visibleToUser: true };
+    }
+    assert.match(text, /job_id=matrix-v1.*核验并交付/);
+    await run('exec_status', { quote_id, job_id });
+    if (text.includes('job_reminder')) {
+      await run('exec_logs', { quote_id, job_id });
+      return { text: '仍在运行', visibleToUser: true };
+    }
+    assert.match(text, /get_artifact/);
+    const { artifacts } = await run('list_artifacts', { quote_id, job_id });
+    for (const invalid of [{ action: 'confirm' }, { action: 'extend' }, { quote_id: 'other' }, { job_id: 'other' }]) {
+      const blocked = await tool.execute({ mode: 'ecs', action: 'get_artifact', quote_id, job_id, ...invalid },
+        { sessionId: SESSION_KEY, channel: { chatId: TOPIC } } as any);
+      assert.equal(blocked.errorCode, 'ecs_receipt_scope');
+    }
+    const file = await run('get_artifact', { quote_id, job_id, artifact_id: artifacts[0].artifact_id, deliver_to_chat: true });
+    assert.equal(file.delivered, true);
+    assert.equal(file.content_base64, undefined);
+    await run('release', { quote_id });
+    return { text: '总和=42', visibleToUser: true };
+  };
+  const emit = async (event: string) => {
+    const receipt = { kind: 'ecs', event, status: event, quote_id, job_id: event.startsWith('job_') ? job_id : undefined,
+      receipt_id: `ecr_${quote_id.slice(4)}_${event}_0_${'a'.repeat(32)}_1`,
+      progress: { output: `job_id=${job_id} status=${event} wake_instruction=核验并交付` } };
+    await bot.handleComputeTaskReceipt(receipt);
+    await bot.handleComputeTaskReceipt(receipt);
+  };
+  let paused = true;
+  session.isCreditTaskPaused = () => paused;
+  await emit('ready');
+  assert.equal(queue().length, 1);
+  assert.equal(calls.length, 2);
+  paused = false;
+  await bot.replayPendingReceipts();
+  assert.equal(queue().length, 1);
+  busy = false;
+  await bot.drainMessageQueue(SESSION_KEY);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 1);
+  assert.deepEqual(replies, []);
+  for (let i = 0; i < 100 && !replies.length; i++) await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(replies, ['已启动']);
+  await emit('job_reminder');
+  await emit('job_completed');
+  assert.equal(userInputs.length, 2);
+  assert.deepEqual(replies, ['已启动', '仍在运行', '总和=42']);
+  assert.deepEqual(calls.map(c => c.action), ['quote', 'confirm', 'exec', 'exec', 'exec_status', 'exec_logs', 'exec_status', 'list_artifacts', 'get_artifact', 'release']);
+  assert.equal(calls[3].background, true);
+  assert.equal(calls[3].job_id, job_id);
+  assert.equal(calls.at(-2)?.artifact_id, 'file1');
+  assert.equal(calls.at(-2)?.deliver_to_chat, undefined);
+  assert.equal(calls.at(-1)?.quote_id, quote_id);
+  assert.equal(sent.length, 1);
+  assert.equal(fs.existsSync(path.dirname(sent[0])), false);
+  assert.equal((await ordinary.execute({})).content, '普通回复');
   assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
 });
