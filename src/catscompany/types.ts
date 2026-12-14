@@ -121,6 +121,7 @@ export interface ParsedCatsMessage {
   executionScope: ExecutionScope;
   /** 仅当前 turn 有效的 opaque Artifact context ref。 */
   artifactContextRef?: string;
+  sidebarArtifact?: { id: string; title: string };
   /** 仅当前 turn 有效的 opaque Artifact task ref。 */
   artifactTaskRef?: string;
   /** Short-lived server-issued connector grants; never copied into model text or durable history. */

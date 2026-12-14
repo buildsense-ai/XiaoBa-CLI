@@ -189,6 +189,7 @@ export interface HandleMessageOptions {
   currentUserApprovalInputs?: CurrentUserApprovalInput[] | null;
   /** 当前 turn 的短期 Artifact context ref；不进入模型消息或持久历史。 */
   artifactContextRef?: string;
+  resolveSidebarArtifact?: import('./sidebar-artifact-hint').SidebarArtifactResolver;
   /** 当前 turn 的短期 Artifact task ref；不进入模型消息或持久历史。 */
   artifactTaskRef?: string;
   /**
@@ -997,7 +998,10 @@ export class AgentSession {
     const task = resumeTask ?? inherited
       ?? (runtimeObservationSource && this.creditTask?.snapshot.state === 'running' ? this.creditTask : undefined)
       ?? this.createCreditTask(config);
-    if (callbacksOrOptions && !resumeTask) this.creditResumeOptions = callbacksOrOptions as HandleMessageOptions;
+    if (callbacksOrOptions && !resumeTask) {
+      const { resolveSidebarArtifact: _episodeOnly, ...resumeOptions } = callbacksOrOptions as HandleMessageOptions;
+      this.creditResumeOptions = resumeOptions;
+    }
     this.creditTask = task;
     this.creditTurnInFlight = true;
     this.interruptRequested = false;
@@ -1100,6 +1104,7 @@ export class AgentSession {
       let executionScope: ExecutionScope | undefined;
       let currentUserApprovalInputs: CurrentUserApprovalInput[] | null | undefined;
       let artifactContextRef: string | undefined;
+      let resolveSidebarArtifact: HandleMessageOptions['resolveSidebarArtifact'];
       let artifactTaskRef: string | undefined;
       let skillConnectorGrants: SkillConnectorGrant[] | undefined;
       let localDeviceGrant: ScopedLocalDeviceGrant | undefined;
@@ -1127,6 +1132,7 @@ export class AgentSession {
           || 'executionScope' in callbacksOrOptions
           || 'currentUserApprovalInputs' in callbacksOrOptions
           || 'artifactContextRef' in callbacksOrOptions
+          || 'resolveSidebarArtifact' in callbacksOrOptions
           || 'artifactTaskRef' in callbacksOrOptions
           || 'skillConnectorGrants' in callbacksOrOptions
           || 'localDeviceGrant' in callbacksOrOptions
@@ -1154,6 +1160,7 @@ export class AgentSession {
           executionScope = opts.executionScope;
           currentUserApprovalInputs = opts.currentUserApprovalInputs;
           artifactContextRef = opts.artifactContextRef;
+          resolveSidebarArtifact = opts.resolveSidebarArtifact;
           artifactTaskRef = opts.artifactTaskRef;
           skillConnectorGrants = opts.skillConnectorGrants;
           localDeviceGrant = opts.localDeviceGrant;
@@ -1297,6 +1304,7 @@ export class AgentSession {
             executionScope,
             currentUserApprovalInputs,
             artifactContextRef,
+            resolveSidebarArtifact,
             artifactTaskRef,
             skillConnectorGrants,
             localDeviceGrant,

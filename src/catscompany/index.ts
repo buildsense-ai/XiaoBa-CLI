@@ -172,6 +172,8 @@ import {
 import { PUBLICATION_SOURCE_PROBE, publicationSourceProbeEnabled } from '../skillhub/publication-source';
 import { PUBLICATION_CAPTURE, PUBLICATION_REPAIR_SOURCE, publicationCaptureEnabled, publicationRepairSourceEnabled } from '../skillhub/publication-capture';
 import { PUBLICATION_UPLOAD, publicationUploadEnabled } from '../skillhub/publication-upload';
+import { locateSidebarArtifactProject } from './sidebar-artifact-context';
+import type { SidebarArtifactResolver } from '../core/sidebar-artifact-hint';
 
 interface PendingAttachment {
   fileName: string;
@@ -199,6 +201,7 @@ interface QueuedMessage {
   seq: number;
   executionScope: ParsedCatsMessage['executionScope'];
   artifactContextRef?: string;
+  sidebarArtifact?: ParsedCatsMessage['sidebarArtifact'];
   artifactTaskRef?: string;
   skillConnectorGrants?: SkillConnectorGrant[];
   deviceGrants?: ScopedDeviceGrant[];
@@ -2744,6 +2747,7 @@ export class CatsCompanyBot {
         seq: msg.seq,
         executionScope: msg.executionScope,
         artifactContextRef: msg.artifactContextRef,
+        sidebarArtifact: msg.sidebarArtifact,
         artifactTaskRef: msg.artifactTaskRef,
         skillConnectorGrants: msg.skillConnectorGrants,
         deviceGrants: msg.deviceGrants,
@@ -2838,6 +2842,7 @@ export class CatsCompanyBot {
           executionScope: msg.executionScope,
           currentUserApprovalInputs: [currentUserApprovalInputFromCatsMessage(msg)],
           artifactContextRef: msg.artifactContextRef,
+          resolveSidebarArtifact: this.createSidebarArtifactResolver(msg),
           artifactTaskRef: msg.artifactTaskRef,
           skillConnectorGrants: msg.skillConnectorGrants,
           localDeviceGrant: this.localDeviceGrant,
@@ -2856,6 +2861,7 @@ export class CatsCompanyBot {
           taskFollowupProvider: this.createTaskFollowupProvider(key, activeTask),
           pendingUserInputProvider: () => this.consumeQueuedUserInput(
             key, msg.executionScope, entryClearGeneration, msg.artifactTaskRef, entryStopGeneration,
+            msg,
           ),
           callbacks: this.buildSessionCallbacks(msg.topic, {
             sessionKey: key,
@@ -3974,6 +3980,7 @@ export class CatsCompanyBot {
       envelope,
       executionScope,
       artifactContextRef: envelope.artifactContextRef,
+      sidebarArtifact: envelope.sidebarArtifact,
       artifactTaskRef: envelope.artifactTaskRef,
       skillConnectorGrants,
       deviceGrants: extractCatsCoDeviceGrants(ctx.metadata, executionScope),
@@ -5587,6 +5594,7 @@ export class CatsCompanyBot {
             executionScope: msg.executionScope,
             currentUserApprovalInputs: msg.approvalInput ? [msg.approvalInput] : null,
             artifactContextRef: msg.artifactContextRef,
+            resolveSidebarArtifact: this.createSidebarArtifactResolver(msg),
             artifactTaskRef: msg.artifactTaskRef,
             skillConnectorGrants: msg.skillConnectorGrants,
             localDeviceGrant: this.localDeviceGrant,
@@ -5603,6 +5611,7 @@ export class CatsCompanyBot {
             taskFollowupProvider: activeTask ? this.createTaskFollowupProvider(sessionKey, activeTask) : undefined,
             pendingUserInputProvider: () => this.consumeQueuedUserInput(
               sessionKey, msg.executionScope, clearGeneration, msg.artifactTaskRef, stopGeneration,
+              msg,
             ),
             callbacks: this.buildSessionCallbacks(msg.topic, {
               sessionKey,
@@ -5737,12 +5746,29 @@ export class CatsCompanyBot {
     await this.drainMessageQueue(sessionKey);
   }
 
+  private createSidebarArtifactResolver(msg: Pick<QueuedMessage, 'sidebarArtifact' | 'topic' | 'senderId' | 'executionScope'>): SidebarArtifactResolver | undefined {
+    const { sidebarArtifact, topic, executionScope } = msg;
+    const agentUid = normalizeCatsUid(this.botUid);
+    if (!sidebarArtifact || !agentUid || executionScope?.source !== 'catscompany'
+      || executionScope.identityTrust !== 'server_canonical' || !executionScope.isTrusted
+      || executionScope.topicId !== topic || normalizeCatsUid(executionScope.agentId) !== agentUid
+      || !msg.senderId || normalizeCatsUid(executionScope.actorUserId) !== normalizeCatsUid(msg.senderId)) return;
+    return async (workspaceRoot, signal) => {
+      if (normalizeCatsUid(this.botUid) !== agentUid || this.shuttingDown) return;
+      if (signal?.aborted) return;
+      const location = await locateSidebarArtifactProject(sidebarArtifact, workspaceRoot);
+      if (signal?.aborted || this.shuttingDown || normalizeCatsUid(this.botUid) !== agentUid) return;
+      return { ...sidebarArtifact, ...location };
+    };
+  }
+
   private consumeQueuedUserInput(
     sessionKey: string,
     currentScope?: ParsedCatsMessage['executionScope'],
     expectedClearGeneration = this.getSessionClearGeneration(sessionKey),
     currentArtifactTaskRef?: string,
     expectedStopGeneration = this.getSessionStopGeneration(sessionKey),
+    currentMessage?: Pick<QueuedMessage, 'artifactContextRef' | 'sidebarArtifact' | 'senderId'>,
   ): PendingUserInput | null {
     const queue = this.messageQueue.get(sessionKey);
     if (!queue || queue.length === 0) return null;
@@ -5767,6 +5793,12 @@ export class CatsCompanyBot {
       // An Artifact task owns a distinct run/task correlation. Do not fold it
       // into the currently executing turn as ordinary follow-up text.
       if (item.artifactTaskRef) break;
+      // Different sidebar Apps must not retarget the current episode.
+      // Check the transport sender as well as scope (some legacy inputs have no scope).
+      const activeSender = normalizeCatsUid(currentMessage?.senderId ?? currentScope?.actorUserId);
+      if (item.sidebarArtifact?.id !== currentMessage?.sidebarArtifact?.id
+        || item.artifactContextRef !== currentMessage?.artifactContextRef
+        || (activeSender && activeSender !== normalizeCatsUid(item.senderId))) break;
       if (!this.canMergeQueuedMessage(currentScope, item.executionScope)) break;
       userMessages.push(item);
     }

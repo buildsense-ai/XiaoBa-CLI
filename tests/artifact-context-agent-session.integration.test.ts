@@ -4,7 +4,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { AgentSession, type AgentServices } from '../src/core/agent-session';
-import { createCatsCoMessageEnvelope } from '../src/catscompany/message-envelope';
+import { CatsCompanyBot } from '../src/catscompany';
+import { createCatsCoMessageEnvelope, createExecutionScope } from '../src/catscompany/message-envelope';
+import { isSidebarArtifactHint } from '../src/core/sidebar-artifact-hint';
 import { buildTargetRoutes } from '../src/catscompany/runtime-context';
 import { createSessionRoute } from '../src/core/session-router';
 import { ToolManager } from '../src/tools/tool-manager';
@@ -17,6 +19,64 @@ const ARTIFACT_TASK_REF = `atr_${'t'.repeat(43)}`;
 const ARTIFACT_TASK_REF_PATTERN = /atr_[A-Za-z0-9_-]{43}/;
 
 describe('Artifact refs AgentSession integration', { concurrency: false }, () => {
+  test('a canonical sidebar selection stays request-only across tool continuations and later roots', async (t) => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-sidebar-episode-'));
+    const oldMap = process.env.CATSCO_SIDEBAR_ARTIFACT_PROJECTS;
+    const aPath = fs.realpathSync(workspace) + path.sep + 'only-a';
+    fs.mkdirSync(aPath);
+    process.env.CATSCO_SIDEBAR_ARTIFACT_PROJECTS = '{"app-a":"only-a"}';
+    const wire: Message[][] = [];
+    const bot = Object.create(CatsCompanyBot.prototype);
+    bot.botUid = 'usr743';
+    const firstEnvelope = envelopeForTurn(1, undefined, undefined, { id: 'app-a', title: 'App A' });
+    const session = new AgentSession(routeForEnvelope(firstEnvelope).sessionKey, {
+      aiService: {
+        getConfig: () => ({ provider: 'openai', model: 'integration-test', contextWindowTokens: 64_000 }),
+        isToolCallingSupported: () => true,
+        async chatStream(messages: Message[]) {
+          wire.push(messages.map(message => ({ ...message })));
+          if (wire.length === 1) return toolResponse('continue-a', 'node -p 42');
+          return finalResponse('done');
+        },
+      } as any,
+      toolManager: new ToolManager(workspace, {}, { enabledToolNames: ['execute_shell'] }),
+      skillManager: skillManagerStub() as any,
+    }, 'catscompany', routeForEnvelope(firstEnvelope));
+    session.setSystemPromptProvider(() => 'integration system prompt');
+    t.after(async () => {
+      await session.cleanup();
+      if (oldMap === undefined) delete process.env.CATSCO_SIDEBAR_ARTIFACT_PROJECTS;
+      else process.env.CATSCO_SIDEBAR_ARTIFACT_PROJECTS = oldMap;
+      fs.rmSync(workspace, { recursive: true, force: true });
+    });
+    const optionsFor = (envelope: MessageEnvelope) => {
+      const executionScope = createExecutionScope(envelope);
+      return turnOptions(envelope, {
+        executionScope,
+        resolveSidebarArtifact: bot.createSidebarArtifactResolver({
+          sidebarArtifact: envelope.sidebarArtifact, topic: envelope.topicId,
+          senderId: envelope.actorUserId, executionScope,
+        }),
+      });
+    };
+    const first = optionsFor(firstEnvelope);
+    await session.handleMessage(firstEnvelope.rawText, first);
+    assert.equal(wire.length, 2);
+    assert.ok(wire[1].some(message => message.role === 'tool' && String(message.content).includes('42')));
+    const aHint = wire[0].at(-1)!;
+    assert.ok(isSidebarArtifactHint(aHint));
+    assert.ok(String(aHint.content).includes(JSON.stringify(aPath)));
+    assert.deepEqual(wire[1].at(-1), aHint);
+    await session.handleMessage('next App', optionsFor(envelopeForTurn(2, undefined, undefined, { id: 'app-b', title: 'App B' })));
+    assert.ok(isSidebarArtifactHint(wire[2].at(-1)!));
+    assert.match(String(wire[2].at(-1)?.content), /"app_id":"app-b".*"local_source_root":null/);
+    await session.handleMessage('normal turn', optionsFor(envelopeForTurn(3)));
+    assert.equal(wire[3].some(isSidebarArtifactHint), false);
+    for (const request of wire) assert.doesNotMatch(JSON.stringify(request), ARTIFACT_REF_PATTERN);
+    const history = JSON.stringify((session as any).messages);
+    assert.doesNotMatch(history, /transient_sidebar_artifact|local_source_root|only-a/);
+    assert.doesNotMatch(history, ARTIFACT_REF_PATTERN);
+  });
   test('scopes canonical context and task refs to the current local turn only', async () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-artifact-ref-session-'));
     const originalCwd = process.cwd();
@@ -141,6 +201,7 @@ function envelopeForTurn(
   seq: number,
   artifactContextRef?: string,
   artifactTaskRef?: string,
+  sidebarArtifact?: MessageEnvelope['sidebarArtifact'],
 ): MessageEnvelope {
   return createCatsCoMessageEnvelope({
     topic: 'p2p_701_743',
@@ -151,6 +212,7 @@ function envelopeForTurn(
     metadata: {
       ...(artifactContextRef ? { artifact_context_ref: artifactContextRef } : {}),
       ...(artifactTaskRef ? { artifact_task_ref: artifactTaskRef } : {}),
+      ...(sidebarArtifact ? { artifact_sidebar: sidebarArtifact } : {}),
       catsco_identity: {
         actor: { user_id: 'usr701' },
         agent: { agent_id: 'usr743', body_id: 'body-main' },

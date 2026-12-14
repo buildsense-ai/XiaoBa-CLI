@@ -7,6 +7,7 @@ import { ContextDebugLogger } from '../utils/context-debug-logger';
 import { resolveMaxTokens } from './output-limits';
 import { applyAnthropicReasoningOptions } from '../utils/reasoning-effort';
 import { createProviderStateReference, isProviderStateCompatible } from './provider-state';
+import { isSidebarArtifactHint } from '../core/sidebar-artifact-hint';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -202,6 +203,7 @@ export class AnthropicProvider implements AIProvider {
       message.role === 'system'
       && typeof message.content === 'string'
       && message.content.length > 0
+      && !isSidebarArtifactHint(message)
     ));
     if (systemMessages.length === 0) return undefined;
 
@@ -275,12 +277,12 @@ export class AnthropicProvider implements AIProvider {
   }
 
   private collectRelocatableTransientNotes(messages: Message[]): string[] {
-    if (this.supportsNativePromptCaching()) return [];
+    const native = this.supportsNativePromptCaching();
     const notes: string[] = [];
     for (const message of messages) {
       if (message.role !== 'system') continue;
       if (typeof message.content !== 'string' || message.content.length === 0) continue;
-      if (!this.isRelocatableTransientSystemMessage(message)) continue;
+      if (!isSidebarArtifactHint(message) && (native || !this.isRelocatableTransientSystemMessage(message))) continue;
       notes.push(message.content);
     }
     return notes;
