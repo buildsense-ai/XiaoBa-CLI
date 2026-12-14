@@ -435,8 +435,15 @@ export class CatsCoMcpToolBridge {
     }
   }
 
-  private computeDescription(raw = ''): string {
-    return `${raw}\n仅 mode=ecs：用户委托计算任务时，从原需求选择配置，展示报价和费用上限，用户明确同意这笔报价后只 confirm 一次。` +
+  private computeDescription(raw: string | undefined, parameters: ToolDefinition['parameters']): string {
+    const guidance = parameters.properties.mode?.enum?.includes('ecs')
+      ? '计算任务选址：用户无需先提出租机。先用 local_compute_resources 等核实实际执行环境、依赖、权限和工期；本机能按时可靠完成就直接做，小任务无需询价。' +
+        '若资源不足、缺少成熟软件或安装权限、预计超期，先比较本地可行方案与云端环境，再决定是否投入长时间安装或自研。' +
+        '在用户允许的范围内主动用 mode=ecs action=catalog 查规格，按需查 stock、用 preview 免费估算含准备和回传的费用；目录不代表库存，试算不等于下单。' +
+        '试跑反复失败或剩余时间不足时及时重估，区分算法错误与资源瓶颈；加核不能修正数值错误。' +
+        '只评估时，已有可比方案就先给结论，注明预占不是实扣、未知项和切换条件，不反复探测。未经用户明确同意本次正式报价不得 confirm。\n'
+      : '';
+    return `${guidance}${raw ?? ''}\n仅 mode=ecs：按原需求展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
       '等 ready 回执后在原会话自动继续，无需再问是否开始。回执不是新的付费授权，新报价必须另获用户确认。' +
       '用原 quote_id、action=exec 自行检查并安装环境。长任务用 background=true，传 command、timeout_seconds 和由你生成的必填 job_id（1-48 位字母数字或 _-，同一作业重试复用幂等键），不传 stdin_base64。' +
       '默认收集 $CATS_OUTPUT_DIR；exec 或 collect 可指定 result_files、result_dirs（绝对路径数组）。' +
@@ -447,6 +454,10 @@ export class CatsCoMcpToolBridge {
   private buildDefinition(info: McpBridgeToolInfo): ToolDefinition {
     const parameters = toToolParameters(info.inputSchema);
     if (info.name === 'catsco_compute') {
+      const { mode, rental } = parameters.properties;
+      if (mode?.enum?.includes('ecs') && rental?.properties?.machines) {
+        rental.description = 'preview / quote：rental.machines 是非空数组，单机也用数组。provider 放在每台机器内或与 mode 同级，不放在 rental 下。' + (rental.description ?? '');
+      }
       parameters.properties.deliver_to_chat = { type: 'boolean', description: '仅 ECS 作业回执中 get_artifact：校验并发送指定产物到原会话，无需手动分块。' };
     }
     return {
@@ -454,7 +465,7 @@ export class CatsCoMcpToolBridge {
       // run_status 仍要补那句 run_id 用法（轮询入口）；share_self 是平台系统工具，
       // 不该套「这是另一个 Agent」的用法指引——那会诱导模型把它当 agent 调。
       description: this.isSystemTool(info.name) && info.name !== this.runStatusToolName
-        ? (info.name === 'catsco_compute' ? this.computeDescription(info.description) : info.description ?? '')
+        ? (info.name === 'catsco_compute' ? this.computeDescription(info.description, parameters) : info.description ?? '')
         : buildBridgeDescription(info.name, info.description, this.runStatusToolName),
       parameters,
     };
@@ -587,6 +598,11 @@ export class CatsCoMcpToolBridge {
       return { ok: false, errorCode: 'ecs_receipt_scope', message: attachment
         ? '当前回合无权读取或发送该作业的附件。请等原会话中对应作业的回执再核对交付，不要重试跨作业读取。此限制不代表产物丢失或永久不可取。'
         : '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
+    }
+    if (isEcs && (args.action === 'preview' || args.action === 'quote') && isRecord(args.rental)
+      && Object.prototype.hasOwnProperty.call(args.rental, 'provider')) {
+      return { ok: false, errorCode: 'ecs_provider_location',
+        message: '请求未发送：rental.provider 无效。请将厂商写在 rental.machines[i].provider，或用与 mode 同级的 provider 作为默认值。逐机设置优先。' };
     }
     if (toolName === 'catsco_compute' && args.deliver_to_chat === false) {
       args = { ...args };

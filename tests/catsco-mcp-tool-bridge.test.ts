@@ -1382,6 +1382,29 @@ test('quote_id 形状不符时留日志，不静默失去认领能力', () => {
   }
 });
 
+test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和交付规则', async () => {
+  for (const modes of [['slurm'], ['slurm', 'ecs']]) {
+    const { bridge, manager } = createHarness({
+      resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
+      listTools: () => [{ name: 'catsco_compute', description: '服务端计费规则', inputSchema: {
+        properties: { mode: { type: 'string', enum: modes } },
+      } }],
+    });
+    await bridge.refresh();
+    const description = manager.getTool('catsco_compute')!.definition.description;
+    assert.match(description, /服务端计费规则/);
+    assert.match(description, /deliver_to_chat=true/);
+    const prefix = description.split('服务端计费规则')[0];
+    if (modes.includes('ecs')) {
+      assert.match(prefix, /local_compute_resources.*小任务无需询价/);
+      assert.match(prefix, /安装权限.*预计超期.*catalog.*preview/);
+      assert.match(prefix, /反复失败.*资源瓶颈.*不得 confirm/);
+    } else {
+      assert.equal(prefix, '');
+    }
+  }
+});
+
 describe('算力 preview 的本机采样', () => {
   test('preview 自动带上 agent_runtime，不用模型先去调 local_compute_resources', async () => {
     setMachineResourceSnapshotForTest({
@@ -1480,6 +1503,38 @@ describe('算力 preview 的本机采样', () => {
     }
   });
 });
+test('ECS 试算和报价拒绝 rental.provider，保留顶层默认值和逐机选择', async () => {
+  const calls: Record<string, unknown>[] = [];
+  const { bridge, manager } = createHarness({
+    resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
+    listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: {
+      mode: { type: 'string', enum: ['slurm', 'ecs'] },
+      rental: { type: 'object', description: '平台限制', properties: { machines: { type: 'array' } } },
+    } } }],
+    callTool: (_name, args) => {
+      calls.push(args);
+      return { isError: false, contentText: 'preview ok' };
+    },
+  });
+  await bridge.refresh();
+  const definition = manager.getTool('catsco_compute')!.definition;
+  assert.match(definition.parameters.properties.rental.description ?? '', /单机也用数组.*provider.*平台限制/);
+  for (const action of ['preview', 'quote']) {
+    const result = await bridge.executeRemoteTool('catsco_compute', {
+      mode: 'ecs', action, rental: { provider: 'ctyun', machines: [{ flavor: 'cpu' }] },
+    });
+    assert.ok(!result.ok);
+    assert.equal(result.errorCode, 'ecs_provider_location');
+    assert.match(result.message, /未发送.*machines\[i\]\.provider/);
+  }
+  assert.equal(calls.length, 0);
+  const args = { mode: 'ecs', action: 'preview', provider: 'ctyun',
+    rental: { machines: [{ flavor: 'cpu' }, { provider: 'aliyun', flavor: 'gpu' }] } };
+  const expected = structuredClone(args);
+  assert.ok((await bridge.executeRemoteTool('catsco_compute', args)).ok);
+  assert.deepEqual(calls, [expected]);
+});
+
 
 test('ECS 平台工具转发七种操作，报价登记原对话，登录凭据保留在授权工具结果', async () => {
   const actions = ['catalog', 'preview', 'quote', 'confirm', 'status', 'release', 'credentials'];

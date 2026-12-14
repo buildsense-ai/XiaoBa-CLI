@@ -42,6 +42,91 @@ test('AIService reports non-retryable stream provider errors once', async () => 
   assert.match(errors[0].message, /请求失败: provider stream failed/);
 });
 
+test('peer reset before output retries the model once, not a user cancellation', async () => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const { default: axios } = await import('axios');
+  const server = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    res.write(': ping\n\n');
+  });
+  server.listen(0, '127.0.0.1');
+  try {
+    await once(server, 'listening');
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const service = createTestService();
+    const controller = new AbortController();
+    let attempts = 0;
+    let resets = 0;
+    (service as any).provider = {
+      chatStream: async () => {
+        if (++attempts > 1) return { content: 'recovered' };
+        const response = await axios.get(`http://127.0.0.1:${address.port}`, {
+          responseType: 'stream', proxy: false, signal: controller.signal, timeout: 5000,
+        });
+        try {
+          for await (const _ of response.data) server.closeAllConnections();
+        } catch (error: any) {
+          assert.equal(error.code, 'ECONNRESET');
+          assert.equal(error.message, 'aborted');
+          resets++;
+          throw error;
+        }
+        throw new Error('expected connection reset');
+      },
+    };
+    const result = await service.chatStream([], undefined, {}, { signal: controller.signal });
+    assert.equal(controller.signal.aborted, false);
+    assert.equal(resets, 1);
+    assert.equal(attempts, 2);
+    assert.equal(result.content, 'recovered');
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('Responses stream disconnect after visible output preserves the error and never replays', async () => {
+  const { isActivityCancellationError } = await import('../src/observability/session-activity');
+  process.env.GAUZ_STREAM_RETRY = 'false';
+  const service = createTestService();
+  let attempts = 0;
+  const chunks: string[] = [];
+  (service as any).provider = {
+    chatStream: async (_messages: unknown, _tools: unknown, callbacks: StreamCallbacks) => {
+      attempts++;
+      callbacks.onText?.('partial');
+      throw Object.assign(new Error('aborted'), { code: 'stream_read_error', status: 502, failurePhase: 'stream' });
+    },
+  };
+  await assert.rejects(service.chatStream([], undefined, { onText: text => chunks.push(text) }), (error: any) => {
+    assert.equal(error.code, 'STREAM_READ_ERROR');
+    assert.equal(error.cause.code, 'stream_read_error');
+    assert.equal(isActivityCancellationError(error.cause), false);
+    assert.equal(error.status, 502);
+    assert.equal(isActivityCancellationError(error), false);
+    return true;
+  });
+  assert.deepEqual(chunks, ['partial']);
+  assert.equal(attempts, 1);
+});
+
+test('explicit cancellation wins even when the stream also resets', async () => {
+  const controller = new AbortController();
+  const service = createTestService();
+  let attempts = 0;
+  (service as any).provider = {
+    chatStream: async () => {
+      attempts++;
+      controller.abort();
+      throw Object.assign(new Error('aborted'), { code: 'ECONNRESET' });
+    },
+  };
+  await assert.rejects(service.chatStream([], undefined, {}, { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal(attempts, 1);
+});
+
 test('AIService retries transient stream errors before any text is emitted', async () => {
   const service = createTestService();
   let attempts = 0;

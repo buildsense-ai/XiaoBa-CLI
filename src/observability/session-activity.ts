@@ -314,10 +314,15 @@ export function isActivityCancellationError(error: unknown): boolean {
   const name = typeof err.name === 'string' ? err.name : '';
   const code = typeof err.code === 'string' ? err.code : '';
   const message = typeof err.message === 'string' ? err.message : '';
-  return name === 'AbortError'
-    || name === 'CanceledError'
-    || code === 'ERR_CANCELED'
-    || /请求已取消|aborted|aborterror|canceled|cancelled/i.test(message);
+  // Node's HTTP stream emits Error('aborted') with ECONNRESET on a peer
+  // disconnect. The Responses adapter keeps that message as stream_read_error.
+  if (name === 'AbortError' || name === 'CanceledError' || code === 'ERR_CANCELED' || code === 'ABORT_ERR') {
+    return true;
+  }
+  if (code === 'ECONNRESET' || code === 'ECONNABORTED' || code.toUpperCase() === 'STREAM_READ_ERROR') {
+    return false;
+  }
+  return /请求已取消|aborted|aborterror|canceled|cancelled/i.test(message);
 }
 
 /**
