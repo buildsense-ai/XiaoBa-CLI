@@ -419,8 +419,20 @@ test('ECS 逐条落盘认领和确认，重启后继续用原会话投递直到�
   assert.equal(afterSettlement.claimedTasks()[0].task.conversationTopic, origin.conversationTopic);
   afterSettlement.complete(otherQuote, failed.receipt_id);
   assert.equal(open().pendingCount, 0);
-  const disk = new FilePendingComputeTaskStore(dir).load();
-  assert.ok(disk.every(entry => !entry.conversationSessionKey && !entry.conversationTopic && !entry.actorUserId));
+  const late: EcsComputeTaskReceipt = { ...ready, event: 'job_completed', receipt_id: 'late-job',
+    progress: { output: 'job_id=job-a wake_instruction=检查产物', password: 'not-for-model' } };
+  const result = afterSettlement.consume(late)!;
+  assert.equal(result.task.conversationSessionKey, origin.conversationSessionKey);
+  const replay = open();
+  const prompt = buildComputeTaskReceiptPrompt(replay.claimedTasks()[0]);
+  assert.match(prompt, /job_id=job-a wake_instruction=检查产物/);
+  assert.doesNotMatch(prompt, /not-for-model/);
+  assert.equal(replay.consume(late), null);
+  replay.complete(quoteId, late.receipt_id);
+  assert.equal(open().consume(late), null);
+  now += 101;
+  assert.equal(open().pendingCount, 0);
+  assert.deepEqual(new FilePendingComputeTaskStore(dir).load(), []);
 });
 
 test('ECS 落盘失败时同一回执可重试，确认失败后保留重放记录', () => {
@@ -474,4 +486,31 @@ test('ECS 未确认报价按容量和 TTL 回收，已确认租用直到结算�
   assert.equal(restarted.consume(receipt)?.task.conversationTopic, 'quote-topic');
   restarted.complete(confirmed, receipt.receipt_id);
   assert.equal(open().pendingCount, 0);
+});
+
+test('ECS 不同作业和提醒逐条确认，作业失败不结束租用，结算认领不阻止在途作业结果', () => {
+  const router = new ComputeTaskReceiptRouter();
+  const quoteId = `ecs_${'4'.repeat(32)}`;
+  router.track({ quoteId });
+  const send = (event: EcsComputeTaskReceipt['event'], id: string) => router.consume({
+    kind: 'ecs', quote_id: quoteId, event, receipt_id: id, message: 'job_id=job-b',
+  });
+  for (const [event, expected] of [
+    ['job_failed', /exec_logs/], ['job_reminder', /exec_status/], ['job_reminder', /exec_status/],
+    ['expiring_soon', /不自动续费/], ['job_completed', /get_artifact/],
+  ] as const) {
+    const id = `${event}-${Date.now()}-${Math.random()}`;
+    const notice = send(event, id)!;
+    assert.match(buildComputeTaskReceiptPrompt(notice), expected);
+    assert.doesNotMatch(buildComputeTaskReceiptSummary(notice), /wake_instruction|exec_status|exec_logs/);
+    router.complete(quoteId, id);
+    assert.equal(send(event, id), null);
+    assert.equal(router.pendingCount, 1);
+  }
+  assert.ok(send('settled', 'lease-end'));
+  assert.ok(send('job_failed', 'job-c'));
+  router.complete(quoteId, 'lease-end');
+  assert.equal(router.pendingCount, 1);
+  router.complete(quoteId, 'job-c');
+  assert.equal(router.pendingCount, 0);
 });

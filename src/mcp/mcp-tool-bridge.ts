@@ -14,6 +14,7 @@ import { defaultBotCallWindow, type BotCallWindow } from './bot-call-window';
 import { isEcsComputeQuoteId } from '../catscompany/compute-task-receipts';
 import { getMachineResourceSnapshot, isMachineResourcesDisabled } from '../utils/machine-resources';
 import { Logger } from '../utils/logger';
+import { checkEcsReceiptCall, deliverEcsArtifact } from '../catscompany/ecs-receipt-turn';
 import type { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolParameter } from '../types/tool';
 
 export interface McpBridgeToolInfo {
@@ -434,15 +435,28 @@ export class CatsCoMcpToolBridge {
     }
   }
 
+  private computeDescription(raw = ''): string {
+    return `${raw}\n仅 mode=ecs：用户委托计算任务时，从原需求选择配置，展示报价和费用上限，用户明确同意这笔报价后只 confirm 一次。` +
+      '等 ready 回执后在原会话自动继续，无需再问是否开始。回执不是新的付费授权，新报价必须另获用户确认。' +
+      '用原 quote_id、action=exec 自行检查并安装环境。长任务用 background=true，传 command、timeout_seconds 和由你生成的必填 job_id（1-48 位字母数字或 _-，同一作业重试复用幂等键），不传 stdin_base64。' +
+      '默认收集 $CATS_OUTPUT_DIR；exec 或 collect 可指定 result_files、result_dirs（绝对路径数组）。' +
+      'wake_on_finish 默认 true，wake_instruction 写明后续核验交付步骤；按需设 remind_after_seconds、remind_every_seconds（各至少 60 秒）。提交后等回执，不循环轮询。' +
+      'exec_status、exec_logs、list_artifacts、collect、get_artifact 都传 quote_id 和 job_id。get_artifact 另传 artifact_id。作业回执中选定要交付的文件后用 deliver_to_chat=true 直接发附件，检查 delivered。结果保存后及时 release。';
+  }
+
   private buildDefinition(info: McpBridgeToolInfo): ToolDefinition {
+    const parameters = toToolParameters(info.inputSchema);
+    if (info.name === 'catsco_compute') {
+      parameters.properties.deliver_to_chat = { type: 'boolean', description: '仅 ECS 作业回执中 get_artifact：校验并发送指定产物到原会话，无需手动分块。' };
+    }
     return {
       name: info.name,
       // run_status 仍要补那句 run_id 用法（轮询入口）；share_self 是平台系统工具，
       // 不该套「这是另一个 Agent」的用法指引——那会诱导模型把它当 agent 调。
       description: this.isSystemTool(info.name) && info.name !== this.runStatusToolName
-        ? (info.description ?? '')
+        ? (info.name === 'catsco_compute' ? this.computeDescription(info.description) : info.description ?? '')
         : buildBridgeDescription(info.name, info.description, this.runStatusToolName),
-      parameters: toToolParameters(info.inputSchema),
+      parameters,
     };
   }
 
@@ -568,6 +582,13 @@ export class CatsCoMcpToolBridge {
     },
   ): Promise<ToolExecutionResult> {
     const isEcs = toolName === 'catsco_compute' && args.mode === 'ecs';
+    if (!checkEcsReceiptCall(toolName, args, route?.conversationSessionKey, route?.conversationTopic)) {
+      return { ok: false, errorCode: 'ecs_receipt_scope', message: '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
+    }
+    if (toolName === 'catsco_compute' && args.deliver_to_chat === false) {
+      args = { ...args };
+      delete args.deliver_to_chat;
+    }
     const isCredentials = toolName === 'catsco_compute' && args.action === 'credentials';
     const endpoint = this.resolveEndpointSafely();
     if (!endpoint) {
@@ -594,6 +615,7 @@ export class CatsCoMcpToolBridge {
         ),
         resumeKey,
       );
+      if (isEcs && args.deliver_to_chat === true) return await deliverEcsArtifact(client, args);
       const first = await client.callTool(toolName, callArgs);
       if (first.isError) {
         // 服务端 isError 文本有两种形态：裸码（如 unauthorized）或「码: 说明」

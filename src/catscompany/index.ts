@@ -71,6 +71,7 @@ import {
   SessionCallbacks,
 } from '../core/agent-session';
 import { Logger } from '../utils/logger';
+import { withEcsReceipt } from './ecs-receipt-turn';
 import { SessionTurnLogger } from '../utils/session-turn-logger';
 import { SubAgentManager } from '../core/sub-agent-manager';
 import { currentCreditTask } from '../core/credit-task-runtime';
@@ -228,6 +229,7 @@ interface QueuedMessage {
   /** 算力回执对应的报价及 ECS 回执 ID，用于在回合结束后逐条确认。 */
   computeQuoteId?: string;
   computeReceiptId?: string;
+  ecsReceipt?: Extract<CatsComputeTaskReceipt, { kind: 'ecs' }>;
   /** 服务 run 回执对应的 run；回合真正跑完后据此删除磁盘登记。 */
   serviceRunId?: string;
 }
@@ -4238,7 +4240,8 @@ export class CatsCompanyBot {
       return;
     }
     const summary = buildComputeTaskReceiptSummary(consumed);
-    if (await this.replyReceiptWhilePaused(sessionKey, topic, summary, label)) {
+    const resumable = receipt.kind === 'ecs' && receipt.event !== 'settled' && receipt.event !== 'failed';
+    if (!resumable && await this.replyReceiptWhilePaused(sessionKey, topic, summary, label)) {
       computeTaskReceiptRouter.complete(task.quoteId, receiptId);
       return;
     }
@@ -4250,6 +4253,7 @@ export class CatsCompanyBot {
       fallbackSummary: buildComputeTaskReceiptBusySummary(consumed),
       computeQuoteId: task.quoteId,
       computeReceiptId: receiptId,
+      ecsReceipt: receipt.kind === 'ecs' ? receipt : undefined,
     });
     await this.drainMessageQueue(sessionKey);
   }
@@ -4348,7 +4352,7 @@ export class CatsCompanyBot {
     senderId: string,
     text: string,
     source: QueuedMessage['source'] = 'service_run_receipt',
-    extras: { fallbackSummary?: string; computeQuoteId?: string; computeReceiptId?: string; serviceRunId?: string } = {},
+    extras: Pick<QueuedMessage, 'fallbackSummary' | 'computeQuoteId' | 'computeReceiptId' | 'ecsReceipt' | 'serviceRunId'> = {},
   ): void {
     const queue = this.messageQueue.get(sessionKey) ?? [];
     queue.push({
@@ -4362,6 +4366,7 @@ export class CatsCompanyBot {
       ...(extras.fallbackSummary ? { fallbackSummary: extras.fallbackSummary } : {}),
       ...(extras.computeQuoteId ? { computeQuoteId: extras.computeQuoteId } : {}),
       ...(extras.computeReceiptId ? { computeReceiptId: extras.computeReceiptId } : {}),
+      ...(extras.ecsReceipt ? { ecsReceipt: extras.ecsReceipt } : {}),
       ...(extras.serviceRunId ? { serviceRunId: extras.serviceRunId } : {}),
       clearGeneration: this.getSessionClearGeneration(sessionKey),
       stopGeneration: this.getSessionStopGeneration(sessionKey),
@@ -5338,6 +5343,21 @@ export class CatsCompanyBot {
   /**
    * 排空消息队列：将忙时积压的消息合并为一条，一次性处理
    */
+  private scheduleEcsReceiptRetry(sessionKey: string, msg: QueuedMessage & { retryScheduled?: boolean }): void {
+    if (msg.retryScheduled || this.shuttingDown) return;
+    msg.retryScheduled = true;
+    const delay = Math.min(100 * 2 ** (msg.deliveryAttempts ?? 0), 5000);
+    msg.deliveryAttempts = (msg.deliveryAttempts ?? 0) + 1;
+    const timer = setTimeout(() => {
+      msg.retryScheduled = false;
+      if (!this.messageQueue.get(sessionKey)?.includes(msg)) return;
+      void this.drainMessageQueue(sessionKey).catch(error => {
+        Logger.warning(`[${sessionKey}] ECS 回执重试失败: ${error}`);
+      });
+    }, delay);
+    timer.unref?.();
+  }
+
   private async drainMessageQueue(sessionKey: string): Promise<void> {
     // Shutdown barrier: destroy() 开始后禁止消费队列，排队用户工作不得再启动新任务。
     if (this.shuttingDown) return;
@@ -5423,7 +5443,20 @@ export class CatsCompanyBot {
       return;
     }
 
-    if (!this.tryReserveSessionExecution(sessionKey, session)) return;
+    if (msg.ecsReceipt && session.isCreditTaskPaused?.()) {
+      this.scheduleEcsReceiptRetry(sessionKey, msg);
+      const next = queue.findIndex(item => !item.ecsReceipt);
+      if (next > 0) {
+        queue.unshift(...queue.splice(next, 1));
+        await this.drainMessageQueue(sessionKey);
+      }
+      return;
+    }
+    if (!this.tryReserveSessionExecution(sessionKey, session)) {
+      const receipt = queue.find(item => item.computeReceiptId);
+      if (receipt) this.scheduleEcsReceiptRetry(sessionKey, receipt);
+      return;
+    }
 
     queue.shift();
     if (queue.length === 0) this.messageQueue.delete(sessionKey);
@@ -5503,8 +5536,7 @@ export class CatsCompanyBot {
         const queuedWatchGrantKey = msg.source === 'user'
           ? this.getTrustedWatchDeviceGrantSessionKey(msg.executionScope)
           : undefined;
-        const result = msg.source !== 'user'
-          ? await session.handleRuntimeObservation(msg.userMessage as string, {
+        const observe = () => session.handleRuntimeObservation(msg.userMessage as string, {
             channel,
             callbacks: suppressSubAgentFinalResponse ? undefined : this.buildSessionCallbacks(msg.topic, {
               sessionKey,
@@ -5528,7 +5560,16 @@ export class CatsCompanyBot {
             targetRoutes: msg.targetRoutes,
             deviceRpc: this.buildDeviceRpcTransport(),
             thinToolRpc: this.maybeBuildThinToolRpcTransport(),
-          })
+          });
+        const result = msg.source !== 'user'
+          ? msg.ecsReceipt && msg.computeQuoteId
+            ? await withEcsReceipt({
+              quoteId: msg.computeQuoteId, sessionKey, topic: msg.topic, channel,
+              jobId: msg.ecsReceipt.job_id, machineIndex: msg.ecsReceipt.machine_index,
+              isCurrent: () => !this.shuttingDown && clearGeneration === this.getSessionClearGeneration(sessionKey)
+                && stopGeneration === this.getSessionStopGeneration(sessionKey),
+            }, observe)
+            : await observe()
           : await session.handleMessage(msg.userMessage, {
             transcriptInputIds: msg.transcriptInputIds,
             channel,
@@ -5574,9 +5615,16 @@ export class CatsCompanyBot {
           // deliver a reply or requeue after the connector is gone.
           Logger.info(`[${sessionKey}] destroy 已开始，丢弃迟到出队消息的结果`);
         } else if (result.text === BUSY_MESSAGE) {
+          if (msg.computeReceiptId) {
+            // ECS 需要继续原任务；忙碌不是交付成功，保留同一份 claim。
+            const pending = this.messageQueue.get(sessionKey) ?? [];
+            pending.push(msg);
+            this.messageQueue.set(sessionKey, pending);
+            this.scheduleEcsReceiptRetry(sessionKey, msg);
+            return;
+          }
           if (msg.source === 'compute_task_receipt' || msg.source === 'service_run_receipt') {
-            // 回执不能像用户消息那样无限重排队：会话自己是忙碌源头时，重排队只会
-            // 100ms 一次地转圈，用户永远等不到结果。直接把摘要发出去。
+            // Slurm 和服务回执保持原有摘要兜底。
             Logger.info(`[${sessionKey}] 回执回合遇到竞态忙碌，改投摘要: source=${msg.source}`);
             if (msg.fallbackSummary) {
               await this.sendReceiptSummary(msg.topic, msg.fallbackSummary, `source=${msg.source}`);
