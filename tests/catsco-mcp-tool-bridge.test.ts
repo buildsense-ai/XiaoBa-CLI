@@ -1770,6 +1770,26 @@ test('ECS preview / quote 取顶层整批预占，不再累加逐机金额，保
   }
 });
 
+test('ECS preview 只按回执解释租期，不跨时长套用最高预占或合计机时', async () => {
+  for (const [durations, expected] of [
+    [[3600], /每台租期 60 分钟/], [[90, 90], /每台租期 90 秒/],
+    [[600, 3600], /各机租期不同/], [[3600, undefined], /仅适用本次配置和租期/],
+    [['3600'], /仅适用本次配置和租期/], [[], /仅适用本次配置和租期/],
+  ] as const) {
+    const structured = { max_units: 125, units_per_credit: 100,
+      machines: durations.map(duration_seconds => ({ spec: { duration_seconds } })) };
+    const { bridge } = createHarness({ callTool: () => ({ isError: false, contentText: '', structured }) });
+    const rental = { machines: Array.from({ length: durations.length || 1 }, () => ecsRental.machines[0]) };
+    const result = await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'preview', rental });
+    assert.ok(result.ok);
+    const [summary, raw] = String(result.content).split('\n');
+    assert.match(summary, expected);
+    assert.match(summary, /^整批最高预占 1\.25 积分.*改租期需重新试算/);
+    assert.doesNotMatch(summary, /每台租期 (1 分钟|180 秒|70 分钟)/);
+    assert.equal(raw, JSON.stringify(structured));
+  }
+});
+
 test('只信安全的顶层数字，换算保留精度，过期、失败或无结构化结果不追加提示', async () => {
   const input = { mode: 'ecs', action: 'preview', rental: ecsRental };
   const totals = { max_units: 123, units_per_credit: 100 };

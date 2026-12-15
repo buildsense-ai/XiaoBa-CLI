@@ -972,10 +972,20 @@ function ecsReserveHint(result: unknown, args: Record<string, unknown>): string 
   const credits = places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits;
   const reserve = `整批最高预占 ${credits} 积分（非实扣）。取顶层 max_units / units_per_credit，不改写成万/亿，不再乘台数或累加逐机明细。`;
   if (args.action !== 'preview') return reserve + '\n';
-  const count = isRecord(args.rental) && Array.isArray(args.rental.machines) ? args.rental.machines.length : 0;
+  const machines = Array.isArray(result.machines) && result.machines.length ? result.machines : undefined;
+  const count = machines?.length ?? (isRecord(args.rental) && Array.isArray(args.rental.machines) ? args.rental.machines.length : 0);
   const batch = count > 1 ? `本次 ${count} 台合计为一个方案；若是互斥备选，请按方案分别重新 preview。` : '';
-  return reserve + batch + '免费试算未下单。每机小时价不是预占上限，租期不是预计工期。' +
-    '聊天中算力卡片展示试算数据，正文只说取舍与下一步，不复述整表；缺规模或单份实测就说明无法估时。用户要明细或无卡片时按需补充。\n';
+  // 只绑定平台返回的逐机租期；不把请求里的时长、最长租期或累计机时当作整批工期。
+  const durations = machines?.map(machine => isRecord(machine) && isRecord(machine.spec) ? machine.spec.duration_seconds : undefined);
+  let scope = '仅适用本次配置和租期';
+  if (durations?.every(seconds => Number.isSafeInteger(seconds) && seconds > 0)) {
+    const seconds = durations[0];
+    const duration = seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`;
+    scope = durations.every(value => value === seconds) ? `仅适用每台租期 ${duration}` : '各机租期不同，仅适用明细中的组合';
+  }
+  return reserve + `${scope}，改租期需重新试算。` + batch + '免费试算未下单。每机小时价不是预占上限，租期不是预计工期。' +
+    '缺规模或单份实测就说明无法估时或确定总费用，别假设工作量、按核数断言快慢。' +
+    '聊天中算力卡片展示试算数据，正文用短段说取舍与下一步，不复述整表；用户要明细或无卡片时按需补充。\n';
 }
 
 function toArgsRecord(args: unknown): Record<string, unknown> {
