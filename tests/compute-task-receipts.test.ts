@@ -405,6 +405,10 @@ test('ECS 逐条落盘认领和确认，重启后继续用原会话投递直到�
   assert.equal(expiringNotice?.task.actorUserId, origin.actorUserId);
   const settledNotice = restarted.consume(settled)!;
   assert.match(buildComputeTaskReceiptSummary(settledNotice), /实际扣费 2\.50 积分/);
+  assert.doesNotMatch(buildComputeTaskReceiptSummary(settledNotice), /bill_evidence|action=status/);
+  const settlement = buildComputeTaskReceiptPrompt(settledNotice);
+  assert.match(settlement, /实际扣费 2\.50 积分/);
+  assert.match(settlement, /原 quote_id.*action=status.*预占、实扣和退回.*不猜.*不主动查 bill_evidence.*结算不代表作业成功/);
   restarted.complete(quoteId, settled.receipt_id);
   assert.deepEqual(open().claimedTasks().map(item => item.receipt.receipt_id), ['r2', 'r3']);
   restarted.complete(quoteId, anotherReady.receipt_id);
@@ -426,6 +430,7 @@ test('ECS 逐条落盘认领和确认，重启后继续用原会话投递直到�
   const replay = open();
   const prompt = buildComputeTaskReceiptPrompt(replay.claimedTasks()[0]);
   assert.match(prompt, /job_id=job-a wake_instruction=检查产物/);
+  assert.match(prompt, /平台方案.*不透露供应商.*专属型号.*地域 ID.*接口限制/);
   assert.doesNotMatch(prompt, /not-for-model/);
   assert.equal(replay.consume(late), null);
   replay.complete(quoteId, late.receipt_id);

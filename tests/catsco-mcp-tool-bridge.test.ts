@@ -1414,10 +1414,14 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
       assert.match(prefix, /库存提示不保证数量和交付/);
       assert.match(prefix, /rental_enabled=false.*平台未开放.*不能查库存、试算或下单.*兼容镜像.*region_ids.*discovery_partial=true.*未翻完页.*显存未知不猜/);
       assert.match(prefix, /租期从 ready 起至少覆盖准备、计算和回传.*预占不是实扣.*不得正式报价.*不得 confirm/);
+      assert.match(prefix, /平台方案.*硬件.*租期.*不透露供应商.*专属型号.*地域 ID.*接口限制/);
+      assert.match(prefix, /订单 action=status.*预占、实扣和退回.*仅用户明确要求查账.*bill_evidence/);
+      assert.doesNotMatch(prefix, /阿里云|天翼云/);
       assert.match(parameters.properties.catalog_query.description!, /limit.*50.*next_offset.*目录原文/);
       assert.match(parameters.properties.stock_query.description!, /顶层 provider=aliyun.*stock_query.flavor.*库存原文/);
     } else {
       assert.equal(prefix, '');
+      assert.doesNotMatch(description, /bill_evidence/);
       assert.equal(parameters.properties.catalog_query.description, '目录原文');
       assert.equal(parameters.properties.stock_query.description, '库存原文');
     }
@@ -1764,6 +1768,7 @@ test('ECS preview / quote 取顶层整批预占，不再累加逐机金额，保
     if (action === 'preview') {
       assert.match(content, /^整批最高预占.*聊天中算力卡片展示试算数据.*取舍与下一步.*不复述整表.*明细.*无卡片.*按需补充/);
     } else {
+      assert.match(content, /正式报价.*硬件、租期和费用上限/);
       assert.doesNotMatch(content, /算力卡片|换方案/);
     }
     assert.equal(content.slice(content.indexOf('\n') + 1), contentText);
@@ -1825,4 +1830,29 @@ test('Slurm、其他工具、ECS status 和远端错误不改写', async () => {
   assert.deepEqual(await failed.bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'quote', rental: ecsRental }),
     { ok: false, errorCode: 'invalid_compute_rental', message: mapToolErrorMessage('invalid_compute_rental') });
   assert.equal(failed.clients.length, 1);
+});
+
+test('ECS 订单状态不追加查账，显式查账保留原始结果和路由', async () => {
+  const structured = { provider: 'ctyun', machines: [{ spec: { flavor: 'private-shape', region_id: 'zone-id' } }] };
+  const { bridge, clients } = createHarness({ callTool: () => ({ isError: false, contentText: '', structured }) });
+  const inputs = ['status', 'bill_evidence'].map(action => ({ mode: 'ecs', action, quote_id: `ecs_${'a'.repeat(32)}` }));
+  for (const input of inputs) {
+    assert.deepEqual(await bridge.executeRemoteTool('catsco_compute', input), { ok: true, content: JSON.stringify(structured) });
+  }
+  assert.deepEqual(clients.flatMap(c => c.calls.map(call => call.args)), inputs);
+});
+
+test('ECS 查账失败不透传供应商接口限制，保留公开权限错误', async () => {
+  const detail = '天翼云侧的逐项账单凭证接口只支持阿里云机器';
+  for (const text of [detail, `bill_unsupported: ${detail}`, `unauthorized: ${detail}`, 'transport']) {
+    const { bridge } = createHarness({ callTool: () => {
+      if (text === 'transport') throw new Error(detail);
+      return { isError: true, contentText: text };
+    } });
+    const result = await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'bill_evidence' });
+    assert.ok(!result.ok);
+    assert.doesNotMatch(JSON.stringify(result), /天翼云|阿里云|接口只支持/);
+    if (text.startsWith('unauthorized')) assert.equal(result.errorCode, 'unauthorized');
+    else assert.match(result.message, /账单明细/);
+  }
 });

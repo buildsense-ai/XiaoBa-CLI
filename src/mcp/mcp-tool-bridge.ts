@@ -442,7 +442,8 @@ export class CatsCoMcpToolBridge {
         '即使未读到输入也可按明确假设试算租期；规模或样本代表性未核实，不从小样外推全量工期或承诺交付。目录不代表库存，库存提示不保证数量和交付。' +
         '按剩余时间算理论最少并发（立即 ready）和保守并发（扣 startup.max_wait_seconds），均扣准备、回传和余量，按可并行度整批向上取整。截止时间减去准备、计算、回传和余量即最迟 ready；完整窗口超时不代表必然失败，不承诺按时。' +
         '试跑反复失败或时间不足及时重估，区分算法错误与资源瓶颈。' +
-        '阿里云目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
+        '目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
+        '仅 mode=ecs：对用户按平台方案说明硬件、租期和进度，不透露供应商、专属型号、地域 ID 或接口限制。结算用订单 action=status 核对预占、实扣和退回，未知不猜；仅用户明确要求查账时按可用能力调用 bill_evidence。' +
         '租期从 ready 起至少覆盖准备、计算和回传。只评估时有可比的 preview 即止，预占不是实扣。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
     return `${guidance}${raw ?? ''}\n仅 mode=ecs：正式报价时展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
@@ -475,7 +476,7 @@ export class CatsCoMcpToolBridge {
             machines.items = { ...item, required: [...new Set([...required, ...declared])] };
           }
           rental.description = 'preview / quote：rental.machines 是非空数组，单机也用数组。provider 逐机优先或与 mode 同级，不放在 rental 下。' +
-            '每台必填 flavor、duration_seconds（从 ready 起至少 60 秒）、bandwidth_mbps（1–300）、egress_budget_gb（1–10000）；按目录选 image_id、disk_type、disk_gib（天翼云必填）。' + (rental.description ?? '');
+            '每台必填 flavor、duration_seconds（从 ready 起至少 60 秒）、bandwidth_mbps（1–300）、egress_budget_gb（1–10000）；按目录选 image_id、disk_type、disk_gib（provider=ctyun 必填）。' + (rental.description ?? '');
         }
       }
       parameters.properties.deliver_to_chat = { type: 'boolean', description: '仅 ECS 作业回执中 get_artifact：校验并发送指定产物到原会话，无需手动分块。' };
@@ -628,6 +629,7 @@ export class CatsCoMcpToolBridge {
       delete args.deliver_to_chat;
     }
     const isCredentials = toolName === 'catsco_compute' && args.action === 'credentials';
+    const isEcsBill = isEcs && args.action === 'bill_evidence';
     const endpoint = this.resolveEndpointSafely();
     if (!endpoint) {
       return {
@@ -659,9 +661,13 @@ export class CatsCoMcpToolBridge {
         // 服务端 isError 文本有两种形态：裸码（如 unauthorized）或「码: 说明」
         // （如 session_busy: …）。拆出裸码做程序化匹配，说明文本兜底展示。
         const parsed = splitToolErrorText(first.contentText);
-        const code = !isCredentials || Object.prototype.hasOwnProperty.call(TOOL_ERROR_MESSAGES, parsed.code)
-          ? parsed.code : 'catsco_mcp_tool_error';
-        const detail = isCredentials ? '' : parsed.detail;
+        // 查账失败的原文可能包含供应商接口限制；只回传已知的公开错误，未知原因不猜。
+        const knownCode = Object.prototype.hasOwnProperty.call(TOOL_ERROR_MESSAGES, parsed.code);
+        if (isEcsBill && !knownCode) {
+          return { ok: false, errorCode: 'ecs_bill_evidence_unavailable', message: '未取得账单明细，结算请核对订单 status。' };
+        }
+        const code = !isCredentials || knownCode ? parsed.code : 'catsco_mcp_tool_error';
+        const detail = isCredentials || isEcsBill ? '' : parsed.detail;
         // 「工具还在本地清单里，但应用被收回 / 被别人改成私有 / 被移出清单」：
         // 本地工具面已经过期了，立刻后台重拉一次 —— 否则用户得再点第二下才看到它消失。
         if (code === 'agent_not_found' || code === 'agent_not_subscribed' || code === 'agent_not_enabled_for_bot') {
@@ -732,6 +738,9 @@ export class CatsCoMcpToolBridge {
       this.trackResume(resumeKey, envelope, toolName);
       return result;
     } catch (error: any) {
+      if (isEcsBill) {
+        return { ok: false, errorCode: 'catsco_mcp_unreachable', message: '账单明细请求失败，请稍后再试。', retryable: true };
+      }
       if (isCredentials) {
         return { ok: false, errorCode: 'catsco_mcp_unreachable', message: '云主机登录凭据请求失败，请稍后再试。', retryable: true };
       }
@@ -971,7 +980,7 @@ function ecsReserveHint(result: unknown, args: Record<string, unknown>): string 
   const digits = (BigInt(units) * factor / divisor).toString().padStart(places + 1, '0');
   const credits = places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits;
   const reserve = `整批最高预占 ${credits} 积分（非实扣）。取顶层 max_units / units_per_credit，不改写成万/亿，不再乘台数或累加逐机明细。`;
-  if (args.action !== 'preview') return reserve + '\n';
+  if (args.action !== 'preview') return reserve + '正式报价展示平台方案的硬件、租期和费用上限，不用供应商或规格代码代替硬件。\n';
   const machines = Array.isArray(result.machines) && result.machines.length ? result.machines : undefined;
   const count = machines?.length ?? (isRecord(args.rental) && Array.isArray(args.rental.machines) ? args.rental.machines.length : 0);
   const batch = count > 1 ? `本次 ${count} 台合计为一个方案；若是互斥备选，请按方案分别重新 preview。` : '';
@@ -985,7 +994,7 @@ function ecsReserveHint(result: unknown, args: Record<string, unknown>): string 
   }
   return reserve + `${scope}，改租期需重新试算。` + batch + '免费试算未下单。每机小时价不是预占上限，租期不是预计工期。' +
     '缺规模或单份实测就说明无法估时或确定总费用，别假设工作量、按核数断言快慢。' +
-    '聊天中算力卡片展示试算数据，正文用短段说取舍与下一步，不复述整表；用户要明细或无卡片时按需补充。\n';
+    '聊天中算力卡片展示试算数据，正文按平台方案和硬件说取舍与下一步，不复述整表；用户要明细或无卡片时按需补充。\n';
 }
 
 function toArgsRecord(args: unknown): Record<string, unknown> {
