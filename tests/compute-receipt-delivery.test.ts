@@ -444,7 +444,9 @@ test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保�
   session.handleMessage = async (text: string) => {
     userInputs.push(text);
     if (text.includes('矩阵')) {
-      quote = await run('quote');
+      quote = await run('quote', { provider: 'aliyun', rental: { machines: [
+        { flavor: 'cpu', duration_seconds: 900, bandwidth_mbps: 10, egress_budget_gb: 1 },
+      ] } });
       return `最高 ${quote.max_units / 1000000} 积分，是否确认？`;
     }
     if (text === '确认这个报价') await run('confirm', quote);

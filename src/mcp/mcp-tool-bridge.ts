@@ -439,7 +439,9 @@ export class CatsCoMcpToolBridge {
     const guidance = parameters.properties.mode?.enum?.includes('ecs')
       ? '计算任务选址：用户无需先提出租机。先用 local_compute_resources 等核实实际执行环境、依赖、权限和工期；本机能按时可靠完成就直接做，小任务无需询价。' +
         '若资源不足、缺少成熟软件或安装权限、预计超期，先比较本地可行方案与云端环境，再决定是否投入长时间安装或自研。' +
-        '在用户允许的范围内主动用 mode=ecs action=catalog 查规格，按需查 stock、用 preview 免费估算含准备和回传的费用；目录不代表库存，试算不等于下单。' +
+        '在用户允许的范围内主动用 mode=ecs action=catalog 查规格，按需查 stock、用 preview 免费估算含准备和回传的费用；目录不代表库存，库存提示不保证数量和交付，试算不等于下单。' +
+        '有截止时间时按当前剩余时间分别算理论最少并发（立即 ready）和保守并发（扣除 startup.max_wait_seconds 开通窗口），都要扣准备、回传和余量；按可并行度和整批次向上取整。' +
+        '逐方案给出最迟 ready 时刻＝截止时间减去准备、计算、回传和余量；按完整窗口会超时不代表必然失败，说明需提前多久就绪，不承诺按时。' +
         '试跑反复失败或剩余时间不足时及时重估，区分算法错误与资源瓶颈；加核不能修正数值错误。' +
         '只评估时，已有可比方案就先给结论，注明预占不是实扣、未知项和切换条件，不反复探测。未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
@@ -454,9 +456,14 @@ export class CatsCoMcpToolBridge {
   private buildDefinition(info: McpBridgeToolInfo): ToolDefinition {
     const parameters = toToolParameters(info.inputSchema);
     if (info.name === 'catsco_compute') {
-      const { mode, rental } = parameters.properties;
-      if (mode?.enum?.includes('ecs') && rental?.properties?.machines) {
-        rental.description = 'preview / quote：rental.machines 是非空数组，单机也用数组。provider 放在每台机器内或与 mode 同级，不放在 rental 下。' + (rental.description ?? '');
+      const { mode, rental, catalog_query, stock_query } = parameters.properties;
+      if (mode?.enum?.includes('ecs')) {
+        if (catalog_query) catalog_query.description = 'catalog_query.limit 每页 1–50，翻页用 next_offset 填 offset。' + (catalog_query.description ?? '');
+        if (stock_query) stock_query.description = 'stock 必须传顶层 provider=aliyun 和 stock_query.flavor。' + (stock_query.description ?? '');
+        if (rental?.properties?.machines) {
+          rental.description = 'preview / quote：rental.machines 是非空数组，单机也用数组。provider 逐机优先或与 mode 同级，不放在 rental 下。' +
+            '每台必填 flavor、duration_seconds（从 ready 起至少 60 秒）、bandwidth_mbps（1–300）、egress_budget_gb（1–10000）；按目录选 image_id、disk_type、disk_gib（天翼云必填）。' + (rental.description ?? '');
+        }
       }
       parameters.properties.deliver_to_chat = { type: 'boolean', description: '仅 ECS 作业回执中 get_artifact：校验并发送指定产物到原会话，无需手动分块。' };
     }
@@ -599,10 +606,9 @@ export class CatsCoMcpToolBridge {
         ? '当前回合无权读取或发送该作业的附件。请等原会话中对应作业的回执再核对交付，不要重试跨作业读取。此限制不代表产物丢失或永久不可取。'
         : '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
     }
-    if (isEcs && (args.action === 'preview' || args.action === 'quote') && isRecord(args.rental)
-      && Object.prototype.hasOwnProperty.call(args.rental, 'provider')) {
-      return { ok: false, errorCode: 'ecs_provider_location',
-        message: '请求未发送：rental.provider 无效。请将厂商写在 rental.machines[i].provider，或用与 mode 同级的 provider 作为默认值。逐机设置优先。' };
+    if (isEcs) {
+      const invalid = validateEcsEstimate(args);
+      if (invalid) return invalid;
     }
     if (toolName === 'catsco_compute' && args.deliver_to_chat === false) {
       args = { ...args };
@@ -674,8 +680,11 @@ export class CatsCoMcpToolBridge {
         const text = first.contentText.trim();
         const structured = isRecord(first.structured) && Object.keys(first.structured).length > 0
           ? JSON.stringify(first.structured) : '';
-        const content = text && structured && text !== structured
-          ? `${text}\n\n${structured}` : text || structured;
+        const hint = isEcs && (args.action === 'preview' || args.action === 'quote')
+          ? ecsReserveHint(first.structured) : '';
+        // computeTaskResult 的第二个文本块可能已经是同一份 JSON。
+        const appendStructured = text && structured && text !== structured && !(hint && text.endsWith(`\n${structured}`));
+        const content = hint + (appendStructured ? `${text}\n\n${structured}` : text || structured);
         if (content) return { ok: true, content, ...(isCredentials ? { sensitiveContent: true } : {}) };
         return { ok: false, errorCode: 'catsco_empty_result', message: '平台未返回云主机租用结果。' };
       }
@@ -855,6 +864,100 @@ function sanitizeParameter(raw: unknown): ToolParameter | null {
 
 function isRecord(value: unknown): value is Record<string, any> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 只拦截确定无效的 ECS 评估参数。部署相关的台数、时长上限和目录兼容性由服务端判断。 */
+function validateEcsEstimate(args: Record<string, unknown>): ToolExecutionResult | null {
+  const errors: string[] = [];
+  const integer = (value: unknown, path: string, min: number, max?: number) => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || (max !== undefined && value > max)) {
+      errors.push(`${path}：请填${max === undefined ? `不小于 ${min}` : `${min}–${max}`} 的整数`);
+    }
+  };
+  const trimmed = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+  const purchaseMode = (value: unknown, path: string, provider: string) => {
+    if (value !== undefined && (typeof value !== 'string' || !['', 'on_demand', 'spot'].includes(value.trim()))) {
+      errors.push(`${path}：请填 on_demand 或 spot，或省略`);
+    } else if (trimmed(value) === 'spot' && provider !== 'aliyun') {
+      errors.push(`${path}：spot 仅支持 provider=aliyun，其他厂商请用 on_demand`);
+    }
+  };
+  let errorCode = 'invalid_compute_rental';
+  if (args.action === 'catalog' && isRecord(args.catalog_query)) {
+    const { limit, offset } = args.catalog_query;
+    // 服务端将 0 视作缺省分页大小。
+    if (limit !== undefined) integer(limit, 'catalog_query.limit', 0, 50);
+    if (offset !== undefined) integer(offset, 'catalog_query.offset', 0);
+  } else if (args.action === 'stock') {
+    const query = isRecord(args.stock_query) ? args.stock_query : {};
+    if (trimmed(args.provider) !== 'aliyun') errors.push('provider：stock 需要顶层 provider=aliyun，与 mode 同级');
+    const flavor = trimmed(query.flavor);
+    if (!flavor || Buffer.byteLength(flavor) > 80) errors.push('stock_query.flavor：请填目录中的非空规格名，最多 80 字节');
+    if (query.disk_type !== undefined && (typeof query.disk_type !== 'string' || Buffer.byteLength(query.disk_type) > 40)) {
+      errors.push('stock_query.disk_type：请填不超过 40 字节的系统盘类型或省略');
+    }
+    purchaseMode(query.purchase_mode, 'stock_query.purchase_mode', 'aliyun');
+  } else if (args.action === 'preview' || args.action === 'quote') {
+    const rental = isRecord(args.rental) ? args.rental : {};
+    if (Object.prototype.hasOwnProperty.call(rental, 'provider')) {
+      errorCode = 'ecs_provider_location';
+      errors.push('rental.provider 无效。请将厂商写在 rental.machines[i].provider，或用与 mode 同级的 provider 作为默认值。逐机设置优先');
+    }
+    if (args.provider !== undefined && typeof args.provider !== 'string') errors.push('provider：请填厂商名字符串或省略');
+    if (!Array.isArray(rental.machines) || !rental.machines.length) {
+      errors.push('rental.machines：请填非空机器配置数组，单机也用数组');
+    } else {
+      rental.machines.forEach((machine: unknown, i: number) => {
+        const path = `rental.machines[${i}]`;
+        if (!isRecord(machine)) {
+          errors.push(`${path}：请填机器配置对象`);
+          return;
+        }
+        const provider = trimmed(machine.provider) || trimmed(args.provider) || 'ctyun';
+        if (machine.provider !== undefined && typeof machine.provider !== 'string') errors.push(`${path}.provider：请填厂商名字符串或省略`);
+        purchaseMode(machine.purchase_mode, `${path}.purchase_mode`, provider);
+        if (!trimmed(machine.flavor)) errors.push(`${path}.flavor：请填目录中的非空规格名`);
+        integer(machine.duration_seconds, `${path}.duration_seconds`, 60);
+        integer(machine.bandwidth_mbps, `${path}.bandwidth_mbps`, 1, 300);
+        integer(machine.egress_budget_gb, `${path}.egress_budget_gb`, 1, 10000);
+        if (machine.remind_before_expiry_seconds !== undefined) {
+          const duration = machine.duration_seconds;
+          integer(machine.remind_before_expiry_seconds, `${path}.remind_before_expiry_seconds`, 0,
+            Number.isSafeInteger(duration) && duration >= 60 ? duration - 60 : undefined);
+        }
+        // 阿里云允许使用默认镜像和系统盘（包括 disk_gib=0），天翼云需要显式配置。
+        for (const key of ['image_id', 'disk_type']) {
+          if (provider !== 'ctyun' && (machine[key] === undefined || machine[key] === '')) continue;
+          if (!trimmed(machine[key])) errors.push(`${path}.${key}：请填该厂商目录中的非空字符串`);
+        }
+        if (provider === 'ctyun' || machine.disk_gib !== undefined) {
+          integer(machine.disk_gib, `${path}.disk_gib`, provider === 'ctyun' ? 1 : 0, provider === 'aliyun' ? 500 : undefined);
+        }
+      });
+    }
+  }
+  return errors.length ? { ok: false, errorCode, message: `请求未发送：${errors.join('；')}。` } : null;
+}
+
+/** 只解释整单预占，不从文本或逐机明细推算金额。用整数拆分保留计价精度和尾零。 */
+function ecsReserveHint(result: unknown): string {
+  if (!isRecord(result) || result.error || result.quote_expired || result.ok === false || result.success === false
+    || (result.mode !== undefined && result.mode !== 'ecs') || (result.state !== undefined && result.state !== 'quoted')
+    || (result.status !== undefined && !['quoted', 'success', 'completed'].includes(result.status))) return '';
+  const { max_units: units, units_per_credit: scale } = result;
+  if (!Number.isSafeInteger(units) || units < 0 || !Number.isSafeInteger(scale) || scale <= 0) return '';
+  const divisor = BigInt(scale);
+  let factor = 1n;
+  let places = 0;
+  // 安全整数分母若能化为有限小数，最多需要 52 位；否则跳过，不做近似换算。
+  while (factor % divisor !== 0n) {
+    if (places >= 52) return '';
+    factor *= 10n;
+    places++;
+  }
+  const digits = (BigInt(units) * factor / divisor).toString().padStart(places + 1, '0');
+  const credits = places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits;
+  return `整批最高预占 ${credits} 积分（非实扣）。按顶层 max_units / units_per_credit 原样报此积分数，不改写成万/亿，不再乘台数或累加逐机明细。\n`;
 }
 
 function toArgsRecord(args: unknown): Record<string, unknown> {
