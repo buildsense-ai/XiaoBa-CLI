@@ -1695,6 +1695,8 @@ test('ECS preview / quote 取顶层整批预占，不再累加逐机金额，保
     assert.ok(result.ok);
     const content = String(result.content);
     assert.match(content, /^整批最高预占 9177\.556160 积分（非实扣）。.*不改写成万\/亿.*不再乘台数或累加/);
+    assert.equal(content.includes('最终答复限 200 字以内'), action === 'preview');
+    if (action === 'preview') assert.match(content, /除非用户要求详细说明.*最迟就绪条件.*不重复卡片/);
     assert.equal(content.slice(content.indexOf('\n') + 1), contentText);
   }
 });

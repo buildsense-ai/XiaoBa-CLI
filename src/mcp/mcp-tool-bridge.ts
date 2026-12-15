@@ -682,8 +682,11 @@ export class CatsCoMcpToolBridge {
         const text = first.contentText.trim();
         const structured = isRecord(first.structured) && Object.keys(first.structured).length > 0
           ? JSON.stringify(first.structured) : '';
-        const hint = isEcs && (args.action === 'preview' || args.action === 'quote')
+        const reserve = isEcs && (args.action === 'preview' || args.action === 'quote')
           ? ecsReserveHint(first.structured) : '';
+        const hint = reserve && args.action === 'preview'
+          ? reserve.trimEnd() + ' 仅评估时，除非用户要求详细说明，最终答复限 200 字以内：直接推荐，按方案各一句给出台数、租期、整批预占、最迟就绪条件，点明关键风险即可。不写推导、逐机配置或多张表，不重复卡片；无卡片可用一张短表。\n'
+          : reserve;
         // computeTaskResult 的第二个文本块可能已经是同一份 JSON。
         const appendStructured = text && structured && text !== structured && !(hint && text.endsWith(`\n${structured}`));
         const content = hint + (appendStructured ? `${text}\n\n${structured}` : text || structured);
