@@ -113,7 +113,8 @@ function catsDeviceSelection(
 describe('ToolManager', () => {
   test('discovers and reads the current runtime resources through the default tool list', async () => {
     const manager = new ToolManager(process.cwd(), { permissionProfile: 'strict' });
-    assert.ok(manager.getToolDefinitions().some(tool => tool.name === 'local_compute_resources'));
+    const local = manager.getToolDefinitions().find(tool => tool.name === 'local_compute_resources');
+    assert.deepStrictEqual(local?.parameters, { type: 'object', properties: {} });
     const result = await manager.executeTool({
       id: 'compute-snapshot',
       type: 'function',
@@ -139,6 +140,14 @@ describe('ToolManager', () => {
         function: { name: 'local_compute_resources', arguments: args },
       });
       assert.equal((await execute('{}')).errorCode, 'MACHINE_RESOURCES_DISABLED');
+      assert.equal((await execute('{"command":"{}"}')).errorCode, 'MACHINE_RESOURCES_DISABLED');
+      const local = manager.getTool('local_compute_resources')!;
+      for (const args of [[], '{}', { command: '{}', extra: false }, { other: '{}' }, { command: {} },
+        { command: [] }, { command: null }, { command: ' {}' }, { command: '{ }' }, { command: 'echo hello' },
+        { command: '{"x":1}' }, { command: '' }]) {
+        const result = await local.execute(args, {} as ToolExecutionContext);
+        assert.ok(!result.ok && result.errorCode === 'INVALID_TOOL_ARGUMENTS', JSON.stringify(args));
+      }
       assert.equal((await execute('{"target":"other-device"}')).errorCode, 'INVALID_TOOL_ARGUMENTS');
     } finally {
       if (original === undefined) delete process.env.XIAOBA_MACHINE_RESOURCES;

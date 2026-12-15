@@ -437,16 +437,15 @@ export class CatsCoMcpToolBridge {
 
   private computeDescription(raw: string | undefined, parameters: ToolDefinition['parameters']): string {
     const guidance = parameters.properties.mode?.enum?.includes('ecs')
-      ? '计算任务选址：用户无需先提出租机。先用 local_compute_resources 等核实实际执行环境、依赖、权限和工期；本机能按时可靠完成就直接做，小任务无需询价。' +
-        '若资源不足、缺少成熟软件或安装权限、预计超期，先比较本地可行方案与云端环境，再决定是否投入长时间安装或自研。' +
-        '在用户允许的范围内主动用 mode=ecs action=catalog 查规格，按需查 stock、用 preview 免费估算含准备和回传的费用；目录不代表库存，库存提示不保证数量和交付，试算不等于下单。' +
-        '有截止时间时按当前剩余时间分别算理论最少并发（立即 ready）和保守并发（扣除 startup.max_wait_seconds 开通窗口），都要扣准备、回传和余量；按可并行度和整批次向上取整。' +
-        '用截止时间减去准备、计算、回传和余量，算出最迟 ready 时刻；按完整窗口会超时不代表必然失败，不承诺按时。' +
-        '试跑反复失败或剩余时间不足时及时重估，区分算法错误与资源瓶颈；加核不能修正数值错误。' +
+      ? '评估计算耗时、成本或赶工方案，本轮先调用 local_compute_resources 核实本机；能可靠完成的小任务无需询价。' +
+        '批量加速、规模不明、缺资源/依赖/安装权限或预计超期时，无需用户先提租机：在允许范围内同轮用 mode=ecs action=catalog 选型，按需查 stock，逐个可行方案独立调用 action=preview 免费试算，与本机比较。' +
+        '即使未读到输入也可按明确假设试算租期；规模或样本代表性未核实，不从小样外推全量工期或承诺交付。目录不代表库存，库存提示不保证数量和交付。' +
+        '按剩余时间算理论最少并发（立即 ready）和保守并发（扣 startup.max_wait_seconds），均扣准备、回传和余量，按可并行度整批向上取整。截止时间减去准备、计算、回传和余量即最迟 ready；完整窗口超时不代表必然失败，不承诺按时。' +
+        '试跑反复失败或时间不足及时重估，区分算法错误与资源瓶颈。' +
         '阿里云目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
-        '租期从 ready 起至少覆盖准备、计算和回传。只评估时，已有可比方案就不反复探测，说明预占不是实扣、未知项和切换条件。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
+        '租期从 ready 起至少覆盖准备、计算和回传。只评估时有可比的 preview 即止，预占不是实扣。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
-    return `${guidance}${raw ?? ''}\n仅 mode=ecs：按原需求展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
+    return `${guidance}${raw ?? ''}\n仅 mode=ecs：正式报价时展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
       '等 ready 回执后在原会话自动继续，无需再问是否开始。回执不是新的付费授权，新报价必须另获用户确认。' +
       '用原 quote_id、action=exec 自行检查并安装环境。长任务用 background=true，传 command、timeout_seconds 和由你生成的必填 job_id（1-48 位字母数字或 _-，同一作业重试复用幂等键），不传 stdin_base64。' +
       '默认收集 $CATS_OUTPUT_DIR；exec 或 collect 可指定 result_files、result_dirs（绝对路径数组）。' +
@@ -461,7 +460,20 @@ export class CatsCoMcpToolBridge {
       if (mode?.enum?.includes('ecs')) {
         if (catalog_query) catalog_query.description = 'catalog_query.limit 每页 1–50，翻页用 next_offset 填 offset。' + (catalog_query.description ?? '');
         if (stock_query) stock_query.description = 'stock 必须传顶层 provider=aliyun 和 stock_query.flavor。' + (stock_query.description ?? '');
-        if (rental?.properties?.machines) {
+        const machines = rental?.properties?.machines;
+        if (machines) {
+          machines.description = '只放同一方案同时需要的机器，可混配，整批合计。互斥备选每个方案单独调用一次 preview，不合并。' + (machines.description ?? '');
+          // 与 validateEcsEstimate 的逐机校验一致，不给旧版或精简 schema 增造字段。
+          const required = ['flavor', 'duration_seconds', 'bandwidth_mbps', 'egress_budget_gb'];
+          const item = machines.items;
+          if (machines.type === 'array' && item?.type === 'object' && required.every(key => item.properties?.[key])) {
+            // sanitizeParameter 不透传嵌套 required；只在这里恢复服务端声明过的逐机约束。
+            const rawRequired: unknown = isRecord(info.inputSchema)
+              ? info.inputSchema.properties?.rental?.properties?.machines?.items?.required : undefined;
+            const declared = Array.isArray(rawRequired) ? rawRequired.filter((key): key is string =>
+              typeof key === 'string' && Object.prototype.hasOwnProperty.call(item.properties, key)) : [];
+            machines.items = { ...item, required: [...new Set([...required, ...declared])] };
+          }
           rental.description = 'preview / quote：rental.machines 是非空数组，单机也用数组。provider 逐机优先或与 mode 同级，不放在 rental 下。' +
             '每台必填 flavor、duration_seconds（从 ready 起至少 60 秒）、bandwidth_mbps（1–300）、egress_budget_gb（1–10000）；按目录选 image_id、disk_type、disk_gib（天翼云必填）。' + (rental.description ?? '');
         }
@@ -681,11 +693,8 @@ export class CatsCoMcpToolBridge {
         const text = first.contentText.trim();
         const structured = isRecord(first.structured) && Object.keys(first.structured).length > 0
           ? JSON.stringify(first.structured) : '';
-        const reserve = isEcs && (args.action === 'preview' || args.action === 'quote')
-          ? ecsReserveHint(first.structured) : '';
-        const hint = reserve && args.action === 'preview'
-          ? reserve.trimEnd() + ' 若算力卡片已列出配置、租期和整批预占，正文直接说推荐哪个方案、为什么、什么条件下换方案，无需重列数据或推导；用户要明细或没有卡片时按需补充。\n'
-          : reserve;
+        const hint = isEcs && (args.action === 'preview' || args.action === 'quote')
+          ? ecsReserveHint(first.structured, args) : '';
         // computeTaskResult 的第二个文本块可能已经是同一份 JSON。
         const appendStructured = text && structured && text !== structured && !(hint && text.endsWith(`\n${structured}`));
         const content = hint + (appendStructured ? `${text}\n\n${structured}` : text || structured);
@@ -944,7 +953,7 @@ function validateEcsEstimate(args: Record<string, unknown>): ToolExecutionResult
 }
 
 /** 只解释整单预占，不从文本或逐机明细推算金额。用整数拆分保留计价精度和尾零。 */
-function ecsReserveHint(result: unknown): string {
+function ecsReserveHint(result: unknown, args: Record<string, unknown>): string {
   if (!isRecord(result) || result.error || result.quote_expired || result.ok === false || result.success === false
     || (result.mode !== undefined && result.mode !== 'ecs') || (result.state !== undefined && result.state !== 'quoted')
     || (result.status !== undefined && !['quoted', 'success', 'completed'].includes(result.status))) return '';
@@ -961,7 +970,22 @@ function ecsReserveHint(result: unknown): string {
   }
   const digits = (BigInt(units) * factor / divisor).toString().padStart(places + 1, '0');
   const credits = places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits;
-  return `整批最高预占 ${credits} 积分（非实扣）。按顶层 max_units / units_per_credit 原样报此积分数，不改写成万/亿，不再乘台数或累加逐机明细。\n`;
+  const reserve = `整批最高预占 ${credits} 积分（非实扣）。取顶层 max_units / units_per_credit，不改写成万/亿，不再乘台数或累加逐机明细。`;
+  if (args.action !== 'preview') return reserve + '\n';
+  const machines = Array.isArray(result.machines) && result.machines.length ? result.machines : undefined;
+  const count = machines?.length ?? (isRecord(args.rental) && Array.isArray(args.rental.machines) ? args.rental.machines.length : 0);
+  const batch = count > 1 ? `本次 ${count} 台合计为一个方案；若是互斥备选，请按方案分别重新 preview。` : '';
+  // 只绑定平台返回的逐机租期；不把请求里的时长、最长租期或累计机时当作整批工期。
+  const durations = machines?.map(machine => isRecord(machine) && isRecord(machine.spec) ? machine.spec.duration_seconds : undefined);
+  let scope = '仅适用本次配置和租期';
+  if (durations?.every(seconds => Number.isSafeInteger(seconds) && seconds > 0)) {
+    const seconds = durations[0];
+    const duration = seconds % 60 === 0 ? `${seconds / 60} 分钟` : `${seconds} 秒`;
+    scope = durations.every(value => value === seconds) ? `仅适用每台租期 ${duration}` : '各机租期不同，仅适用明细中的组合';
+  }
+  return reserve + `${scope}，改租期需重新试算。` + batch + '免费试算未下单。每机小时价不是预占上限，租期不是预计工期。' +
+    '缺规模或单份实测就说明无法估时或确定总费用，别假设工作量、按核数断言快慢。' +
+    '聊天中算力卡片展示试算数据，正文用短段说取舍与下一步，不复述整表；用户要明细或无卡片时按需补充。\n';
 }
 
 function toArgsRecord(args: unknown): Record<string, unknown> {
