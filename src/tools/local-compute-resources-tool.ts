@@ -53,7 +53,7 @@ async function readNvidiaGpus(): Promise<NvidiaGpu[] | null> {
 export class LocalComputeResourcesTool implements Tool {
   readonly definition: ToolDefinition = {
     name: 'local_compute_resources',
-    description: '资源密集或有交付时限的计算任务，先采样当前 Agent 设备的 CPU、内存和可探测的 NVIDIA GPU。若在容器或 WSL 执行，还需核实其实际配额、软件依赖和安装权限。结合试跑耗时判断本机能否按时完成；有缺口时比较可行的本地与云端方案。null 表示未检测到可靠数据。',
+    description: '评估批量处理等计算任务的耗时、成本或能否赶工，本轮先用 {} 采样当前 Agent 设备的 CPU、内存和 NVIDIA GPU（null 为未知），即使尚未读到输入。容器/WSL 另核配额、依赖与安装权限。规模未核实，不能用小样耗时外推全量工期。适合云端且允许比较时，同轮用 catsco_compute mode=ecs 按方案分别免费 preview。',
     parameters: { type: 'object', properties: {} },
   };
 

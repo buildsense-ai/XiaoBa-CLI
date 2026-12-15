@@ -1,6 +1,7 @@
 import { describe, test } from 'node:test';
 import * as assert from 'node:assert';
 import { ToolManager } from '../src/tools/tool-manager';
+import { LocalComputeResourcesTool } from '../src/tools/local-compute-resources-tool';
 import {
   CatsCoMcpToolBridge,
   type McpBridgeCallResult,
@@ -1405,6 +1406,8 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
     const prefix = description.split('服务端计费规则')[0];
     if (modes.includes('ecs')) {
       assert.match(prefix, /local_compute_resources.*小任务无需询价/);
+      assert.match(prefix, /同轮.*mode=ecs.*独立调用 action=preview.*免费/);
+      assert.match(prefix, /未读到输入.*假设.*未核实.*不从小样外推/);
       assert.match(prefix, /安装权限.*预计超期.*catalog.*preview/);
       assert.match(prefix, /反复失败.*资源瓶颈.*不得 confirm/);
       assert.match(prefix, /剩余时间.*理论最少并发.*保守并发.*startup\.max_wait_seconds.*截止时间减去准备、计算、回传和余量.*最迟 ready.*不代表必然失败/);
@@ -1419,6 +1422,52 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
       assert.equal(parameters.properties.stock_query.description, '库存原文');
     }
   }
+});
+
+test('ECS 只对完整逐机 schema 标明通用必填项，保留平台参数和混配语义', async () => {
+  const fields = { flavor: { type: 'string' }, duration_seconds: { type: 'integer' }, bandwidth_mbps: { type: 'integer' },
+    egress_budget_gb: { type: 'integer' }, image_id: { type: 'string' } };
+  for (const [mode, properties] of [['ecs', fields], ['ecs', { flavor: fields.flavor }], ['slurm', fields]] as const) {
+    const machines = { type: 'array', description: '平台台数限制', items: { type: 'object', properties } };
+    const { bridge, manager } = createHarness({ listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: {
+      mode: { type: 'string', enum: [mode] }, rental: { type: 'object', properties: { machines } },
+    } } }] });
+    await bridge.refresh();
+    const schema = manager.getTool('catsco_compute')!.definition.parameters.properties.rental.properties!.machines;
+    if (mode === 'slurm') assert.deepStrictEqual(schema, machines);
+    else assert.match(schema.description!, /同时需要.*混配.*互斥.*单独调用.*preview.*平台台数限制/);
+    assert.deepStrictEqual(schema.items?.properties, properties);
+    assert.deepStrictEqual(schema.items?.required, mode === 'ecs' && properties === fields ? Object.keys(baseMachine) : undefined);
+  }
+});
+
+test('同轮本机采样和各 ECS 方案独立返回原调用 ID；混配只发送一批，提示不拆单', async () => {
+  const { bridge, manager, clients } = createHarness({
+    listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: { mode: { type: 'string', enum: ['ecs'] } } } }],
+    callTool: () => ({ isError: false, contentText: '每机小时价 99 积分', structured: { max_units: 125, units_per_credit: 100 } }),
+  });
+  manager.registerTool(new LocalComputeResourcesTool());
+  await bridge.refresh();
+  const execute = (id: string, name: string, args: object) => manager.executeTool({
+    id, type: 'function', function: { name, arguments: JSON.stringify(args) },
+  }, [], { sessionId: 'evaluation' });
+  const local = await execute('local', 'local_compute_resources', {});
+  assert.ok(local.ok && local.tool_call_id === 'local');
+  assert.equal(JSON.parse(String(local.content)).scope, 'agent_runtime');
+  const gpu = { ...baseMachine, provider: 'aliyun', flavor: 'gpu' };
+  const plans = [ecsRental.machines, [gpu], [...ecsRental.machines, gpu]]
+    .map(machines => ({ mode: 'ecs', action: 'preview', rental: { machines } }));
+  for (const [index, plan] of plans.entries()) {
+    const id = `preview-${index}`;
+    const result = await execute(id, 'catsco_compute', plan);
+    assert.ok(result.ok && result.tool_call_id === id);
+    const text = String(result.content);
+    assert.match(text, /^整批最高预占 1\.25 积分（非实扣）。.*每机小时价不是预占上限.*租期不是预计工期.*待确认/);
+    assert.match(text, /每机小时价 99 积分/);
+    if (plan.rental.machines.length > 1) assert.match(text, /2 台合计为一个方案.*若是互斥备选.*分别重新 preview/);
+    else assert.doesNotMatch(text, /重新 preview/);
+  }
+  assert.deepStrictEqual(clients.flatMap(client => client.calls), plans.map(args => ({ name: 'catsco_compute', args })));
 });
 
 describe('算力 preview 的本机采样', () => {
