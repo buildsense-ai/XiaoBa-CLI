@@ -1382,16 +1382,23 @@ test('quote_id 形状不符时留日志，不静默失去认领能力', () => {
   }
 });
 
+const baseMachine = { flavor: 'cpu', duration_seconds: 60, bandwidth_mbps: 1, egress_budget_gb: 1 };
+const ecsRental = { machines: [{ ...baseMachine, image_id: 'image', disk_type: 'system', disk_gib: 80 }] };
+
 test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和交付规则', async () => {
   for (const modes of [['slurm'], ['slurm', 'ecs']]) {
     const { bridge, manager } = createHarness({
       resolveEndpoint: () => ({ url: 'https://mock.example.test/api/mcp', token: 'test-token' }),
       listTools: () => [{ name: 'catsco_compute', description: '服务端计费规则', inputSchema: {
-        properties: { mode: { type: 'string', enum: modes } },
+        properties: {
+          mode: { type: 'string', enum: modes },
+          catalog_query: { type: 'object', description: '目录原文' },
+          stock_query: { type: 'object', description: '库存原文' },
+        },
       } }],
     });
     await bridge.refresh();
-    const description = manager.getTool('catsco_compute')!.definition.description;
+    const { description, parameters } = manager.getTool('catsco_compute')!.definition;
     assert.match(description, /服务端计费规则/);
     assert.match(description, /deliver_to_chat=true/);
     const prefix = description.split('服务端计费规则')[0];
@@ -1399,8 +1406,14 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
       assert.match(prefix, /local_compute_resources.*小任务无需询价/);
       assert.match(prefix, /安装权限.*预计超期.*catalog.*preview/);
       assert.match(prefix, /反复失败.*资源瓶颈.*不得 confirm/);
+      assert.match(prefix, /剩余时间.*理论最少并发.*保守并发.*startup\.max_wait_seconds.*最迟 ready.*准备.*回传.*余量.*不代表必然失败/);
+      assert.match(prefix, /库存提示不保证数量和交付/);
+      assert.match(parameters.properties.catalog_query.description!, /limit.*50.*next_offset.*目录原文/);
+      assert.match(parameters.properties.stock_query.description!, /顶层 provider=aliyun.*stock_query.flavor.*库存原文/);
     } else {
       assert.equal(prefix, '');
+      assert.equal(parameters.properties.catalog_query.description, '目录原文');
+      assert.equal(parameters.properties.stock_query.description, '库存原文');
     }
   }
 });
@@ -1440,7 +1453,7 @@ describe('算力 preview 的本机采样', () => {
         sampledAt: new Date(1_700_000_000_000).toISOString(),
       });
       await tool.execute({ mode: 'slurm', action: 'preview' }, context);
-      await tool.execute({ mode: 'ecs', action: 'preview' }, context);
+      await tool.execute({ mode: 'ecs', action: 'preview', rental: ecsRental }, context);
       assert.deepStrictEqual(executed[1].agent_runtime, args.agent_runtime);
       assert.equal(executed[2].agent_runtime, undefined);
     } finally {
@@ -1519,6 +1532,7 @@ test('ECS 试算和报价拒绝 rental.provider，保留顶层默认值和逐机
   await bridge.refresh();
   const definition = manager.getTool('catsco_compute')!.definition;
   assert.match(definition.parameters.properties.rental.description ?? '', /单机也用数组.*provider.*平台限制/);
+  assert.match(definition.parameters.properties.rental.description!, /bandwidth_mbps.*egress_budget_gb/);
   for (const action of ['preview', 'quote']) {
     const result = await bridge.executeRemoteTool('catsco_compute', {
       mode: 'ecs', action, rental: { provider: 'ctyun', machines: [{ flavor: 'cpu' }] },
@@ -1529,7 +1543,7 @@ test('ECS 试算和报价拒绝 rental.provider，保留顶层默认值和逐机
   }
   assert.equal(calls.length, 0);
   const args = { mode: 'ecs', action: 'preview', provider: 'ctyun',
-    rental: { machines: [{ flavor: 'cpu' }, { provider: 'aliyun', flavor: 'gpu' }] } };
+    rental: { machines: [...ecsRental.machines, { ...baseMachine, provider: 'aliyun', flavor: 'gpu' }] } };
   const expected = structuredClone(args);
   assert.ok((await bridge.executeRemoteTool('catsco_compute', args)).ok);
   assert.deepEqual(calls, [expected]);
@@ -1561,7 +1575,9 @@ test('ECS 平台工具转发七种操作，报价登记原对话，登录凭据�
   assert.equal(tool.definition.parameters.properties.mode.default, 'slurm');
   assert.deepEqual(tool.definition.parameters.properties.action.enum, actions);
   for (const action of actions) {
-    const args = { mode: 'ecs', action, ...(['confirm', 'status', 'release', 'credentials'].includes(action) ? { quote_id: ecsId } : {}) };
+    const args = { mode: 'ecs', action,
+      ...(['preview', 'quote'].includes(action) ? { rental: ecsRental } : {}),
+      ...(['confirm', 'status', 'release', 'credentials'].includes(action) ? { quote_id: ecsId } : {}) };
     const result = await manager.executeTool({
       id: action, type: 'function', function: { name: 'catsco_compute', arguments: JSON.stringify(args) },
     }, [], { sessionId: action === 'quote' ? 'original-session' : 'other-session' });
@@ -1588,7 +1604,7 @@ test('两种模式的 quote 带 bot_uid，ECS credentials 错误只保留公开�
     },
   });
   for (const mode of ['ecs', 'slurm', undefined]) {
-    const args = { ...(mode ? { mode } : {}), action: 'quote' };
+    const args = { ...(mode ? { mode } : {}), action: 'quote', ...(mode === 'ecs' ? { rental: ecsRental } : {}) };
     assert.equal((await bridge.executeRemoteTool('catsco_compute', args)).ok, true);
     assert.deepEqual(clients.at(-1)?.calls[0].args, { ...args, bot_uid: 982 });
   }
@@ -1598,4 +1614,121 @@ test('两种模式的 quote 带 bot_uid，ECS credentials 错误只保留公开�
     assert.equal(result.errorCode, expectedCode);
     assert.ok(!result.message.includes(password));
   }
+});
+
+describe('ECS 评估请求前校验', () => {
+  test('分页和库存错误列全字段，缺失和越界均不连接远端', async () => {
+    const { bridge, clients } = createHarness();
+    for (const [input, details] of [
+      [{ action: 'catalog', catalog_query: { limit: 100, offset: -1 } }, /catalog_query.limit.*50.*catalog_query.offset/],
+      [{ action: 'catalog', catalog_query: { limit: 1.5 } }, /catalog_query.limit.*整数/],
+      [{ action: 'stock', stock_query: { provider: 'aliyun', flavor: 'cpu' } }, /顶层 provider=aliyun/],
+      [{ action: 'stock', provider: 'ctyun', stock_query: { flavor: ' ' } }, /顶层 provider=aliyun.*stock_query.flavor/],
+      [{ action: 'stock', provider: 'aliyun', stock_query: { flavor: '云'.repeat(27), disk_type: 'x'.repeat(41) } }, /flavor.*80.*disk_type.*40/],
+      [{ action: 'preview' }, /rental.machines.*非空/],
+      [{ action: 'quote', rental: { machines: [] } }, /rental.machines.*非空/],
+      [{ action: 'quote', rental: { machines: [null] } }, /rental.machines\[0\].*对象/],
+    ] as const) {
+      const result = await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', ...input });
+      assert.ok(!result.ok);
+      assert.equal(result.errorCode, 'invalid_compute_rental');
+      assert.match(result.message, /^请求未发送/);
+      assert.match(result.message, details);
+    }
+    assert.equal(clients.length, 0);
+  });
+
+  test('preview / quote 逐机汇总缺失与非法参数，不回显原值', async () => {
+    const { bridge, clients } = createHarness();
+    for (const action of ['preview', 'quote']) {
+      const result = await bridge.executeRemoteTool('catsco_compute', {
+        mode: 'ecs', action, provider: 'aliyun', rental: { machines: [
+          { flavor: ' ', duration_seconds: 'private-value' },
+          { provider: 'ctyun', purchase_mode: 'spot', flavor: 'cpu', duration_seconds: 59, bandwidth_mbps: 301, egress_budget_gb: 0, disk_gib: 0 },
+          { ...baseMachine, disk_gib: 501, bandwidth_mbps: 0, egress_budget_gb: 10001, remind_before_expiry_seconds: 1 },
+        ] },
+      });
+      assert.ok(!result.ok);
+      assert.match(result.message, /^请求未发送/);
+      assert.doesNotMatch(result.message, /private-value|machines\[0\]\.(image_id|disk_type|disk_gib)/);
+      const fields = [
+        ['flavor', 'duration_seconds', 'bandwidth_mbps', 'egress_budget_gb'],
+        ['purchase_mode', 'duration_seconds', 'bandwidth_mbps', 'egress_budget_gb', 'image_id', 'disk_type', 'disk_gib'],
+        ['disk_gib', 'bandwidth_mbps', 'egress_budget_gb', 'remind_before_expiry_seconds'],
+      ];
+      fields.forEach((keys, i) => keys.forEach(key => assert.ok(result.message.includes(`rental.machines[${i}].${key}`), key)));
+    }
+    assert.equal(clients.length, 0);
+  });
+
+  test('可省略默认值、合法零及多厂商逐机覆盖，原样发送一次', async () => {
+    const { bridge, clients } = createHarness({ callTool: () => ({ isError: false, contentText: 'ok' }) });
+    const inputs = [
+      { action: 'catalog' }, { action: 'catalog', catalog_query: { limit: 0, offset: 0 } },
+      { action: 'catalog', catalog_query: { limit: 50, offset: 50 } },
+      { action: 'stock', provider: 'aliyun', stock_query: { flavor: 'cpu' } },
+      { action: 'preview', provider: 'aliyun', rental: { machines: [baseMachine] } },
+      { action: 'quote', provider: 'aliyun', rental: { machines: [
+        { ...baseMachine, disk_gib: 0, purchase_mode: 'spot', bandwidth_mbps: 300, egress_budget_gb: 10000, remind_before_expiry_seconds: 0 },
+        { ...ecsRental.machines[0], provider: 'ctyun' },
+      ] } },
+    ].map(input => ({ mode: 'ecs', ...input }));
+    const expected = structuredClone(inputs);
+    for (const input of inputs) assert.ok((await bridge.executeRemoteTool('catsco_compute', input)).ok);
+    assert.deepEqual(clients.flatMap(c => c.calls.map(call => call.args)), expected);
+  });
+});
+
+test('ECS preview / quote 取顶层整批预占，不再累加逐机金额，保留 MCP 双文本块、报价和授权说明', async () => {
+  for (const action of ['preview', 'quote']) {
+    const structured = {
+      mode: 'ecs', state: 'quoted', max_units: 9177556160, units_per_credit: 1000000,
+      machines: [{ max_units: 4588778080 }, { max_units: 4588778080 }],
+      ...(action === 'quote' ? { quote_id: 'ecs_0123456789abcdef0123456789abcdef', quote_expired: false } : {}),
+    };
+    const contentText = `只在用户明确同意该报价后确认一次。\n${JSON.stringify(structured)}`;
+    const { bridge } = createHarness({ callTool: () => ({ isError: false, contentText, structured }) });
+    const result = await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action, rental: ecsRental });
+    assert.ok(result.ok);
+    const content = String(result.content);
+    assert.match(content, /^整批最高预占 9177\.556160 积分（非实扣）。.*不改写成万\/亿.*不再乘台数或累加/);
+    assert.equal(content.slice(content.indexOf('\n') + 1), contentText);
+  }
+});
+
+test('只信安全的顶层数字，换算保留精度，过期、失败或无结构化结果不追加提示', async () => {
+  const input = { mode: 'ecs', action: 'preview', rental: ecsRental };
+  const totals = { max_units: 123, units_per_credit: 100 };
+  for (const [structured, expected] of [
+    [totals, '1.23'], [{ max_units: Number.MAX_SAFE_INTEGER, units_per_credit: 1000000 }, '9007199254.740991'],
+    [{ max_units: 1, units_per_credit: 8 }, '0.125'],
+  ] as const) {
+    const { bridge } = createHarness({ callTool: () => ({ isError: false, contentText: '', structured }) });
+    const result = await bridge.executeRemoteTool('catsco_compute', input);
+    assert.ok(result.ok && String(result.content).startsWith(`整批最高预占 ${expected} 积分`));
+    assert.ok(String(result.content).endsWith(JSON.stringify(structured)));
+  }
+  for (const structured of [undefined, { machines: [totals] }, { ...totals, quote_expired: true }, { ...totals, state: 'failed' },
+    ...[NaN, Infinity, '123', null, -1, 0.5, Number.MAX_SAFE_INTEGER + 1].map(max_units => ({ ...totals, max_units })),
+    ...[0, -1, 0.5, 7, '100', Number.MAX_SAFE_INTEGER + 1].map(units_per_credit => ({ ...totals, units_per_credit })),
+  ]) {
+    const contentText = JSON.stringify(totals);
+    const { bridge } = createHarness({ callTool: () => ({ isError: false, contentText, structured }) });
+    const result = await bridge.executeRemoteTool('catsco_compute', input);
+    assert.deepEqual(result, { ok: true, content: structured ? `${contentText}\n\n${JSON.stringify(structured)}` : contentText });
+  }
+});
+
+test('Slurm、其他工具、ECS status 和远端错误不改写', async () => {
+  const structured = { max_units: 123, units_per_credit: 100 };
+  const { bridge } = createHarness({ callTool: () => ({ isError: false, contentText: 'raw', structured }) });
+  for (const [name, mode] of [['catsco_compute', 'slurm'], ['catsco_other', 'ecs']]) {
+    assert.deepEqual(await bridge.executeRemoteTool(name, { mode, action: 'preview' }), { ok: true, content: 'raw' });
+  }
+  assert.deepEqual(await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'status' }),
+    { ok: true, content: `raw\n\n${JSON.stringify(structured)}` });
+  const failed = createHarness({ callTool: () => ({ isError: true, contentText: 'invalid_compute_rental', structured }) });
+  assert.deepEqual(await failed.bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'quote', rental: ecsRental }),
+    { ok: false, errorCode: 'invalid_compute_rental', message: mapToolErrorMessage('invalid_compute_rental') });
+  assert.equal(failed.clients.length, 1);
 });
