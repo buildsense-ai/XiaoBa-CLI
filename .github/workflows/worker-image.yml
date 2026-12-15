@@ -195,6 +195,18 @@ jobs:
           "$HOME/.local/bin/tosutil" version
           "$HOME/.local/bin/ctyun-cli" version
 
+      - name: Validate configured worker base image
+        shell: pwsh
+        timeout-minutes: 3
+        env:
+          CTYUN_AK: ${{ secrets.CTYUN_AK }}
+          CTYUN_SK: ${{ secrets.CTYUN_SK }}
+        run: |
+          ./ops/ctyun-worker-image/Assert-WorkerBaseImage.ps1 `
+            -RegionID $env:WORKER_REGION_ID `
+            -BaseImageID $env:WORKER_BASE_IMAGE_ID `
+            -BaseImageHardened:($env:WORKER_BASE_IMAGE_HARDENED -eq 'true')
+
       - name: Build CatsCo
         timeout-minutes: 8
         run: npm run build

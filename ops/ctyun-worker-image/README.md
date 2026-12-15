@@ -205,6 +205,20 @@ Installed Debian package versions are recorded in
 The resulting system image is not a TOS object. `CreateImage` writes it to the
 Tianyi Cloud private image repository for the configured region and account.
 
+### Base image preflight and rotation
+
+Before staging any objects, the workflow checks the selected region and exact
+image ID with `ims GetImageDetail --errorFree false`. `Create` rechecks before
+allocating a new builder. Stock bases must be active public Ubuntu 24.04
+x86_64 BIOS images. Explicit hardened bases may be private but must still match
+the ID and be active. No image is selected automatically.
+
+On `Image.ImageCheck.NotFound`, verify a replacement in the **same region**
+and update only the affected `release-prod` variable: `CTYUN_WORKER_BASE_IMAGE_ID`
+for `private_nat`, or that field inside `CTYUN_PUBLIC_WORKER_PROFILE_JSON` for
+`public_ip`, preserving all other fields. For lookup failures, check IMS read
+permissions and connectivity before changing the pin.
+
 ### Progress monitoring and bake speed
 
 The orchestrator emits timestamped `bake-progress` lines to the GitHub Actions
