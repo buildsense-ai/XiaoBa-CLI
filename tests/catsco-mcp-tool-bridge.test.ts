@@ -1408,6 +1408,9 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
       assert.match(prefix, /反复失败.*资源瓶颈.*不得 confirm/);
       assert.match(prefix, /剩余时间.*理论最少并发.*保守并发.*startup\.max_wait_seconds.*最迟 ready.*准备.*回传.*余量.*不代表必然失败/);
       assert.match(prefix, /库存提示不保证数量和交付/);
+      assert.match(prefix, /一句话推荐.*工期条件.*整批最高预占.*关键风险.*算力卡片.*不逐机复述.*无卡片.*短表格.*用户要求明细/);
+      assert.match(prefix, /rental_enabled=false.*平台未开放.*不能查库存、试算或下单.*兼容镜像.*region_ids.*discovery_partial=true.*未翻完页.*显存未知不猜/);
+      assert.match(prefix, /租期从 ready 起至少覆盖准备、计算和回传.*预占不是实扣.*不得正式报价.*不得 confirm/);
       assert.match(parameters.properties.catalog_query.description!, /limit.*50.*next_offset.*目录原文/);
       assert.match(parameters.properties.stock_query.description!, /顶层 provider=aliyun.*stock_query.flavor.*库存原文/);
     } else {
