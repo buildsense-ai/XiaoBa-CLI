@@ -441,9 +441,10 @@ export class CatsCoMcpToolBridge {
         '若资源不足、缺少成熟软件或安装权限、预计超期，先比较本地可行方案与云端环境，再决定是否投入长时间安装或自研。' +
         '在用户允许的范围内主动用 mode=ecs action=catalog 查规格，按需查 stock、用 preview 免费估算含准备和回传的费用；目录不代表库存，库存提示不保证数量和交付，试算不等于下单。' +
         '有截止时间时按当前剩余时间分别算理论最少并发（立即 ready）和保守并发（扣除 startup.max_wait_seconds 开通窗口），都要扣准备、回传和余量；按可并行度和整批次向上取整。' +
-        '逐方案给出最迟 ready 时刻＝截止时间减去准备、计算、回传和余量；按完整窗口会超时不代表必然失败，说明需提前多久就绪，不承诺按时。' +
+        '用截止时间减去准备、计算、回传和余量，算出最迟 ready 时刻；按完整窗口会超时不代表必然失败，不承诺按时。' +
         '试跑反复失败或剩余时间不足时及时重估，区分算法错误与资源瓶颈；加核不能修正数值错误。' +
-        '只评估时，已有可比方案就先给结论，注明预占不是实扣、未知项和切换条件，不反复探测。未经用户明确同意本次正式报价不得 confirm。\n'
+        '阿里云目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
+        '租期从 ready 起至少覆盖准备、计算和回传。只评估时，已有可比方案就不反复探测，说明预占不是实扣、未知项和切换条件。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
     return `${guidance}${raw ?? ''}\n仅 mode=ecs：按原需求展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
       '等 ready 回执后在原会话自动继续，无需再问是否开始。回执不是新的付费授权，新报价必须另获用户确认。' +
@@ -680,8 +681,11 @@ export class CatsCoMcpToolBridge {
         const text = first.contentText.trim();
         const structured = isRecord(first.structured) && Object.keys(first.structured).length > 0
           ? JSON.stringify(first.structured) : '';
-        const hint = isEcs && (args.action === 'preview' || args.action === 'quote')
+        const reserve = isEcs && (args.action === 'preview' || args.action === 'quote')
           ? ecsReserveHint(first.structured) : '';
+        const hint = reserve && args.action === 'preview'
+          ? reserve.trimEnd() + ' 若算力卡片已列出配置、租期和整批预占，正文直接说推荐哪个方案、为什么、什么条件下换方案，无需重列数据或推导；用户要明细或没有卡片时按需补充。\n'
+          : reserve;
         // computeTaskResult 的第二个文本块可能已经是同一份 JSON。
         const appendStructured = text && structured && text !== structured && !(hint && text.endsWith(`\n${structured}`));
         const content = hint + (appendStructured ? `${text}\n\n${structured}` : text || structured);

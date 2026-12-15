@@ -1401,13 +1401,16 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
     const { description, parameters } = manager.getTool('catsco_compute')!.definition;
     assert.match(description, /服务端计费规则/);
     assert.match(description, /deliver_to_chat=true/);
+    assert.doesNotMatch(description, /算力卡片|\d+\s*字|逐方案给出/);
     const prefix = description.split('服务端计费规则')[0];
     if (modes.includes('ecs')) {
       assert.match(prefix, /local_compute_resources.*小任务无需询价/);
       assert.match(prefix, /安装权限.*预计超期.*catalog.*preview/);
       assert.match(prefix, /反复失败.*资源瓶颈.*不得 confirm/);
-      assert.match(prefix, /剩余时间.*理论最少并发.*保守并发.*startup\.max_wait_seconds.*最迟 ready.*准备.*回传.*余量.*不代表必然失败/);
+      assert.match(prefix, /剩余时间.*理论最少并发.*保守并发.*startup\.max_wait_seconds.*截止时间减去准备、计算、回传和余量.*最迟 ready.*不代表必然失败/);
       assert.match(prefix, /库存提示不保证数量和交付/);
+      assert.match(prefix, /rental_enabled=false.*平台未开放.*不能查库存、试算或下单.*兼容镜像.*region_ids.*discovery_partial=true.*未翻完页.*显存未知不猜/);
+      assert.match(prefix, /租期从 ready 起至少覆盖准备、计算和回传.*预占不是实扣.*不得正式报价.*不得 confirm/);
       assert.match(parameters.properties.catalog_query.description!, /limit.*50.*next_offset.*目录原文/);
       assert.match(parameters.properties.stock_query.description!, /顶层 provider=aliyun.*stock_query.flavor.*库存原文/);
     } else {
@@ -1692,6 +1695,12 @@ test('ECS preview / quote 取顶层整批预占，不再累加逐机金额，保
     assert.ok(result.ok);
     const content = String(result.content);
     assert.match(content, /^整批最高预占 9177\.556160 积分（非实扣）。.*不改写成万\/亿.*不再乘台数或累加/);
+    assert.doesNotMatch(content, /\d+\s*字|最终答复|按方案各一句/);
+    if (action === 'preview') {
+      assert.match(content, /^整批最高预占.*若算力卡片.*配置、租期和整批预占.*推荐.*为什么.*换方案.*明细.*没有卡片.*按需补充/);
+    } else {
+      assert.doesNotMatch(content, /算力卡片|换方案/);
+    }
     assert.equal(content.slice(content.indexOf('\n') + 1), contentText);
   }
 });
