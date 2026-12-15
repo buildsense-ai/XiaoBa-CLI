@@ -1384,6 +1384,10 @@ if ($existingImage) {
     )
 }
 
+# Recheck before allocating resources, including for direct Create invocations.
+& "$PSScriptRoot/Assert-WorkerBaseImage.ps1" -RegionID $RegionID -BaseImageID $BaseImageID `
+    -BaseImageHardened:$BaseImageHardened -ApiTimeoutSeconds $ApiTimeoutSeconds
+
 $script:TemporaryRoot = Join-Path ([IO.Path]::GetTempPath()) "catsco-image-$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $script:TemporaryRoot | Out-Null
 $privateKey = Join-Path $script:TemporaryRoot "builder-rsa"

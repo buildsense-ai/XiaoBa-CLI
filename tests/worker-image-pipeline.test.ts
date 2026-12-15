@@ -914,6 +914,57 @@ if ($failure -notmatch 'permission denied') {
     );
   });
 
+  test("base image preflight uses the selected profile before staging", () => {
+    const check = workflow.indexOf("./ops/ctyun-worker-image/Assert-WorkerBaseImage.ps1");
+    const stage = workflow.indexOf("- name: Stage private artifact");
+    assert.ok(check > workflow.indexOf("- name: Select worker deployment profile") && check < stage);
+    const args = workflow.slice(check, workflow.indexOf("- name:", check));
+    assert.match(args, /-RegionID \$env:WORKER_REGION_ID/);
+    assert.match(args, /-BaseImageID \$env:WORKER_BASE_IMAGE_ID/);
+    assert.match(args, /-BaseImageHardened:\(\$env:WORKER_BASE_IMAGE_HARDENED -eq 'true'\)/);
+  });
+
+  test("base image preflight checks the exact regional pin and fails closed", { skip: !hasPowerShell }, () => {
+    const stock = {
+      imageID: "stock", imageStatus: "active", imageVisibility: "public", imageVisibilityCode: 1,
+      architecture: "x86_64", bootMode: "bios", osDistro: "Ubuntu", osVersion: "24.04",
+    };
+    const detail = (...images: object[]) => ({ statusCode: 800, returnObj: { images } });
+    const check = (response: unknown, expected: RegExp | null, hardened = false, exit = 0) => {
+      const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", `
+        Set-StrictMode -Version Latest
+        function timeout {
+          if (($args -join ' ') -ne '--signal=TERM --kill-after=15s 90s ctyun-cli ims GetImageDetail --regionID test-region --imageID stock --errorFree false --output json') { exit 42 }
+          $global:LASTEXITCODE = ${exit}
+          $env:FAKE_DETAIL
+        }
+        & ./ops/ctyun-worker-image/Assert-WorkerBaseImage.ps1 -RegionID test-region -BaseImageID stock -BaseImageHardened:$${hardened}
+      `], {
+        cwd: root, encoding: "utf8",
+        env: { ...process.env, FAKE_DETAIL: typeof response === "string" ? response : JSON.stringify(response) },
+      });
+      const output = result.stdout + result.stderr;
+      assert.doesNotMatch(output, /sensitive-fixture/);
+      assert.equal(result.status, expected ? 1 : 0, output);
+      if (expected) assert.match(output, expected);
+    };
+    check(detail(stock), null);
+    const privateBase = { imageID: "stock", imageStatus: "active", imageVisibility: "private" };
+    check(detail(privateBase), null, true);
+    check(detail({ ...privateBase, imageStatus: "error" }), /be active/, true);
+    check(detail({ ...stock, imageID: "other" }), /requested ID/);
+    check(detail({ ...stock, regionID: "elsewhere" }), /requested ID/);
+    check(detail(), /exactly one/);
+    check(detail(stock, stock), /exactly one/);
+    for (const mismatch of [{ imageVisibility: "private" }, { imageVisibilityCode: 0 },
+      { osDistro: "Debian" }, { osVersion: "22.04" }, { architecture: "arm64" }, { bootMode: "uefi" }]) {
+      check(detail({ ...stock, ...mismatch }), /public Ubuntu/);
+    }
+    check({ statusCode: 900, errorCode: "Forbidden", message: "sensitive-fixture" }, /rejected/);
+    check("sensitive-fixture", /failed/);
+    check("sensitive-fixture", /failed/, false, 124);
+  });
+
   test("PowerShell image orchestrator parses successfully", { skip: !hasPowerShell }, () => {
     const escapedPath = imageOrchestratorPath.replaceAll("'", "''");
     execFileSync(
@@ -1069,6 +1120,15 @@ if (operation === "ims ListImage") {
         ? [{ imageID: "image-1" }]
         : [],
   };
+} else if (operation === "ims GetImageDetail" && value("--imageID") === "base-image-test") {
+  if (process.env.FAKE_CTYUN_SCENARIO === "retired-base") {
+    process.stdout.write(JSON.stringify({ statusCode: 900, errorCode: "Image.ImageCheck.NotFound", message: "sensitive-fixture" }));
+    process.exit(0);
+  }
+  returnObj = { images: [{
+    imageID: "base-image-test", imageStatus: "active", imageVisibility: "public", imageVisibilityCode: 1,
+    architecture: "x86_64", bootMode: "bios", osDistro: "Ubuntu", osVersion: "24.04",
+  }] };
 } else if (operation === "ims GetImageDetail") {
   returnObj = {
     images: state.imageExists
@@ -1290,6 +1350,15 @@ process.exit(result.status ?? 1);
           },
         );
 
+      for (const flags of [[], ["-PublicIP"]]) {
+        fs.writeFileSync(logPath, "");
+        const retired = runBake("998", "catsco-worker-test-998", "retired-base", flags);
+        assert.notEqual(retired.status, 0);
+        assert.match(retired.stderr, /Image\.ImageCheck\.NotFound/);
+        assert.doesNotMatch(retired.stdout + retired.stderr, /sensitive-fixture/);
+        assert.equal(fs.readFileSync(logPath, "utf8"), "ims ListImage\nims GetImageDetail\n");
+      }
+      fs.writeFileSync(logPath, "");
       const result = runBake("999", "catsco-worker-test-999");
 
       assert.notEqual(
