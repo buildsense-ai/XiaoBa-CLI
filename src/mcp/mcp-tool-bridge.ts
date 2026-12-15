@@ -445,7 +445,7 @@ export class CatsCoMcpToolBridge {
         '阿里云目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
         '租期从 ready 起至少覆盖准备、计算和回传。只评估时有可比的 preview 即止，预占不是实扣。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
-    return `${guidance}${raw ?? ''}\n仅 mode=ecs：按原需求展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
+    return `${guidance}${raw ?? ''}\n仅 mode=ecs：正式报价时展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
       '等 ready 回执后在原会话自动继续，无需再问是否开始。回执不是新的付费授权，新报价必须另获用户确认。' +
       '用原 quote_id、action=exec 自行检查并安装环境。长任务用 background=true，传 command、timeout_seconds 和由你生成的必填 job_id（1-48 位字母数字或 _-，同一作业重试复用幂等键），不传 stdin_base64。' +
       '默认收集 $CATS_OUTPUT_DIR；exec 或 collect 可指定 result_files、result_dirs（绝对路径数组）。' +
@@ -466,8 +466,13 @@ export class CatsCoMcpToolBridge {
           // 与 validateEcsEstimate 的逐机校验一致，不给旧版或精简 schema 增造字段。
           const required = ['flavor', 'duration_seconds', 'bandwidth_mbps', 'egress_budget_gb'];
           const item = machines.items;
-          if (item?.type === 'object' && required.every(key => item.properties?.[key])) {
-            machines.items = { ...item, required };
+          if (machines.type === 'array' && item?.type === 'object' && required.every(key => item.properties?.[key])) {
+            // sanitizeParameter 不透传嵌套 required；只在这里恢复服务端声明过的逐机约束。
+            const rawRequired: unknown = isRecord(info.inputSchema)
+              ? info.inputSchema.properties?.rental?.properties?.machines?.items?.required : undefined;
+            const declared = Array.isArray(rawRequired) ? rawRequired.filter((key): key is string =>
+              typeof key === 'string' && Object.prototype.hasOwnProperty.call(item.properties, key)) : [];
+            machines.items = { ...item, required: [...new Set([...required, ...declared])] };
           }
           rental.description = 'preview / quote：rental.machines 是非空数组，单机也用数组。provider 逐机优先或与 mode 同级，不放在 rental 下。' +
             '每台必填 flavor、duration_seconds（从 ready 起至少 60 秒）、bandwidth_mbps（1–300）、egress_budget_gb（1–10000）；按目录选 image_id、disk_type、disk_gib（天翼云必填）。' + (rental.description ?? '');
@@ -970,7 +975,7 @@ function ecsReserveHint(result: unknown, args: Record<string, unknown>): string 
   const count = isRecord(args.rental) && Array.isArray(args.rental.machines) ? args.rental.machines.length : 0;
   const batch = count > 1 ? `本次 ${count} 台合计为一个方案；若是互斥备选，请按方案分别重新 preview。` : '';
   return reserve + batch + '免费试算未下单。每机小时价不是预占上限，租期不是预计工期。' +
-    '若算力卡片已列配置、租期和整批预占，正文简述推荐哪个方案、为什么、待确认项和换方案条件，不重列数据或推导；用户要明细或没有卡片时按需补充。\n';
+    '聊天中算力卡片展示试算数据，正文只说取舍与下一步，不复述整表；缺规模或单份实测就说明无法估时。用户要明细或无卡片时按需补充。\n';
 }
 
 function toArgsRecord(args: unknown): Record<string, unknown> {

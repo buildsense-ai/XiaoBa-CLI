@@ -1441,6 +1441,22 @@ test('ECS 只对完整逐机 schema 标明通用必填项，保留平台参数�
   }
 });
 
+test('ECS 合并平台额外逐机必填项，过滤重复、未声明和非法项，不改原 schema', async () => {
+  const properties = { flavor: { type: 'string' }, duration_seconds: { type: 'integer' }, bandwidth_mbps: { type: 'integer' },
+    egress_budget_gb: { type: 'integer' }, image_id: { type: 'string' }, disk_type: { type: 'string' } };
+  const required = ['image_id', 'flavor', 'image_id', 'unknown', 'toString', null, 5];
+  const machines = { type: 'array', items: { type: 'object', properties, required } };
+  const original = structuredClone(machines);
+  const { bridge, manager } = createHarness({ listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: {
+    mode: { type: 'string', enum: ['slurm', 'ecs'] }, rental: { type: 'object', properties: { machines } },
+  } } }] });
+  await bridge.refresh();
+  const definition = manager.getTool('catsco_compute')!.definition;
+  assert.deepStrictEqual(definition.parameters.properties.rental.properties!.machines.items?.required,
+    [...Object.keys(baseMachine), 'image_id']);
+  assert.deepStrictEqual(machines, original);
+});
+
 test('同轮本机采样和各 ECS 方案独立返回原调用 ID；混配只发送一批，提示不拆单', async () => {
   const { bridge, manager, clients } = createHarness({
     listTools: () => [{ name: 'catsco_compute', inputSchema: { properties: { mode: { type: 'string', enum: ['ecs'] } } } }],
@@ -1451,7 +1467,7 @@ test('同轮本机采样和各 ECS 方案独立返回原调用 ID；混配只发
   const execute = (id: string, name: string, args: object) => manager.executeTool({
     id, type: 'function', function: { name, arguments: JSON.stringify(args) },
   }, [], { sessionId: 'evaluation' });
-  const local = await execute('local', 'local_compute_resources', {});
+  const local = await execute('local', 'local_compute_resources', { command: '{}' });
   assert.ok(local.ok && local.tool_call_id === 'local');
   assert.equal(JSON.parse(String(local.content)).scope, 'agent_runtime');
   const gpu = { ...baseMachine, provider: 'aliyun', flavor: 'gpu' };
@@ -1462,7 +1478,7 @@ test('同轮本机采样和各 ECS 方案独立返回原调用 ID；混配只发
     const result = await execute(id, 'catsco_compute', plan);
     assert.ok(result.ok && result.tool_call_id === id);
     const text = String(result.content);
-    assert.match(text, /^整批最高预占 1\.25 积分（非实扣）。.*每机小时价不是预占上限.*租期不是预计工期.*待确认/);
+    assert.match(text, /^整批最高预占 1\.25 积分（非实扣）。.*每机小时价不是预占上限.*租期不是预计工期.*缺规模或单份实测.*无法估时/);
     assert.match(text, /每机小时价 99 积分/);
     if (plan.rental.machines.length > 1) assert.match(text, /2 台合计为一个方案.*若是互斥备选.*分别重新 preview/);
     else assert.doesNotMatch(text, /重新 preview/);
@@ -1746,7 +1762,7 @@ test('ECS preview / quote 取顶层整批预占，不再累加逐机金额，保
     assert.match(content, /^整批最高预占 9177\.556160 积分（非实扣）。.*不改写成万\/亿.*不再乘台数或累加/);
     assert.doesNotMatch(content, /\d+\s*字|最终答复|按方案各一句/);
     if (action === 'preview') {
-      assert.match(content, /^整批最高预占.*若算力卡片.*配置、租期和整批预占.*推荐.*为什么.*换方案.*明细.*没有卡片.*按需补充/);
+      assert.match(content, /^整批最高预占.*聊天中算力卡片展示试算数据.*取舍与下一步.*不复述整表.*明细.*无卡片.*按需补充/);
     } else {
       assert.doesNotMatch(content, /算力卡片|换方案/);
     }

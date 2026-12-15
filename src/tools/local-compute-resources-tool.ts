@@ -50,6 +50,13 @@ async function readNvidiaGpus(): Promise<NvidiaGpu[] | null> {
   return null;
 }
 
+function isEmptyResourceRequest(args: unknown): boolean {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false;
+  const keys = Object.keys(args);
+  // 有些模型将空参数包装成 {"command":"{}"}。只匹配此字面量，不解析或执行。
+  return keys.length === 0 || (keys.length === 1 && keys[0] === 'command' && 'command' in args && args.command === '{}');
+}
+
 export class LocalComputeResourcesTool implements Tool {
   readonly definition: ToolDefinition = {
     name: 'local_compute_resources',
@@ -58,7 +65,7 @@ export class LocalComputeResourcesTool implements Tool {
   };
 
   async execute(args: unknown): Promise<ToolExecutionResult> {
-    if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length) {
+    if (!isEmptyResourceRequest(args)) {
       return { ok: false, errorCode: 'INVALID_TOOL_ARGUMENTS', message: '此工具参数为 {}。' };
     }
     if (isMachineResourcesDisabled()) {
