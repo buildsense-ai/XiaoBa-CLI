@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import type { McpBridgeClient } from '../mcp/mcp-tool-bridge';
 import type { ChannelCallbacks, ToolExecutionResult } from '../types/tool';
 import { ecsZipSize, packEcsArtifact } from './ecs-artifact-zip';
-import { catsUploadRejection } from './upload';
+import { catsUploadRejection, CHAT_ATTACHMENT_MAX, DELIVERY_MAX, downloadMessage } from './upload';
 
 interface EcsReceiptTurn {
   quoteId: string;
@@ -71,6 +71,7 @@ function isStorageFull(error: unknown): boolean {
 }
 
 const failureMessages = {
+  ecs_link_failed: '未取得可用的私有 ZOS 下载链接，请检查服务端和会话权限，未发送大附件。',
   ecs_receipt_scope: '仅可在对应 ECS 作业的有效回执中交付附件。',
   ecs_delivery_cancelled: '原会话回合已失效，已停止交付附件。',
   ecs_artifact_read_failed: '无法完整读取产物，未发送附件。请用 list_artifacts 核对本作业已保存的文件。',
@@ -110,9 +111,22 @@ export async function deliverEcsArtifact(client: McpBridgeClient, args: Record<s
         const reply = await client.callTool('catsco_compute', {
           mode: 'ecs', action: 'get_artifact', quote_id: turn.quoteId, job_id: turn.jobId,
           artifact_id: args.artifact_id, offset_bytes: offset, max_bytes: limit,
+          ...(offset === 0 ? { chat_link_topic: turn.topic } : {}),
         });
         if (!isCurrent()) return cancelled;
         const data = reply.structured as Record<string, unknown> | undefined;
+        if (offset === 0 && !reply.isError && data?.artifact_id === args.artifact_id
+          && typeof data.size === 'number' && data.size > CHAT_ATTACHMENT_MAX) {
+          if (!Number.isSafeInteger(data.size) || data.size > DELIVERY_MAX || typeof data.name !== 'string'
+            || typeof data.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.sha256)
+            || data.content_base64 !== undefined || !turn.channel.sendDownloadLink) return fail('ecs_link_failed');
+          let text: string;
+          try { text = downloadMessage(data.chat_link); } catch { return fail('ecs_link_failed'); }
+          if (!isCurrent()) return cancelled;
+          try { await turn.channel.sendDownloadLink(turn.topic, text); } catch { return fail('ecs_chat_send_failed'); }
+          return { ok: true, content: JSON.stringify({ delivered: true, delivery: 'chat_link', name: data.name,
+            size: data.size, sha256: data.sha256 }) };
+        }
         if (reply.isError || !data || data.artifact_id !== args.artifact_id || data.offset_bytes !== offset
           || typeof data.content_base64 !== 'string' || data.content_base64.length > 4 * Math.ceil(limit / 3)) return readFailed;
         if (offset === 0) {

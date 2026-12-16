@@ -95,3 +95,52 @@ test('large file uploads stop on an early success, bad progress, changed session
     assert.equal(requests, scenario.replies.length);
   }
 });
+
+test('local send_file publishes one text link in the original topic only above 2 GiB', async t => {
+  const { MessageSender } = await import('../src/catscompany/message-sender');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cats-delivery-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.csv');
+  fs.writeFileSync(file, '');
+  const topic = 'p2p_38_57';
+  const link = 'https://app.example/api/chat-download/' + 'a'.repeat(64);
+  const bot = new CatsClient({ serverUrl: 'wss://platform.example', httpBaseUrl: 'https://platform.example', apiKey: 'synthetic' });
+  const sender = new MessageSender(bot);
+  const sent: any[] = [];
+  t.mock.method(sender as any, 'send', async (...args: any[]) => { sent.push(args); return { seq_id: 1 }; });
+  t.mock.method(Logger, 'info', () => {});
+  t.mock.method(Logger, 'error', () => {});
+  let size = 0;
+  let calls = 0;
+  let unavailable = false;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const large = size > 2 ** 31;
+    assert.equal(url, large ? 'https://platform.example/api/chat-files' : 'https://platform.example/api/upload?type=file&raw=1');
+    const headers = new Headers(init.headers);
+    assert.equal(headers.get('x-catsco-topic'), large ? topic : null);
+    assert.equal(headers.get('authorization'), 'ApiKey synthetic');
+    const start = calls++ * 256 * 1024 ** 2;
+    if (unavailable) return new Response(null, { status: 503 });
+    let next = start;
+    for await (const bytes of init.body as any) next += bytes.length;
+    if (next < size) return Response.json({ upload_id: 'b'.repeat(32), next_offset_bytes: next }, { status: 202 });
+    return Response.json({ name: 'result.csv', size, type: large ? 'chat_link' : 'file', url: large ? link : '/uploads/files/ordinary.csv' });
+  });
+  for (size of [2 ** 31, 2 ** 31 + 1]) {
+    fs.truncateSync(file, size);
+    calls = 0;
+    const result = await sender.sendFile(topic, file, 'result.csv', { replyTo: 42 });
+    assert.equal(sent.length, 1);
+    const [target, type, content, , options] = sent.pop();
+    assert.equal(target, topic);
+    assert.equal(options.replyTo, 42);
+    assert.equal(type, size === 2 ** 31 ? 'file' : 'text');
+    if (type === 'text') { assert.ok(content.endsWith(link)); assert.equal(result.url, undefined); }
+  }
+  unavailable = true;
+  await assert.rejects(sender.sendFile(topic, file, 'result.csv'), /503/);
+  await assert.rejects(bot.uploadFile(file), /原会话/);
+  fs.truncateSync(file, 16 * 1024 ** 3 + 1);
+  await assert.rejects(sender.sendFile(topic, file, 'result.csv'), /16 GiB/);
+  assert.equal(sent.length, 0);
+});

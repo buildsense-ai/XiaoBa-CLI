@@ -2094,6 +2094,12 @@ export class CatsCompanyBot {
           throw err;
         }
       },
+      sendDownloadLink: async (target: string, text: string) => {
+        if (target !== topic) throw new Error('原会话不匹配');
+        const replyTo = this.replyOptionsFor(opts?.sessionKey)?.replyTo;
+        await this.sender.sendText(topic, text, replyTo ? { replyTo } : undefined);
+        _hasOutbound = true;
+      },
       sendFile: async (_targetTopic: string, filePath: string, fileName: string) => {
         try {
           // 附件也要指回触发本次回复的那条 prompt：它是独立的一条消息，

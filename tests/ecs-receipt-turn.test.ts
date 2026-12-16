@@ -147,15 +147,15 @@ test('ZIP supports empty files, image type rejection and standard CRC-32', async
   }
 });
 
-test('ECS continues a 3 GiB artifact in bounded chunks and stops on bad metadata or insufficient disk', async () => {
-  const size = 3 * 1024 ** 3;
+test('ECS keeps 2 GiB as an attachment and rejects oversized unsigned results', async () => {
+  const size = 2 * 1024 ** 3;
   const first = Buffer.alloc(1024 ** 2);
   const interrupted = await deliver(first, { change: offset => ({ size, next_offset_bytes: offset ? 1 : first.length }) });
   assert.deepEqual(interrupted.offsets, [0, first.length]);
   assert.equal(interrupted.error, 'ecs_artifact_read_failed');
   assert.deepEqual(interrupted.attempts, []);
   const noSpace = await deliver(first, { change: () => ({ size: Number.MAX_SAFE_INTEGER }) });
-  assert.equal(noSpace.error, 'ecs_staging_full');
+  assert.equal(noSpace.error, 'ecs_link_failed');
   assert.deepEqual(noSpace.attempts, []);
 });
 
@@ -171,10 +171,10 @@ test('ZIP64 starts at the reserved directory offset, including UTF-8 filename by
 });
 
 // Opt in for the real disk and loopback transfer; the default suite only needs two chunks.
-for (const zip64 of [false, true]) test(`ECS streams ${zip64 ? 'a ZIP64 fallback above 4 GiB' : 'a 3 GiB artifact'} on loopback`, {
+for (const zip64 of [false, true]) test(`ECS streams ${zip64 ? 'a ZIP fallback below 2 GiB' : 'a 2 GiB artifact'} on loopback`, {
   skip: process.env.XIAOBA_TEST_LARGE_UPLOAD !== '1',
 }, async t => {
-  const originalSize = zip64 ? 2 ** 32 + 1024 ** 2 : 3 * 1024 ** 3;
+  const originalSize = zip64 ? 257 * 1024 ** 2 : 2 * 1024 ** 3;
   const block = Buffer.alloc(1024 ** 2, 42);
   const content_base64 = block.toString('base64');
   const hash = createHash('sha256');
@@ -339,4 +339,40 @@ test('ECS reports packaging errors without leaking paths or sending another atta
   } });
   assert.equal(error, 'ecs_zip_failed');
   assert.equal(attempts.length, 1);
+});
+
+const ticketURL = 'https://app.example/api/chat-download/' + 'a'.repeat(64);
+
+test('ECS > 2 GiB obtains a topic-bound ticket and sends one durable link without reading bytes', async () => {
+  for (const size of [2 ** 31 + 1, 3 * 1024 ** 3, 16 * 1024 ** 3]) {
+    const messages: string[] = [];
+    let calls = 0;
+    const client = { callTool: async (_: string, request: Record<string, unknown>) => {
+      calls++;
+      assert.equal(request.chat_link_topic, binding.topic);
+      assert.equal(request.offset_bytes, 0);
+      return { structured: { artifact_id: 'f', name: 'result.bin', size, sha256: 'a'.repeat(64), chat_link: ticketURL } };
+    } } as unknown as McpBridgeClient;
+    const channel = { ...binding.channel, sendFile: async () => assert.fail('large attachment'),
+      sendDownloadLink: async (topic: string, text: string) => { assert.equal(topic, binding.topic); messages.push(text); } };
+    const result = await withEcsReceipt({ ...binding, channel }, () => deliverEcsArtifact(client, { ...args, chat_link_topic: 'foreign' }));
+    assert.equal(result.ok, true);
+    assert.equal(calls, 1);
+    assert.equal(messages.length, 1);
+    assert.ok(messages[0].endsWith(ticketURL));
+    assert.ok(!JSON.stringify(result).includes(ticketURL));
+  }
+});
+
+test('ECS link errors never fall back to uploading the object or publishing a storage signature', async () => {
+  for (const chat_link of [undefined, 'https://example.test/file?X-Amz-Signature=secret', ticketURL]) {
+    let sends = 0;
+    const client = { callTool: async () => ({ structured: { artifact_id: 'f', name: 'result.bin', size: 2 ** 31 + 1,
+      sha256: 'a'.repeat(64), chat_link } }) } as unknown as McpBridgeClient;
+    const channel = { ...binding.channel, sendFile: async () => assert.fail('large attachment'),
+      sendDownloadLink: async () => { sends++; throw Error('unconfirmed'); } };
+    const result = await withEcsReceipt({ ...binding, channel }, () => deliverEcsArtifact(client, args));
+    assert.equal(result.ok, false);
+    assert.equal(sends, chat_link === ticketURL ? 1 : 0);
+  }
 });

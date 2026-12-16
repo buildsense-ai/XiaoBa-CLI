@@ -216,6 +216,8 @@ export interface ChannelCallbacks {
   chatId: string;
   /** 发送文本消息 */
   reply: (chatId: string, text: string) => Promise<void>;
+  /** One durable delivery message without a turn-progress marker. */
+  sendDownloadLink?: (topic: string, text: string) => Promise<void>;
   /** Capture a same-conversation follow-up route now; never attach a later turn's identity. */
   createFollowUp?: () => (text: string) => Promise<void>;
   /** 发送文件（支持返回附件下载元数据，向后兼容 void 返回） */
