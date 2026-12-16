@@ -1,4 +1,5 @@
 import { CatsClient, CatsSendError } from './client';
+import { CHAT_ATTACHMENT_MAX, downloadMessage } from './upload';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Logger } from '../utils/logger';
@@ -506,7 +507,14 @@ export class MessageSender {
       const fileSize = fs.statSync(filePath).size;
       Logger.info(`开始上传文件: ${fileName} (${fileSize} bytes, type: ${uploadType})`);
 
-      const uploadResult = await this.bot.uploadFile(filePath, uploadType);
+      const uploadResult = await this.bot.uploadFile(filePath, uploadType, topic);
+      if (fileSize > CHAT_ATTACHMENT_MAX || uploadResult.size > CHAT_ATTACHMENT_MAX || uploadResult.delivery === 'chat_link') {
+        if (uploadResult.delivery !== 'chat_link' || uploadResult.size !== fileSize || fileSize <= CHAT_ATTACHMENT_MAX) {
+          throw new Error('大文件交付方式或文件大小不匹配，未发送');
+        }
+        await this.send(topic, 'text', downloadMessage(uploadResult.url), undefined, options);
+        return { name: uploadResult.name, size: fileSize };
+      }
       Logger.info('文件上传成功');
 
       await this.send(topic, uploadType, {

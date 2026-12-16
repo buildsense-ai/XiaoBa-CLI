@@ -1309,11 +1309,12 @@ export class CatsClient extends EventEmitter {
     Logger.info('[CatsCompany] 等待好友请求通知...');
   }
 
-  async uploadFile(filePath: string, type: 'image' | 'file' = 'file'): Promise<UploadResult> {
+  async uploadFile(filePath: string, type: 'image' | 'file' = 'file', chatTopic?: string): Promise<UploadResult> {
     return uploadCatsLocalFile({
       httpBaseUrl: this.httpBaseUrl(),
       filePath,
       type,
+      chatTopic,
       authHeader: this.config.connectorToken
         ? `DeviceConnector ${this.config.connectorToken}`
         : `ApiKey ${this.config.apiKey || ''}`,

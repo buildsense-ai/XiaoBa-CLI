@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import { ecsReceiptSendFileBlock } from '../catscompany/ecs-receipt-turn';
-import { catsUploadRejection } from '../catscompany/upload';
+import { catsUploadRejection, CHAT_ATTACHMENT_MAX } from '../catscompany/upload';
 import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
 import { Logger } from '../utils/logger';
 import { resolveToolPath } from '../utils/tool-path-resolver';
@@ -15,7 +15,7 @@ export class SendFileTool implements Tool {
       '向当前聊天会话发送一个已存在的本地文件。',
       'file_path 接受绝对路径或相对当前目录的路径。CatsCo 附件请优先使用消息中显示的本地缓存路径。',
       'catsco_attachment:<id> 仅用于兼容当前轮旧附件引用；后续转发应使用历史消息里的本地缓存路径。',
-      '只发送文件本身；如果只是回复文字，请用普通 assistant 回复或 send_text。',
+      '大于 2 GiB 的文件自动向原会话发送一条下载链接，不要自行构造或重复发送链接。',
     ].join('\n'),
     transcriptMode: 'outbound_file',
     parameters: {
@@ -188,7 +188,9 @@ export class SendFileTool implements Tool {
       const sent = await channel!.sendFile(target.chatId, absolutePath, file_name);
       Logger.info(`[send_file] 已发送: ${file_name} (${absolutePath})`);
       const lines = [
-        'File sent to current chat.',
+        sent && typeof sent.size === 'number' && sent.size > CHAT_ATTACHMENT_MAX
+          ? 'Download link sent to current chat. Do not post another link.'
+          : 'File sent to current chat.',
         `Path: ${displayPath}`,
         `Name: ${file_name}`,
       ];
