@@ -405,12 +405,23 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       (session as any).updateCurrentDirectory(sub614);
       assert.strictEqual((session as any).currentDirectory, sub614);
 
+      // Deleted in-scope subdirectory resets cleanly back to work/users/614 on next turn
+      fs.rmSync(sub614, { recursive: true, force: true });
+      (session as any).syncIsolatedWorkspaceForTurn(scope614);
+      assert.strictEqual((session as any).currentDirectory, expected614);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected614);
+
       // Switching speaker to User 100 moves cwd to work/users/100
       const scope100 = makeScope({ actorUserId: '100', sessionKey });
       (session as any).syncIsolatedWorkspaceForTurn(scope100);
       const expected100 = path.join(path.resolve(testRoot), 'work', 'users', '100');
       assert.strictEqual((session as any).currentDirectory, expected100);
       assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected100);
+
+      // Missing executionScope on legacy cc_ session clears active isolation & resets cwd off user 100
+      (session as any).syncIsolatedWorkspaceForTurn(undefined);
+      assert.strictEqual((session as any).activeIsolatedWorkspace, null);
+      assert.strictEqual((session as any).currentDirectory, path.resolve(testRoot));
     } finally {
       store.deleteRuntimeState(sessionKey);
       store.deleteSession(sessionKey);

@@ -545,7 +545,9 @@ export class AgentSession {
   }
 
   private syncIsolatedWorkspaceForTurn(executionScope?: ExecutionScope): void {
-    const surface = this.sessionType || this.extractSessionType(this.key);
+    const surface = this.sessionRoute?.source
+      || this.sessionType
+      || (this.key.startsWith('cc_') ? 'catscompany' : this.extractSessionType(this.key));
     const resolution = resolveIsolatedWorkspaceScope(
       this.defaultDirectory,
       executionScope,
@@ -564,7 +566,8 @@ export class AgentSession {
     }
     ensureIsolatedWorkspaceDirs(resolution.scope);
     this.activeIsolatedWorkspace = resolution.scope;
-    if (!isDirectoryAllowedForIsolatedCwd(this.currentDirectory, resolution.scope)) {
+    if (!this.isExistingDirectory(this.currentDirectory)
+      || !isDirectoryAllowedForIsolatedCwd(this.currentDirectory, resolution.scope)) {
       this.currentDirectory = resolution.scope.workDir;
       this.lifecycleManager.saveCurrentDirectory(resolution.scope.workDir);
     }
@@ -1319,6 +1322,7 @@ export class AgentSession {
         }
 
         failurePhase = 'session_init';
+        this.syncIsolatedWorkspaceForTurn(executionScope);
         await this.init({
           callbacks,
           signal: this.activeAbortController.signal,
@@ -1329,7 +1333,6 @@ export class AgentSession {
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         failurePhase = 'agent_turn';
-        this.syncIsolatedWorkspaceForTurn(executionScope);
         let finishDeferredActivityTurn: ((outcome: 'completed' | 'cancelled' | 'failed') => void) | undefined;
         try {
           const result = await this.turnController.run({
