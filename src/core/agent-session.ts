@@ -551,7 +551,7 @@ export class AgentSession {
     const target = this.activeIsolatedWorkspaceResolution.active
       ? (this.activeIsolatedWorkspaceResolution.ok
         ? this.activeIsolatedWorkspaceResolution.scope.workDir
-        : ensureIsolatedUnavailableDir(this.defaultDirectory))
+        : ensureIsolatedUnavailableDir(this.defaultDirectory, this.key))
       : this.defaultDirectory;
     this.currentDirectory = target;
     if (!this.activeIsolatedWorkspaceResolution.active || this.activeIsolatedWorkspaceResolution.ok) {
@@ -576,7 +576,7 @@ export class AgentSession {
     }
     if (!resolution.ok) {
       // Fail-closed: never fall back to the shared workspace root or keep a previous user's directory.
-      this.currentDirectory = ensureIsolatedUnavailableDir(this.defaultDirectory);
+      this.currentDirectory = ensureIsolatedUnavailableDir(this.defaultDirectory, this.key);
       return;
     }
     ensureIsolatedWorkspaceDirs(resolution.scope);

@@ -424,15 +424,19 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       assert.strictEqual((session as any).currentDirectory, expected100);
       assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected100);
 
-      // Missing executionScope on legacy cc_ session enters fail-closed quarantine dir (NOT shared testRoot)
+      // Missing executionScope on legacy cc_ session enters per-session fail-closed quarantine dir (NOT shared testRoot)
       // and keeps updateCurrentDirectory blocked so cwd cannot escape back to the shared root.
       (session as any).syncIsolatedWorkspaceForTurn(undefined);
-      const unavailableDir = getIsolatedUnavailableDir(testRoot);
+      const unavailableDir = getIsolatedUnavailableDir(testRoot, sessionKey);
       assert.strictEqual((session as any).activeIsolatedWorkspaceResolution.active, true);
       assert.strictEqual((session as any).activeIsolatedWorkspaceResolution.ok, false);
       assert.strictEqual((session as any).currentDirectory, unavailableDir);
       assert.notStrictEqual((session as any).currentDirectory, path.resolve(testRoot));
       assert.strictEqual(fs.existsSync(unavailableDir), true);
+
+      // Distinct fail-closed sessions must not share the same quarantine directory.
+      const otherSessionUnavailableDir = getIsolatedUnavailableDir(testRoot, `${sessionKey}_other`);
+      assert.notStrictEqual(unavailableDir, otherSessionUnavailableDir);
 
       (session as any).updateCurrentDirectory(legacyReimbursement);
       (session as any).updateCurrentDirectory(testRoot);
@@ -507,7 +511,20 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       workspaceRoot: testRoot,
       currentDirectory: path.join(path.resolve(testRoot), 'work', 'users', '614'),
     });
-    assert.strictEqual(failClosedSnapshot?.executionTargets[0]?.cwd, getIsolatedUnavailableDir(testRoot));
+    assert.strictEqual(
+      failClosedSnapshot?.executionTargets[0]?.cwd,
+      getIsolatedUnavailableDir(testRoot, untrustedScope.sessionKey),
+    );
+    const otherFailClosedSnapshot = buildRuntimeContextSnapshot({
+      sessionKey: 'cc_group_grp_other',
+      sessionType: 'catscompany',
+      executionScope: makeScope({ sessionKey: 'cc_group_grp_other', actorUserId: '100', identityTrust: 'legacy_context', isTrusted: false }),
+      workspaceRoot: testRoot,
+    });
+    assert.notStrictEqual(
+      failClosedSnapshot?.executionTargets[0]?.cwd,
+      otherFailClosedSnapshot?.executionTargets[0]?.cwd,
+    );
   });
 
   test('ConversationRunner mid-turn runtime context refresh preserves workspaceRoot instead of process.cwd()', () => {

@@ -269,7 +269,7 @@ export function buildRuntimeContextSnapshot(params: BuildRuntimeContextParams): 
   const agentCwd = isolatedResolution.active
     ? (isolatedResolution.ok
       ? (params.currentDirectory || isolatedResolution.scope.workDir)
-      : getIsolatedUnavailableDir(baseRoot))
+      : getIsolatedUnavailableDir(baseRoot, params.executionScope?.sessionKey || params.sessionKey))
     : (params.currentDirectory || process.cwd());
 
   return {

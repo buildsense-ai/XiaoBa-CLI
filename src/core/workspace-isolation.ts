@@ -45,12 +45,13 @@ export function sanitizeWorkspaceScopeSegment(raw: string | undefined): string |
   return cleaned ? `${cleaned}-${hash}` : `id-${hash}`;
 }
 
-export function getIsolatedUnavailableDir(baseRoot: string): string {
-  return path.join(path.resolve(baseRoot || process.cwd()), 'tmp', 'isolated-unavailable');
+export function getIsolatedUnavailableDir(baseRoot: string, sessionKey?: string): string {
+  const segment = sanitizeWorkspaceScopeSegment(sessionKey) || 'unknown';
+  return path.join(path.resolve(baseRoot || process.cwd()), 'tmp', 'isolated-unavailable', segment);
 }
 
-export function ensureIsolatedUnavailableDir(baseRoot: string): string {
-  const dir = getIsolatedUnavailableDir(baseRoot);
+export function ensureIsolatedUnavailableDir(baseRoot: string, sessionKey?: string): string {
+  const dir = getIsolatedUnavailableDir(baseRoot, sessionKey);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
