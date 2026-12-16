@@ -2,6 +2,9 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { ecsZipSize } from '../src/catscompany/ecs-artifact-zip';
 import { basename, dirname } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import * as yauzl from 'yauzl';
@@ -144,8 +147,135 @@ test('ZIP supports empty files, image type rejection and standard CRC-32', async
   }
 });
 
+test('ECS continues a 3 GiB artifact in bounded chunks and stops on bad metadata or insufficient disk', async () => {
+  const size = 3 * 1024 ** 3;
+  const first = Buffer.alloc(1024 ** 2);
+  const interrupted = await deliver(first, { change: offset => ({ size, next_offset_bytes: offset ? 1 : first.length }) });
+  assert.deepEqual(interrupted.offsets, [0, first.length]);
+  assert.equal(interrupted.error, 'ecs_artifact_read_failed');
+  assert.deepEqual(interrupted.attempts, []);
+  const noSpace = await deliver(first, { change: () => ({ size: Number.MAX_SAFE_INTEGER }) });
+  assert.equal(noSpace.error, 'ecs_staging_full');
+  assert.deepEqual(noSpace.attempts, []);
+});
+
+test('ZIP64 starts at the reserved directory offset, including UTF-8 filename bytes', () => {
+  const name = '结果.npy';
+  const bytes = Buffer.byteLength(name);
+  const boundary = 0xffffffff - 30 - bytes;
+  assert.equal(ecsZipSize(name, boundary - 1), boundary - 1 + 98 + 2 * bytes);
+  for (const size of [boundary, 0xffffffff, 2 ** 32, 16 * 1024 ** 3]) {
+    assert.equal(ecsZipSize(name, size), size + 214 + 2 * bytes);
+  }
+  for (const size of [-1, 1.5, Number.MAX_SAFE_INTEGER]) assert.equal(ecsZipSize(name, size), undefined);
+});
+
+// Opt in for the real disk and loopback transfer; the default suite only needs two chunks.
+for (const zip64 of [false, true]) test(`ECS streams ${zip64 ? 'a ZIP64 fallback above 4 GiB' : 'a 3 GiB artifact'} on loopback`, {
+  skip: process.env.XIAOBA_TEST_LARGE_UPLOAD !== '1',
+}, async t => {
+  const originalSize = zip64 ? 2 ** 32 + 1024 ** 2 : 3 * 1024 ** 3;
+  const block = Buffer.alloc(1024 ** 2, 42);
+  const content_base64 = block.toString('base64');
+  const hash = createHash('sha256');
+  for (let n = 0; n < originalSize; n += block.length) hash.update(block);
+  const sha256 = hash.digest('hex');
+  const originalName = zip64 ? '结果 + 100%.npy' : '结果 + 100%.csv';
+  const name = zip64 ? `${originalName}.zip` : originalName;
+  const size = zip64 ? ecsZipSize(originalName, originalSize)! : originalSize;
+  let offset = 0;
+  const client: McpBridgeClient = { close: async () => {}, listTools: async () => [], callTool: async (_, request) => {
+    assert.equal(request.offset_bytes, offset);
+    assert.equal(request.max_bytes, block.length);
+    const offset_bytes = offset;
+    offset += block.length;
+    return { isError: false, contentText: '', structured: { artifact_id: 'f', size: originalSize, sha256, name: originalName, offset_bytes,
+      content_base64, next_offset_bytes: offset < originalSize ? offset : undefined } };
+  } };
+  const upload_id = 'ab'.repeat(16);
+  const digest = createHash('sha256');
+  let requests = 0;
+  let received = 0;
+  const server = createServer((req, res) => {
+    const length = Number(req.headers['content-length']);
+    const end = received + length;
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/api/upload?type=file&raw=1');
+    assert.equal(req.headers.authorization, 'synthetic');
+    assert.equal(req.headers['content-type'], 'application/octet-stream');
+    assert.equal(req.headers['x-catsco-file-size'], String(size));
+    assert.equal(req.headers['x-catsco-file-name'], encodeURIComponent(name));
+    assert.equal(req.headers['x-catsco-upload-id'], requests++ ? upload_id : undefined);
+    assert.ok(length > 0 && length <= 256 * 1024 ** 2 && end <= size);
+    assert.equal(req.headers['content-range'], `bytes ${received}-${end - 1}/${size}`);
+    req.on('data', chunk => { received += chunk.length; digest.update(chunk); });
+    req.on('end', () => {
+      assert.equal(received, end);
+      res.statusCode = received < size ? 202 : 200;
+      res.end(JSON.stringify(received < size ? { upload_id, next_offset_bytes: end }
+        : { name, size, type: 'file', url: `/uploads/files/${encodeURIComponent(name)}` }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const httpBaseUrl = `http://127.0.0.1:${address.port}`;
+  let staged = '';
+  let attempts = 0;
+  const channel = { ...binding.channel, sendFile: async (_topic: string, filePath: string) => {
+    staged = dirname(filePath);
+    if (++attempts === 1 && zip64) throw rejected();
+    if (zip64) {
+      // Read through an independent ZIP implementation, never buffering the payload.
+      const zip = await new Promise<yauzl.ZipFile>((resolve, reject) => {
+        yauzl.open(filePath, { lazyEntries: true }, (err, archive) => err ? reject(err) : resolve(archive));
+      });
+      try {
+        const next = once(zip, 'entry');
+        zip.readEntry();
+        const [entry] = await next;
+        assert.equal(zip.entryCount, 1);
+        assert.equal(entry.fileName, originalName);
+        assert.equal(entry.uncompressedSize, originalSize);
+        const stream = await new Promise<NodeJS.ReadableStream>((resolve, reject) => {
+          zip.openReadStream(entry, (err, input) => err ? reject(err) : resolve(input));
+        });
+        const unpacked = createHash('sha256');
+        for await (const chunk of stream) unpacked.update(chunk);
+        assert.equal(unpacked.digest('hex'), sha256);
+      } finally { zip.close(); }
+    }
+    await uploadCatsLocalFile({ filePath, httpBaseUrl, authHeader: 'synthetic' });
+  } };
+  const result = await withEcsReceipt({ ...binding, channel }, () => deliverEcsArtifact(client, args));
+  assert.ok(result.ok, JSON.stringify(result));
+  const content = JSON.parse(String(result.content));
+  assert.equal(attempts, zip64 ? 2 : 1);
+  assert.equal(content.delivered, true);
+  assert.equal(content.sha256, sha256);
+  assert.equal(offset, originalSize);
+  assert.equal(received, size);
+  assert.deepEqual(content.attachment ?? content, { ...(!zip64 && { delivered: true }), name, size, sha256: digest.digest('hex') });
+  assert.equal(existsSync(staged), false);
+  const { maxRSS } = process.resourceUsage();
+  t.diagnostic(`chunks=${offset / block.length}, requests=${requests}, bytes=${received}, peak RSS=${maxRSS} KiB`);
+  assert.ok(maxRSS < 512 * 1024);
+});
+
+test('ECS stops on 413 on the original or ZIP upload without retrying', async () => {
+  for (const rejectAt of [1, 2]) {
+    const result = await deliver(Buffer.from('42'), { send: async (_, attempt) => {
+      throw attempt === rejectAt ? rejected('secret', 413) : rejected();
+    } });
+    assert.equal(result.error, 'ecs_chat_too_large');
+    assert.equal(result.attempts.length, rejectAt);
+  }
+});
+
 test('ECS rejects corrupt chunks and unsafe filenames before upload, separately from SHA-256 failures', async () => {
-  for (const change of [{ size: 1 }, { size: 268435457 }, { offset_bytes: 1 }, { next_offset_bytes: 2 },
+  for (const change of [{ size: 1 }, { size: -1 }, { offset_bytes: 1 }, { next_offset_bytes: 2 },
     { content_base64: 'NDI=!' }, { artifact_id: 'wrong' }, ...['../file', 'a\\b', 'a:b', 'x\0y', 'NUL.csv',
       'foo.', 'bad\ud800', 'x\u202ey', 'x'.repeat(256)].map(name => ({ name }))]) {
     const { error, attempts } = await deliver(Buffer.from('42'), { change: () => change });

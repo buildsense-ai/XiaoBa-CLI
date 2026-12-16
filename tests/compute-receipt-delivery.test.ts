@@ -390,6 +390,45 @@ test('ECS 重启重放：只合并同机已被覆盖的通知，保留失败、�
   assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
 });
 
+test('结算后作业回执不再向模型提供 send_file，旧调用指回本轮作业交付；普通回合不受影响', async t => {
+  const { ConversationRunner } = await import('../src/core/conversation-runner');
+  const { SendFileTool } = await import('../src/tools/send-file-tool');
+  const { bot } = harness(t);
+  const quote_id = `ecs_${'c3'.repeat(16)}`;
+  trackQuote(quote_id);
+  const tool = new SendFileTool();
+  const definitions = [tool.definition, { ...tool.definition, name: 'catsco_compute' }];
+  const advertised: string[][] = [];
+  const run = () => new ConversationRunner({
+    chat: async (_messages: unknown, tools: typeof definitions) => {
+      advertised.push(tools.map(t => t.name));
+      return { content: 'ok' };
+    },
+  } as any, { getToolDefinitions: () => definitions } as any, { stream: false }).run([{ role: 'user', content: 'test' }]);
+  const blocked: any[] = [];
+  const scopes: string[] = [];
+  let sends = 0;
+  bot.buildChannel = () => ({ chatId: TOPIC, sendFile: async () => { sends++; } });
+  bot.sessionManager.get(SESSION_KEY).handleRuntimeObservation = async (_text: string, options: any) => {
+    scopes.push(options.executionScope.identityTrust);
+    blocked.push(await tool.execute({ file_path: 'report.xlsx', file_name: 'report.xlsx' }, {
+      ...options, sessionId: SESSION_KEY, surface: 'catscompany', workingDirectory: dataRoot,
+    }));
+    await run();
+    return { text: 'ok', visibleToUser: true };
+  };
+  await bot.handleComputeTaskReceipt({ kind: 'ecs', quote_id, receipt_id: 'closed', event: 'settled' });
+  await bot.handleComputeTaskReceipt({ kind: 'ecs', quote_id, receipt_id: 'result', event: 'job_completed', job_id: 'report' });
+  await run();
+  assert.deepEqual(scopes, ['legacy_context', 'legacy_context']);
+  assert.equal(sends, 0);
+  assert.deepEqual(blocked.map(r => r.errorCode), ['PERMISSION_DENIED', 'PERMISSION_DENIED']);
+  assert.match(blocked[1].message, /list_artifacts.*get_artifact.*deliver_to_chat=true/);
+  assert.doesNotMatch(blocked[0].message, /deliver_to_chat=true/);
+  assert.match(blocked[0].message, /等待.*作业回执/);
+  assert.deepEqual(advertised, [['catsco_compute'], ['catsco_compute'], ['send_file', 'catsco_compute']]);
+});
+
 test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保留回执，提醒和产物回原会话', async t => {
   const { CatsCoMcpToolBridge } = await import('../src/mcp/mcp-tool-bridge');
   const { ToolManager } = await import('../src/tools/tool-manager');

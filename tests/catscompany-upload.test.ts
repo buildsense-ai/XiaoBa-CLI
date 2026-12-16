@@ -20,6 +20,7 @@ for (const connectorToken of [undefined, 'connector-secret']) {
       requests++;
       assert.equal(url, 'https://platform.example/api/upload?type=file');
       assert.equal(init.method, 'POST');
+      assert.equal(init.redirect, 'error', 'never buffer an authenticated upload for redirect replay');
       const headers = new Headers(init.headers);
       assert.equal(headers.get('authorization'), connectorToken ? 'DeviceConnector connector-secret' : 'ApiKey api-secret');
       assert.match(headers.get('content-type')!, /^multipart\/form-data; boundary=/);
@@ -42,3 +43,55 @@ for (const connectorToken of [undefined, 'connector-secret']) {
     assert.ok(logs.every(line => !line.includes('do-not-log') && !line.includes(result.url)));
   });
 }
+
+test('large file uploads stop on an early success, bad progress, changed session or incomplete final result', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cats-upload-session-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const name = 'results.csv';
+  const file = path.join(dir, name);
+  const part = 256 * 1024 ** 2;
+  fs.writeFileSync(file, '');
+  const bot = new CatsClient({ serverUrl: 'wss://platform.example', httpBaseUrl: 'https://platform.example',
+    apiKey: 'synthetic', connectorToken: 'connector' });
+  const id = 'ad'.repeat(16);
+  const ack = (next: number, upload_id = id) => Response.json({ upload_id, next_offset_bytes: next }, { status: 202 });
+  const result = { name, size: part + 1, type: 'file', url: '/uploads/files/test.csv' };
+  const cases = [
+    { replies: [Response.json(result)] },
+    { replies: [ack(part - 1)] },
+    { replies: [ack(part, '')] },
+    { replies: [ack(part), ack(2 * part, 'ba'.repeat(16))], size: 2 * part + 1 },
+    { replies: [ack(part), Response.json({ ...result, size: 1 })] },
+    { replies: [ack(part), Response.json(result, { status: 202 })] },
+    { replies: [ack(part), Response.json(result)], success: true },
+  ];
+  let replies: Response[] = [];
+  let requests = 0;
+  let size = 0;
+  t.mock.method(Logger, 'info', () => {});
+  t.mock.method(Logger, 'error', () => {});
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const start = requests++ * part;
+    const length = Math.min(part, size - start);
+    const headers = new Headers(init.headers);
+    assert.equal(url, 'https://platform.example/api/upload?type=file&raw=1');
+    assert.equal(init.redirect, 'error');
+    assert.equal(headers.get('authorization'), 'DeviceConnector connector');
+    assert.equal(headers.get('x-catsco-file-size'), String(size));
+    assert.equal(headers.get('x-catsco-upload-id'), start ? id : null);
+    assert.equal(headers.get('content-range'), `bytes ${start}-${start + length - 1}/${size}`);
+    let received = 0;
+    for await (const chunk of init.body as any) received += chunk.length;
+    assert.equal(received, length);
+    return replies.shift()!;
+  });
+  for (const scenario of cases) {
+    replies = [...scenario.replies];
+    requests = 0;
+    size = scenario.size ?? result.size;
+    fs.truncateSync(file, size);
+    if (scenario.success) assert.deepEqual(await bot.uploadFile(file), { url: result.url, name, size });
+    else await assert.rejects(bot.uploadFile(file), /进度不匹配|未确认完整文件|上传结果无效/);
+    assert.equal(requests, scenario.replies.length);
+  }
+});

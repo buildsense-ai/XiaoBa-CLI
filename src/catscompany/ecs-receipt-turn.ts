@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { mkdtemp, open, rename, rm } from 'node:fs/promises';
+import { mkdtemp, open, rename, rm, statfs } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { McpBridgeClient } from '../mcp/mcp-tool-bridge';
 import type { ChannelCallbacks, ToolExecutionResult } from '../types/tool';
-import { packEcsArtifact } from './ecs-artifact-zip';
+import { ecsZipSize, packEcsArtifact } from './ecs-artifact-zip';
+import { catsUploadRejection } from './upload';
 
 interface EcsReceiptTurn {
   quoteId: string;
@@ -23,6 +24,18 @@ const turns = new AsyncLocalStorage<EcsReceiptTurn>();
 export async function withEcsReceipt<T>(binding: Omit<EcsReceiptTurn, 'active'>, run: () => Promise<T>): Promise<T> {
   const turn = { ...binding, active: true };
   try { return await turns.run(turn, run); } finally { turn.active = false; }
+}
+
+// A platform observation has no canonical user message. Keep local send_file out of
+// its tool list and handle stale calls without inspecting the requested local path.
+export function ecsReceiptSendFileBlock(): string | undefined {
+  const turn = turns.getStore();
+  if (!turn) return undefined;
+  if (!turn.active || !turn.isCurrent()) return '原回执回合已失效，停止交付。';
+  const reason = 'ECS 回执不能用 send_file 发送本地文件。不要重复调用或要求用户回复以解锁。';
+  return reason + (turn.jobId
+    ? '本轮用 catsco_compute mode=ecs 和原 quote_id、job_id 查 list_artifacts，选定未交付的 artifact_id 后用 action=get_artifact deliver_to_chat=true 发到原会话，核实 delivered=true。'
+    : '本轮没有绑定作业，等待对应的作业回执交付已保存的产物。');
 }
 
 export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>, sessionKey?: string, topic?: string): boolean {
@@ -46,25 +59,26 @@ function isSafeFilename(name: string): boolean {
     && !/[. ]$/.test(name) && !/^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³]) *(\.|$)/i.test(name);
 }
 
-// Only a definitive rejection from uploadCatsLocalFile precedes chat publication.
-// A generic send failure (including an unknown acknowledgement) must never trigger a retry.
-function isUploadTypeRejection(error: unknown): boolean {
-  if (!(error instanceof Error) || (error as Error & { status?: number }).status !== 400) return false;
-  const body = /^Upload failed: (?:Upload failed: )?400 - ([\s\S]+)$/.exec(error.message)?.[1];
-  if (!body) return false;
-  try {
-    const reason = JSON.parse(body)?.error;
-    return reason === 'file type not allowed' || reason === 'invalid image type';
-  } catch { return false; }
+// Leave headroom on the temporary volume. The upload policy belongs to the server.
+async function hasStagingSpace(dir: string, bytes: number): Promise<boolean> {
+  const volume = await statfs(dir);
+  return bytes <= volume.bavail * volume.bsize * 0.95;
+}
+
+function isStorageFull(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOSPC' || code === 'EDQUOT';
 }
 
 const failureMessages = {
   ecs_receipt_scope: '仅可在对应 ECS 作业的有效回执中交付附件。',
   ecs_delivery_cancelled: '原会话回合已失效，已停止交付附件。',
-  ecs_artifact_read_failed: '产物分块读取失败或元数据无效，未发送附件。',
+  ecs_artifact_read_failed: '无法完整读取产物，未发送附件。请用 list_artifacts 核对本作业已保存的文件。',
+  ecs_staging_full: '本地临时空间不足，未发送。请释放空间或选择本作业已保存的较小结果。',
+  ecs_chat_too_large: '服务端拒绝了此附件的大小，未发送。请从 list_artifacts 选取本作业已保存的精简结果；如需完整文件，请先与用户确认其他交付方式，勿重复上传。',
   ecs_artifact_hash_mismatch: '产物 SHA-256 校验不一致，未发送附件。',
-  ecs_zip_failed: '聊天不支持原文件类型，ZIP 打包失败，未发送附件。',
-  ecs_type_unsupported: '聊天不支持此 ZIP 文件类型，未发送附件。',
+  ecs_zip_failed: '原格式不受支持，无法打包为 ZIP，未发送。请从本作业已保存的产物中选取较小或其他格式的结果。',
+  ecs_type_unsupported: '聊天不支持此 ZIP，未发送。请改选本作业已保存的其他格式，勿重复套包。',
   ecs_chat_send_failed: '聊天附件发送失败或未确认，请核对原聊天记录，勿重复发送。',
 };
 
@@ -102,9 +116,10 @@ export async function deliverEcsArtifact(client: McpBridgeClient, args: Record<s
         if (reply.isError || !data || data.artifact_id !== args.artifact_id || data.offset_bytes !== offset
           || typeof data.content_base64 !== 'string' || data.content_base64.length > 4 * Math.ceil(limit / 3)) return readFailed;
         if (offset === 0) {
-          if (typeof data.size !== 'number' || !Number.isSafeInteger(data.size) || data.size < 0 || data.size > 256 * limit
+          if (typeof data.size !== 'number' || !Number.isSafeInteger(data.size) || data.size < 0
             || typeof data.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(data.sha256)
             || typeof data.name !== 'string' || !isSafeFilename(data.name)) return readFailed;
+          if (!await hasStagingSpace(dir, data.size)) return fail('ecs_staging_full');
           size = data.size;
           sha = data.sha256;
           name = data.name;
@@ -128,22 +143,34 @@ export async function deliverEcsArtifact(client: McpBridgeClient, args: Record<s
       await turn.channel.sendFile(turn.topic, target, name);
       return { ok: true, content: JSON.stringify({ delivered: true, ...original }) };
     } catch (error) {
-      if (!isUploadTypeRejection(error)) return fail('ecs_chat_send_failed');
+      const rejection = catsUploadRejection(error);
+      if (rejection === 'size') return fail('ecs_chat_too_large');
+      if (rejection !== 'type') return fail('ecs_chat_send_failed');
       if (/\.zip$/i.test(name)) return fail('ecs_type_unsupported');
     }
     if (!isCurrent()) return cancelled;
-    const attachment = await packEcsArtifact(dir, original, isCurrent).catch(() => null);
+    const zipSize = ecsZipSize(name, size);
+    if (zipSize === undefined) return fail('ecs_zip_failed');
+    if (!await hasStagingSpace(dir, zipSize)) return fail('ecs_staging_full');
+    const attachment = await packEcsArtifact(dir, original, isCurrent).catch(error => {
+      if (isStorageFull(error)) throw error;
+      return null;
+    });
     if (!isCurrent()) return cancelled;
     if (attachment === null) return fail('ecs_zip_failed');
     if (!attachment) return fail('ecs_artifact_hash_mismatch');
     try {
       await turn.channel.sendFile(turn.topic, join(dir, attachment.name), attachment.name);
     } catch (error) {
-      return fail(isUploadTypeRejection(error) ? 'ecs_type_unsupported' : 'ecs_chat_send_failed');
+      const rejection = catsUploadRejection(error);
+      if (rejection === 'size') return fail('ecs_chat_too_large');
+      return fail(rejection === 'type' ? 'ecs_type_unsupported' : 'ecs_chat_send_failed');
     }
     return { ok: true, content: JSON.stringify({ delivered: true, ...original, packaging: 'zip',
       reason: 'unsupported_file_type', attachment }) };
-  } catch { return readFailed; } finally {
+  } catch (error) {
+    return isStorageFull(error) ? fail('ecs_staging_full') : readFailed;
+  } finally {
     // Cleanup must not turn a confirmed send into a retry or expose the temporary path.
     if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(() => {});
   }
