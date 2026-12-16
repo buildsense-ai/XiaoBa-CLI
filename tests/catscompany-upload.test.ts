@@ -3,6 +3,8 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { uploadDirectChatFile } from '../src/catscompany/chat-file-direct';
 import { CatsClient } from '../src/catscompany/client';
 import { Logger } from '../src/utils/logger';
 
@@ -108,26 +110,71 @@ test('local send_file publishes one text link in the original topic only above 2
   const sender = new MessageSender(bot);
   const sent: any[] = [];
   t.mock.method(sender as any, 'send', async (...args: any[]) => { sent.push(args); return { seq_id: 1 }; });
-  t.mock.method(Logger, 'info', () => {});
-  t.mock.method(Logger, 'error', () => {});
+  const logs: string[] = [];
+  t.mock.method(Logger, 'info', (line: string) => logs.push(line));
+  t.mock.method(Logger, 'error', (line: string) => logs.push(line));
+  const id = 'ab'.repeat(16);
+  const signed = 'https://storage.example/object?signature=secret';
+  const zeros = Buffer.alloc(1024 ** 2);
+  const digest = (data: Buffer, count: number) => {
+    const hashes = [createHash('md5'), createHash('sha256')];
+    for (let i = 0; i < count; i++) hashes.forEach(hash => hash.update(data));
+    return hashes.map(hash => hash.digest('hex')).join('');
+  };
+  const digests = [...Array(16).fill(digest(zeros, 128)), digest(Buffer.from('!'), 1)];
   let size = 0;
   let calls = 0;
-  let unavailable = false;
+  let part = 0;
+  let complete = 0;
   t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    const large = size > 2 ** 31;
-    assert.equal(url, large ? 'https://platform.example/api/chat-files' : 'https://platform.example/api/upload?type=file&raw=1');
     const headers = new Headers(init.headers);
-    assert.equal(headers.get('x-catsco-topic'), large ? topic : null);
+    assert.equal(init.redirect, 'error');
+    if (init.method === 'PUT') {
+      assert.equal(url, `${signed}&part=${part + 1}`);
+      const length = part === 16 ? 1 : 128 * 1024 ** 2;
+      const md5 = digests[part].slice(0, 32);
+      assert.deepEqual(Object.fromEntries(headers), {
+        'content-length': String(length), 'content-md5': Buffer.from(md5, 'hex').toString('base64'),
+      });
+      let received = 0;
+      for await (const block of init.body as any) {
+        assert.ok(block.length <= zeros.length);
+        assert.ok(block.equals(part === 16 ? Buffer.from('!') : zeros.subarray(0, block.length)));
+        received += block.length;
+      }
+      assert.equal(received, length);
+      part++;
+      return new Response(null, { headers: { ETag: `"${md5}"` } });
+    }
+    assert.equal(init.method, 'POST');
     assert.equal(headers.get('authorization'), 'ApiKey synthetic');
-    const start = calls++ * 256 * 1024 ** 2;
-    if (unavailable) return new Response(null, { status: 503 });
-    let next = start;
+    if (size > 2 ** 31) {
+      assert.equal(url, 'https://platform.example/api/chat-files/direct');
+      assert.equal(headers.get('x-catsco-topic'), topic);
+      assert.equal(headers.get('content-type'), 'application/json');
+      const payload = JSON.parse(String(init.body));
+      if (calls++ === 0) {
+        assert.deepEqual(payload, { action: 'create', name: 'result.csv', size, digests });
+        return Response.json({ id });
+      }
+      if (part < 17) {
+        assert.deepEqual(payload, { action: 'put', id, part: part + 1 });
+        return Response.json({ url: `${signed}&part=${part + 1}` });
+      }
+      assert.deepEqual(payload, { action: 'complete', id });
+      complete++;
+      return Response.json({ name: 'result.csv', size, type: 'chat_link', url: link });
+    }
+    assert.equal(url, 'https://platform.example/api/upload?type=file&raw=1');
+    assert.equal(headers.get('x-catsco-topic'), null);
+    let next = calls++ * 256 * 1024 ** 2;
     for await (const bytes of init.body as any) next += bytes.length;
     if (next < size) return Response.json({ upload_id: 'b'.repeat(32), next_offset_bytes: next }, { status: 202 });
-    return Response.json({ name: 'result.csv', size, type: large ? 'chat_link' : 'file', url: large ? link : '/uploads/files/ordinary.csv' });
+    return Response.json({ name: 'result.csv', size, type: 'file', url: '/uploads/files/ordinary.csv' });
   });
   for (size of [2 ** 31, 2 ** 31 + 1]) {
-    fs.truncateSync(file, size);
+    if (size === 2 ** 31) fs.truncateSync(file, size);
+    else fs.appendFileSync(file, '!');
     calls = 0;
     const result = await sender.sendFile(topic, file, 'result.csv', { replyTo: 42 });
     assert.equal(sent.length, 1);
@@ -137,10 +184,85 @@ test('local send_file publishes one text link in the original topic only above 2
     assert.equal(type, size === 2 ** 31 ? 'file' : 'text');
     if (type === 'text') { assert.ok(content.endsWith(link)); assert.equal(result.url, undefined); }
   }
-  unavailable = true;
-  await assert.rejects(sender.sendFile(topic, file, 'result.csv'), /503/);
+  assert.equal(part, 17);
+  assert.equal(complete, 1);
+  assert.equal(calls, 19);
+  assert.doesNotMatch(logs.join('\n'), /signature|synthetic|storage\.example/);
   await assert.rejects(bot.uploadFile(file), /原会话/);
   fs.truncateSync(file, 16 * 1024 ** 3 + 1);
   await assert.rejects(sender.sendFile(topic, file, 'result.csv'), /16 GiB/);
   assert.equal(sent.length, 0);
+});
+
+test('direct upload fails closed and aborts only validated sessions without leaking secrets', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cats-direct-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const name = 'report.txt';
+  const filePath = path.join(dir, name);
+  const id = 'fa'.repeat(16);
+  const url = 'https://storage.example/object?sig=secret';
+  const authHeader = 'DeviceConnector connector-secret';
+  const topic = 'p2p_38_57';
+  const httpBaseUrl = 'https://platform.example';
+  const success = { name, size: 3, type: 'chat_link', url: 'https://app.example/api/chat-download/' + 'a'.repeat(64) };
+  const etag = createHash('md5').update('abc').digest('hex');
+  const cases = [
+    ['invalid id', 'create'], ['create 503', 'create'],
+    ['http', 'create put abort'], ['bad json', 'create put abort'], ['put 202', 'create put abort'],
+    ['changed', 'create put abort'], ['timeout', 'create put PUT abort'], ['transport', 'create put PUT abort'],
+    ['early', 'create put PUT abort'], ['wrong etag', 'create put PUT abort'], ['redirect', 'create put PUT abort'],
+    ['signature', 'create put PUT complete abort'], ['wrong size', 'create put PUT complete abort'],
+    ['progress', 'create put PUT complete abort'], ['complete 201', 'create put PUT complete abort'],
+  ];
+  for (const [failure, expected] of cases) {
+    await t.test(failure, async sub => {
+      fs.writeFileSync(filePath, 'abc');
+      const actions: string[] = [];
+      const controls: unknown[] = [];
+      sub.mock.method(globalThis, 'fetch', async (target: string, init: RequestInit) => {
+        if (init.method === 'PUT') {
+          actions.push('PUT');
+          if (failure === 'transport') throw new Error(`${url} ${authHeader}`);
+          if (failure === 'timeout') return new Promise<Response>((_, reject) => {
+            init.signal!.addEventListener('abort', () => reject(new Error(url)), { once: true });
+          });
+          if (failure !== 'early') for await (const _ of init.body as any) { /* drain */ }
+          return new Response(url, { status: failure === 'redirect' ? 307 : 200,
+            headers: { etag: failure === 'wrong etag' ? '0'.repeat(32) : etag } });
+        }
+        const payload = JSON.parse(String(init.body));
+        actions.push(payload.action);
+        const headers = new Headers(init.headers);
+        controls.push([target, init.method, init.redirect, headers.get('authorization'), headers.get('x-catsco-topic'),
+          init.signal?.aborted, payload.action === 'abort' ? payload : undefined]);
+        if (payload.action === 'create') {
+          if (failure === 'create 503') return new Response(url, { status: 503 });
+          return Response.json({ id: failure === 'invalid id' ? id.toUpperCase() : id });
+        }
+        if (payload.action === 'put') {
+          if (failure === 'changed') fs.appendFileSync(filePath, 'd');
+          if (failure === 'bad json') return new Response(`${url} ${authHeader}`);
+          return Response.json({ url: failure === 'http' ? url.replace('https:', 'http:') : url },
+            { status: failure === 'put 202' ? 202 : 200 });
+        }
+        if (payload.action === 'abort') throw new Error(`${url} ${authHeader}`);
+        const fields = failure === 'signature' ? { url } : failure === 'wrong size' ? { size: 2 }
+          : failure === 'progress' ? { next_offset_bytes: 3 } : {};
+        return Response.json({ ...success, ...fields }, { status: failure === 'complete 201' ? 201 : 200 });
+      });
+      await assert.rejects(uploadDirectChatFile({ httpBaseUrl, authHeader, topic, filePath, stat: fs.statSync(filePath),
+        timeoutMs: failure === 'timeout' ? 100 : 5000 }), (err: Error) => {
+        assert.doesNotMatch(String(err.stack), /storage\.example|secret|sig=/);
+        assert.equal(err.cause, undefined);
+        if (failure === 'timeout') assert.match(err.message, /超时/);
+        if (failure === 'create 503') assert.match(err.message, /503/);
+        return true;
+      });
+      assert.equal(actions.join(' '), expected);
+      assert.deepEqual(controls, actions.filter(action => action !== 'PUT').map(action => [
+        `${httpBaseUrl}/api/chat-files/direct`, 'POST', 'error', authHeader, topic, false,
+        action === 'abort' ? { action, id } : undefined,
+      ]));
+    });
+  }
 });
