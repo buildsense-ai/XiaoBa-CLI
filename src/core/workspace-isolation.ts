@@ -23,7 +23,7 @@ export type IsolatedSendFileDecision =
   | { ok: true }
   | { ok: false; errorCode: 'PERMISSION_DENIED'; message: string };
 
-const SAFE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const SAFE_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 
 export function isMultiUserWorkspaceIsolationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = String(env[MULTI_USER_WORKSPACE_ISOLATION_ENV] ?? '').trim().toLowerCase();
@@ -38,10 +38,21 @@ export function sanitizeWorkspaceScopeSegment(raw: string | undefined): string |
   }
   const hash = crypto.createHash('sha256').update(trimmed).digest('hex').slice(0, 12);
   const cleaned = trimmed
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '_')
     .replace(/^[._-]+|[._-]+$/g, '')
     .slice(0, 48);
   return cleaned ? `${cleaned}-${hash}` : `id-${hash}`;
+}
+
+export function getIsolatedUnavailableDir(baseRoot: string): string {
+  return path.join(path.resolve(baseRoot || process.cwd()), 'tmp', 'isolated-unavailable');
+}
+
+export function ensureIsolatedUnavailableDir(baseRoot: string): string {
+  const dir = getIsolatedUnavailableDir(baseRoot);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
 }
 
 export function resolveIsolatedWorkspaceScope(

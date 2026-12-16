@@ -6,6 +6,7 @@ import * as path from 'path';
 import {
   MULTI_USER_WORKSPACE_ISOLATION_ENV,
   ensureIsolatedWorkspaceDirs,
+  getIsolatedUnavailableDir,
   isDirectoryAllowedForIsolatedCwd,
   isMultiUserWorkspaceIsolationEnabled,
   isPathWithinDirectory,
@@ -16,6 +17,7 @@ import {
   withIsolatedTempEnvironment,
 } from '../src/core/workspace-isolation';
 import { buildRuntimeContextMessage, buildRuntimeContextSnapshot } from '../src/core/runtime-context-builder';
+import { ConversationRunner } from '../src/core/conversation-runner';
 import { SendFileTool } from '../src/tools/send-file-tool';
 import { ShellTool } from '../src/tools/bash-tool';
 import { AgentSession } from '../src/core/agent-session';
@@ -136,6 +138,10 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     const a = sanitizeWorkspaceScopeSegment('user/a');
     const b = sanitizeWorkspaceScopeSegment('user_a');
     assert.notStrictEqual(a, b);
+
+    const upper = sanitizeWorkspaceScopeSegment('User1');
+    const lower = sanitizeWorkspaceScopeSegment('user1');
+    assert.notStrictEqual(upper?.toLowerCase(), lower?.toLowerCase());
   });
 
   test('resolveSafeRealPath handles non-existent nested paths without ENOENT', () => {
@@ -418,10 +424,20 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       assert.strictEqual((session as any).currentDirectory, expected100);
       assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected100);
 
-      // Missing executionScope on legacy cc_ session clears active isolation & resets cwd off user 100
+      // Missing executionScope on legacy cc_ session enters fail-closed quarantine dir (NOT shared testRoot)
+      // and keeps updateCurrentDirectory blocked so cwd cannot escape back to the shared root.
       (session as any).syncIsolatedWorkspaceForTurn(undefined);
-      assert.strictEqual((session as any).activeIsolatedWorkspace, null);
-      assert.strictEqual((session as any).currentDirectory, path.resolve(testRoot));
+      const unavailableDir = getIsolatedUnavailableDir(testRoot);
+      assert.strictEqual((session as any).activeIsolatedWorkspaceResolution.active, true);
+      assert.strictEqual((session as any).activeIsolatedWorkspaceResolution.ok, false);
+      assert.strictEqual((session as any).currentDirectory, unavailableDir);
+      assert.notStrictEqual((session as any).currentDirectory, path.resolve(testRoot));
+      assert.strictEqual(fs.existsSync(unavailableDir), true);
+
+      (session as any).updateCurrentDirectory(legacyReimbursement);
+      (session as any).updateCurrentDirectory(testRoot);
+      assert.strictEqual((session as any).currentDirectory, unavailableDir);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected100);
     } finally {
       store.deleteRuntimeState(sessionKey);
       store.deleteSession(sessionKey);
@@ -471,6 +487,63 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       workspaceRoot: testRoot,
     });
     assert.strictEqual(snapshot?.executionTargets[0]?.cwd, path.join(path.resolve(testRoot), 'work', 'users', '614'));
+
+    // Fail-closed: untrusted CatsCo scope still injects explicit isolation-locked guidance and quarantine cwd
+    const untrustedScope = makeScope({ identityTrust: 'legacy_context', isTrusted: false });
+    const failClosedMsg = buildRuntimeContextMessage({
+      sessionKey: untrustedScope.sessionKey,
+      sessionType: 'catscompany',
+      executionScope: untrustedScope,
+      workspaceRoot: testRoot,
+    });
+    assert.ok(failClosedMsg && typeof failClosedMsg.content === 'string');
+    assert.ok(failClosedMsg.content.includes('本轮工作区已锁定（fail-closed）'));
+    assert.ok(!failClosedMsg.content.includes('work/users/614'));
+
+    const failClosedSnapshot = buildRuntimeContextSnapshot({
+      sessionKey: untrustedScope.sessionKey,
+      sessionType: 'catscompany',
+      executionScope: untrustedScope,
+      workspaceRoot: testRoot,
+      currentDirectory: path.join(path.resolve(testRoot), 'work', 'users', '614'),
+    });
+    assert.strictEqual(failClosedSnapshot?.executionTargets[0]?.cwd, getIsolatedUnavailableDir(testRoot));
+  });
+
+  test('ConversationRunner mid-turn runtime context refresh preserves workspaceRoot instead of process.cwd()', () => {
+    process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
+
+    const scope = makeScope();
+    const resolved = resolveIsolatedWorkspaceScope(testRoot, scope);
+    assert.ok(resolved.active && resolved.ok);
+    ensureIsolatedWorkspaceDirs(resolved.scope);
+
+    const runner = new ConversationRunner(
+      {} as any,
+      {} as any,
+      {
+        toolExecutionContext: {
+          workingDirectory: resolved.scope.workDir,
+          workspaceRoot: testRoot,
+          getCurrentDirectory: () => resolved.scope.workDir,
+          conversationHistory: [],
+          surface: 'catscompany',
+          sessionId: scope.sessionKey,
+          executionScope: scope,
+        },
+      },
+    );
+
+    const messages: any[] = [
+      { role: 'system', content: 'system prompt' },
+      { role: 'user', content: 'hello' },
+    ];
+    (runner as any).refreshRuntimeContextForPendingInput(messages);
+
+    const runtimeMsg = messages.find(m => m.role === 'system' && String(m.content).includes('[transient_runtime_context]'));
+    assert.ok(runtimeMsg, 'expected refreshed runtime context message');
+    assert.ok(String(runtimeMsg.content).includes(resolved.scope.workDir));
+    assert.ok(!String(runtimeMsg.content).includes(path.join(process.cwd(), 'work', 'users', '614')));
   });
 
   test('validateIsolatedSendFilePath fails closed when CatsCo executionScope is untrusted', () => {

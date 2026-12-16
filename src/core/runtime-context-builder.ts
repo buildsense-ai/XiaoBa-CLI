@@ -14,8 +14,9 @@ import { parseSessionKeyV2 } from './session-router';
 import { findCatsCoAttachmentCacheSessionRoot } from '../catscompany/attachment-cache';
 import { renderMachineResourcesForPrompt } from '../utils/machine-resources';
 import {
+  getIsolatedUnavailableDir,
   resolveIsolatedWorkspaceScope,
-  type IsolatedWorkspaceScope,
+  type IsolatedWorkspaceResolution,
 } from './workspace-isolation';
 
 export const TRANSIENT_RUNTIME_CONTEXT_PREFIX = '[transient_runtime_context]';
@@ -83,16 +84,13 @@ export function buildRuntimeContextMessage(params: BuildRuntimeContextParams): M
     process.env,
     params.sessionType,
   );
-  const isolatedWorkspace = isolatedResolution.active && isolatedResolution.ok
-    ? isolatedResolution.scope
-    : undefined;
   const content = buildRuntimeContextText(
     params.targetRoutes,
     findCatsCoAttachmentCacheSessionRoot(params.sessionKey),
     params.groupRoster,
     params.deviceSelection,
     resourceScopeKey,
-    isolatedWorkspace,
+    isolatedResolution,
   );
   if (!content) return null;
   return { role: 'system', content };
@@ -112,17 +110,24 @@ export function buildRuntimeContextText(
   groupRoster?: GroupRosterEntry[],
   selection?: ScopedDeviceSelection,
   sessionKey?: string,
-  isolatedWorkspace?: IsolatedWorkspaceScope,
+  isolatedResolution?: IsolatedWorkspaceResolution,
 ): string {
   const routes = targetRoutes?.routes || [];
   const unassigned = !selection || (selection.status === 'needs_selection' && !selection.selectedDeviceId);
   const lines = [TRANSIENT_RUNTIME_CONTEXT_PREFIX];
-  if (isolatedWorkspace) {
-    lines.push('多用户工作区隔离已启用（当前为共享云端运行体）：');
-    lines.push(`- 当前用户专属工作目录：${isolatedWorkspace.workDir}`);
-    lines.push(`- 当前会话专属临时目录：${isolatedWorkspace.tmpDir}`);
-    lines.push('- 个人新建任务与产出默认在当前用户专属工作目录内创建与读写；严禁搜索、读取、引用或发送其他用户的目录、其他会话临时目录或历史归档目录中的文件。');
-    lines.push('');
+  if (isolatedResolution?.active) {
+    if (isolatedResolution.ok) {
+      lines.push('多用户工作区隔离已启用（当前为共享云端运行体）：');
+      lines.push(`- 当前用户专属工作目录：${isolatedResolution.scope.workDir}`);
+      lines.push(`- 当前会话专属临时目录：${isolatedResolution.scope.tmpDir}`);
+      lines.push('- 个人新建任务与产出默认在当前用户专属工作目录内创建与读写；严禁搜索、读取、引用或发送其他用户的目录、其他会话临时目录或历史归档目录中的文件。');
+      lines.push('');
+    } else {
+      lines.push('多用户工作区隔离已启用，但当前消息身份未通过服务端可信校验，本轮工作区已锁定（fail-closed）：');
+      lines.push(`- 原因：${isolatedResolution.reason}`);
+      lines.push('- 本轮严禁搜索、读取、引用、写入或发送宿主机任何用户工作目录或公共根目录中的文件；请告知用户当前身份未通过校验并在有效 CatsCo 会话中重试。');
+      lines.push('');
+    }
   }
   if (attachmentDirectory) {
     lines.push(`当前会话附件缓存目录（XiaoBa 本地运行体）：${attachmentDirectory}`);
@@ -253,16 +258,19 @@ export function buildRuntimeContextSnapshot(params: BuildRuntimeContextParams): 
   const speakerDeviceLabel = (selected?.status === 'selected' ? selected.selectedDeviceDisplayName : undefined)
     || speakerGrant?.deviceDisplayName
     || `${speakerName} computer`;
+  const baseRoot = params.workspaceRoot || process.cwd();
   const isolatedResolution = resolveIsolatedWorkspaceScope(
-    params.workspaceRoot || process.cwd(),
+    baseRoot,
     params.executionScope,
     params.sessionKey,
     process.env,
     params.sessionType,
   );
-  const agentCwd = params.currentDirectory
-    || (isolatedResolution.active && isolatedResolution.ok ? isolatedResolution.scope.workDir : undefined)
-    || process.cwd();
+  const agentCwd = isolatedResolution.active
+    ? (isolatedResolution.ok
+      ? (params.currentDirectory || isolatedResolution.scope.workDir)
+      : getIsolatedUnavailableDir(baseRoot))
+    : (params.currentDirectory || process.cwd());
 
   return {
     schema: 'xiaoba.execution_context.v1',
