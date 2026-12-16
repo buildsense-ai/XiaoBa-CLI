@@ -7,6 +7,7 @@ import { resolveToolPath } from '../utils/tool-path-resolver';
 import { resolveLocalFileAccess, resolveLocalFileReference } from './local-file-gateway';
 import { resolveOutboundTarget } from './outbound-gateway';
 import { formatCatsCoVisiblePath, isCatsCoToolGatewayContext } from './tool-gateway';
+import { validateIsolatedSendFilePath } from '../core/workspace-isolation';
 
 export class SendFileTool implements Tool {
   definition: ToolDefinition = {
@@ -114,6 +115,14 @@ export class SendFileTool implements Tool {
           ok: false,
           errorCode: identity.errorCode,
           message: identity.message,
+        };
+      }
+      const isolatedAccess = validateIsolatedSendFilePath(absolutePath, context);
+      if (!isolatedAccess.ok) {
+        return {
+          ok: false,
+          errorCode: isolatedAccess.errorCode,
+          message: isolatedAccess.message,
         };
       }
       displayPath = formatCatsCoVisiblePath(context, displayPath, { preserveRelative: true });

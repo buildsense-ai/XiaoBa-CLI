@@ -51,6 +51,12 @@ import type { PendingUserInputProvider, TaskFollowupProvider } from './conversat
 import { resolveModelContextWindow } from '../utils/model-context-window';
 import { parseSessionKeyV2 } from './session-router';
 import {
+  ensureIsolatedWorkspaceDirs,
+  isDirectoryAllowedForIsolatedCwd,
+  resolveIsolatedWorkspaceScope,
+  type IsolatedWorkspaceScope,
+} from './workspace-isolation';
+import {
   classifyModelError,
   isModelImageSafetyError,
   type ModelErrorCategory,
@@ -351,6 +357,7 @@ export class AgentSession {
   private readonly metrics = new MetricsCollector();
   private resumeInFlight = false;
   private currentDirectory: string;
+  private activeIsolatedWorkspace: IsolatedWorkspaceScope | null = null;
   private creditTask?: CreditTaskRuntime;
   private creditTurnInFlight = false;
   private creditResumeOptions?: HandleMessageOptions;
@@ -520,14 +527,47 @@ export class AgentSession {
   private updateCurrentDirectory(directory: string): void {
     const resolved = path.resolve(directory);
     if (!this.isExistingDirectory(resolved)) return;
+    if (this.activeIsolatedWorkspace && !isDirectoryAllowedForIsolatedCwd(resolved, this.activeIsolatedWorkspace)) {
+      Logger.info(
+        `[会话 ${this.key}] 拒绝持久化越界工作目录: ${resolved} (允许范围: ${this.activeIsolatedWorkspace.workDir}, ${this.activeIsolatedWorkspace.tmpDir})`,
+      );
+      return;
+    }
     if (resolved === this.currentDirectory) return;
     this.currentDirectory = resolved;
     this.lifecycleManager.saveCurrentDirectory(resolved);
   }
 
   private resetCurrentDirectory(): void {
-    this.currentDirectory = this.defaultDirectory;
-    this.lifecycleManager.saveCurrentDirectory(this.defaultDirectory);
+    const target = this.activeIsolatedWorkspace?.workDir ?? this.defaultDirectory;
+    this.currentDirectory = target;
+    this.lifecycleManager.saveCurrentDirectory(target);
+  }
+
+  private syncIsolatedWorkspaceForTurn(executionScope?: ExecutionScope): void {
+    const surface = this.sessionType || this.extractSessionType(this.key);
+    const resolution = resolveIsolatedWorkspaceScope(
+      this.defaultDirectory,
+      executionScope,
+      this.key,
+      process.env,
+      surface,
+    );
+    if (!resolution.active) {
+      this.activeIsolatedWorkspace = null;
+      return;
+    }
+    if (!resolution.ok) {
+      this.activeIsolatedWorkspace = null;
+      this.currentDirectory = this.defaultDirectory;
+      return;
+    }
+    ensureIsolatedWorkspaceDirs(resolution.scope);
+    this.activeIsolatedWorkspace = resolution.scope;
+    if (!isDirectoryAllowedForIsolatedCwd(this.currentDirectory, resolution.scope)) {
+      this.currentDirectory = resolution.scope.workDir;
+      this.lifecycleManager.saveCurrentDirectory(resolution.scope.workDir);
+    }
   }
 
   private extractSessionType(key: string): string {
@@ -1289,6 +1329,7 @@ export class AgentSession {
           return { text: '已停止当前请求。', visibleToUser: true, taskOutcome: 'cancelled' };
         }
         failurePhase = 'agent_turn';
+        this.syncIsolatedWorkspaceForTurn(executionScope);
         let finishDeferredActivityTurn: ((outcome: 'completed' | 'cancelled' | 'failed') => void) | undefined;
         try {
           const result = await this.turnController.run({
@@ -1853,6 +1894,7 @@ export class AgentSession {
     this.stopSubAgents('父会话 clear');
     this.messages = [];
     const state = this.lifecycleManager.clear();
+    this.activeIsolatedWorkspace = null;
     this.currentDirectory = this.defaultDirectory;
     this.initialized = state.initialized;
     this.promptTrace = undefined;

@@ -441,6 +441,8 @@ export class AgentTurnController {
         sessionType: this.options.sessionType,
         sessionRoute: params.sessionRoute ?? this.options.sessionRoute,
         executionScope: params.executionScope,
+        workspaceRoot: this.options.workspaceRoot,
+        currentDirectory: this.options.getCurrentDirectory(),
         localDeviceGrant: params.localDeviceGrant,
         deviceGrants: params.deviceGrants,
         deviceSelection: params.deviceSelection,

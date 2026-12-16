@@ -5,6 +5,11 @@ import * as os from 'os';
 import * as path from 'path';
 import { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult } from '../types/tool';
 import { Logger } from '../utils/logger';
+import {
+  isDirectoryAllowedForIsolatedCwd,
+  resolveContextIsolatedWorkspace,
+  withIsolatedTempEnvironment,
+} from '../core/workspace-isolation';
 import { withArtifactContextRefEnvironment } from '../utils/artifact-context-ref';
 import { previewLongOutput } from './long-output';
 import { withArtifactTaskRefEnvironment } from '../utils/artifact-task-ref';
@@ -251,16 +256,19 @@ export class ShellTool implements Tool {
       context,
       runtimeEnvironment.env,
     );
-    const commandEnvironment = withArtifactTaskRefEnvironment(
-      withArtifactContextRefEnvironment(
-        withTrustedBotSkillArtifactSourceEnvironment(
-          trustedSkillScript,
-          context,
-          isolatedEnvironment,
+    const commandEnvironment = withIsolatedTempEnvironment(
+      withArtifactTaskRefEnvironment(
+        withArtifactContextRefEnvironment(
+          withTrustedBotSkillArtifactSourceEnvironment(
+            trustedSkillScript,
+            context,
+            isolatedEnvironment,
+          ),
+          context.artifactContextRef,
         ),
-        context.artifactContextRef,
+        context.artifactTaskRef,
       ),
-      context.artifactTaskRef,
+      context,
     );
     const scopedRuntimeEnvironment = {
       ...runtimeEnvironment,
@@ -1469,6 +1477,10 @@ export class ShellTool implements Tool {
       const stableDirectory = preferredDirectory && this.isSameDirectory(resolved, preferredDirectory)
         ? path.resolve(preferredDirectory)
         : resolved;
+      const isolated = resolveContextIsolatedWorkspace(context);
+      if (isolated.active && (!isolated.ok || !isDirectoryAllowedForIsolatedCwd(stableDirectory, isolated.scope))) {
+        return undefined;
+      }
       context.updateCurrentDirectory?.(stableDirectory);
       return stableDirectory;
     } catch {
