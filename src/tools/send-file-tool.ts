@@ -210,7 +210,7 @@ export class SendFileTool implements Tool {
       const rejection = catsUploadRejection(error);
       if (rejection) {
         const message = rejection === 'size'
-          ? '聊天上传超出大小限制，未发送。请优先交付精简结果或符合限制的小文件，不要重试原大包。'
+          ? '超出服务端大小限制，未发送。请优先交付精简结果；如需完整文件，请先与用户确认其他交付方式，不要重试原大包。'
           : /\.zip$/i.test(absolutePath)
             ? '聊天拒绝此 ZIP，未发送。请改用支持的原始文件格式，不要反复套包。'
             : '聊天拒绝此文件类型，未发送。可将所需文件无损打包为大小合规的 ZIP，不能只改扩展名。';
@@ -219,8 +219,10 @@ export class SendFileTool implements Tool {
       return {
         ok: false,
         errorCode: 'TOOL_EXECUTION_ERROR',
+        retryable: false,
         message: [
           `File send failed: ${safeErrorMessage}`,
+          '请先核对原聊天记录，避免重复发送。',
           `Path: ${displayPath}`,
           `Name: ${file_name}`,
         ].join('\n'),

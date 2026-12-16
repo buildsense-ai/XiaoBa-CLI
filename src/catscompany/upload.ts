@@ -32,10 +32,8 @@ function multipartSafeFilename(filename: string): string {
   return filename.replace(/[\r\n"]/g, '_');
 }
 
-function uploadTimeoutMs(fileSize: number): number {
-  const mb = Math.ceil(fileSize / (1024 * 1024));
-  return Math.max(60_000, Math.min(30 * 60_000, 60_000 + mb * 10_000));
-}
+// Bound stalls (including waiting for the response), not time spent making progress.
+const UPLOAD_IDLE_MS = 5 * 60_000;
 
 export function isCatsImageFileName(fileName: string): boolean {
   return IMAGE_EXTS.has(path.extname(fileName).toLowerCase());
@@ -86,32 +84,47 @@ export async function uploadCatsLocalFile(options: {
   const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
   const contentLength = head.length + stat.size + tail.length;
 
+  if (!Number.isSafeInteger(contentLength)) throw new Error('上传文件长度无效');
+  const file = await fs.promises.open(resolvedPath, 'r');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('文件上传超时')), options.timeoutMs || UPLOAD_IDLE_MS);
+  timer.unref();
   async function* multipartBody() {
     yield head;
-    const fileStream = fs.createReadStream(resolvedPath);
-    try {
-      for await (const chunk of fileStream) {
-        yield chunk as Buffer;
-      }
-    } finally {
-      fileStream.destroy();
+    // Pin the opened file and never stream appended bytes beyond the advertised length.
+    let remaining = stat.size;
+    while (remaining > 0) {
+      const chunk = Buffer.allocUnsafe(Math.min(remaining, 256 * 1024));
+      const { bytesRead } = await file.read(chunk);
+      if (!bytesRead) throw new Error('上传期间文件长度发生变化');
+      remaining -= bytesRead;
+      if (!options.timeoutMs) timer.refresh();
+      yield chunk.subarray(0, bytesRead);
     }
     yield tail;
   }
+  const body = Readable.from(multipartBody(), { highWaterMark: 1 });
 
   try {
+    const opened = await file.stat();
+    if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) {
+      throw new Error('待上传文件已变更');
+    }
     Logger.info(`[CatsCompany] 开始上传文件: ${filename}, type=${uploadType}, size=${stat.size} bytes, mime=${mimeType}`);
 
     const requestInit: RequestInit & { duplex?: 'half' } = {
       method: 'POST',
+      // Node fetch can tee the entire streaming body for redirect replay. Keep the
+      // authenticated file on the configured endpoint and do not buffer a copy.
+      redirect: 'error',
       headers: {
         Authorization: options.authHeader,
         'Content-Type': `multipart/form-data; boundary=${boundary}`,
         'Content-Length': String(contentLength),
       },
-      body: Readable.from(multipartBody()) as any,
+      body: body as any,
       duplex: 'half',
-      signal: AbortSignal.timeout(options.timeoutMs || uploadTimeoutMs(stat.size)),
+      signal: controller.signal,
     };
     const res = await fetch(url, requestInit);
 
@@ -135,5 +148,9 @@ export async function uploadCatsLocalFile(options: {
     const error = new Error(`Upload failed: ${err.message || 'unknown error'}`);
     (error as any).status = err.status;
     throw error;
+  } finally {
+    clearTimeout(timer);
+    body.destroy();
+    await file.close();
   }
 }

@@ -20,6 +20,7 @@ for (const connectorToken of [undefined, 'connector-secret']) {
       requests++;
       assert.equal(url, 'https://platform.example/api/upload?type=file');
       assert.equal(init.method, 'POST');
+      assert.equal(init.redirect, 'error', 'never buffer an authenticated upload for redirect replay');
       const headers = new Headers(init.headers);
       assert.equal(headers.get('authorization'), connectorToken ? 'DeviceConnector connector-secret' : 'ApiKey api-secret');
       assert.match(headers.get('content-type')!, /^multipart\/form-data; boundary=/);

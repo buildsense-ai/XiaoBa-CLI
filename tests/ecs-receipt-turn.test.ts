@@ -2,6 +2,9 @@ import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { ecsZipSize } from '../src/catscompany/ecs-artifact-zip';
 import { basename, dirname } from 'node:path';
 import { buffer } from 'node:stream/consumers';
 import * as yauzl from 'yauzl';
@@ -144,13 +147,72 @@ test('ZIP supports empty files, image type rejection and standard CRC-32', async
   }
 });
 
-test('ECS distinguishes the artifact cap from 413 on the original or ZIP upload without retrying', async () => {
-  for (const size of [268435457, 3 * 1024 ** 3]) {
-    const result = await deliver(Buffer.from('42'), { name: 'results.tar', change: () => ({ size }) });
-    assert.equal(result.error, 'ecs_artifact_too_large');
-    assert.deepEqual(result.offsets, [0]);
-    assert.deepEqual(result.attempts, []);
-  }
+test('ECS continues a 3 GiB artifact in bounded chunks and stops on bad metadata or insufficient disk', async () => {
+  const size = 3 * 1024 ** 3;
+  const first = Buffer.alloc(1024 ** 2);
+  const interrupted = await deliver(first, { change: offset => ({ size, next_offset_bytes: offset ? 1 : first.length }) });
+  assert.deepEqual(interrupted.offsets, [0, first.length]);
+  assert.equal(interrupted.error, 'ecs_artifact_read_failed');
+  assert.deepEqual(interrupted.attempts, []);
+  const noSpace = await deliver(first, { change: () => ({ size: Number.MAX_SAFE_INTEGER }) });
+  assert.equal(noSpace.error, 'ecs_staging_full');
+  assert.deepEqual(noSpace.attempts, []);
+  const name = '结果.npy';
+  assert.equal(ecsZipSize(name, size), size + 98 + 2 * Buffer.byteLength(name));
+  assert.equal(ecsZipSize(name, 0xffffffff - 30 - Buffer.byteLength(name)), undefined);
+});
+
+// Opt in for the real disk and loopback transfer; the default suite only needs two chunks.
+test('ECS streams a synthetic 3 GiB artifact through multipart on loopback', {
+  skip: process.env.XIAOBA_TEST_LARGE_UPLOAD !== '1',
+}, async t => {
+  const size = 3 * 1024 ** 3;
+  const block = Buffer.alloc(1024 ** 2, 42);
+  const content_base64 = block.toString('base64');
+  const hash = createHash('sha256');
+  for (let n = 0; n < size; n += block.length) hash.update(block);
+  const sha256 = hash.digest('hex');
+  const name = 'result.bin';
+  let offset = 0;
+  const client: McpBridgeClient = { close: async () => {}, listTools: async () => [], callTool: async (_, request) => {
+    assert.equal(request.offset_bytes, offset);
+    assert.equal(request.max_bytes, block.length);
+    const offset_bytes = offset;
+    offset += block.length;
+    return { isError: false, contentText: '', structured: { artifact_id: 'f', size, sha256, name, offset_bytes,
+      content_base64, next_offset_bytes: offset < size ? offset : undefined } };
+  } };
+  let declared = 0;
+  let received = 0;
+  const server = createServer((req, res) => {
+    declared = Number(req.headers['content-length']);
+    req.on('data', chunk => { received += chunk.length; });
+    req.on('end', () => res.end(JSON.stringify({ name, size, url: '/uploads/result.bin' })));
+  });
+  server.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await once(server, 'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const httpBaseUrl = `http://127.0.0.1:${address.port}`;
+  let staged = '';
+  const channel = { ...binding.channel, sendFile: async (_topic: string, filePath: string) => {
+    staged = dirname(filePath);
+    await uploadCatsLocalFile({ filePath, httpBaseUrl, authHeader: 'synthetic' });
+  } };
+  const result = await withEcsReceipt({ ...binding, channel }, () => deliverEcsArtifact(client, args));
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(JSON.parse(String(result.content)), { delivered: true, name, size, sha256 });
+  assert.equal(offset, size);
+  assert.equal(received, declared);
+  assert.ok(received > size && received < size + 1024);
+  assert.equal(existsSync(staged), false);
+  const { maxRSS } = process.resourceUsage();
+  t.diagnostic(`chunks=${offset / block.length}, multipart=${received}, peak RSS=${maxRSS} KiB`);
+  assert.ok(maxRSS < 512 * 1024);
+});
+
+test('ECS stops on 413 on the original or ZIP upload without retrying', async () => {
   for (const rejectAt of [1, 2]) {
     const result = await deliver(Buffer.from('42'), { send: async (_, attempt) => {
       throw attempt === rejectAt ? rejected('secret', 413) : rejected();
