@@ -1,3 +1,4 @@
+import { ecsReceiptSendFileBlock } from '../catscompany/ecs-receipt-turn';
 import { checkCreditTask, currentCreditTask, isManualCreditResume } from './credit-task-runtime';
 import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -488,7 +489,10 @@ export class ConversationRunner {
       };
     }
     this.removeLegacyArtifactObservations(messages);
-    const allTools = this.toolExecutor.getToolDefinitions();
+    const availableTools = this.toolExecutor.getToolDefinitions();
+    const allTools = ecsReceiptSendFileBlock()
+      ? availableTools.filter(tool => tool.name !== 'send_file')
+      : availableTools;
     const supportsToolCalling = (this.aiService as any).isToolCallingSupported?.() !== false;
     const activeTools = supportsToolCalling ? allTools : [];
     if (activeTools.length === 0 && allTools.length > 0) {

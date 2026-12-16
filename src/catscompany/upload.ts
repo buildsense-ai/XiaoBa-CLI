@@ -45,6 +45,20 @@ export function inferCatsUploadType(fileName: string): CatsUploadType {
   return isCatsImageFileName(fileName) ? 'image' : 'file';
 }
 
+// Match only explicit upload responses, never unconfirmed chat publication errors.
+export function catsUploadRejection(error: unknown): 'type' | 'size' | undefined {
+  if (!(error instanceof Error)) return undefined;
+  const status = (error as Error & { status?: number }).status;
+  const match = /^Upload failed: (?:Upload failed: )?(400|413) - ([\s\S]*)$/.exec(error.message);
+  if (!match || status !== Number(match[1])) return undefined;
+  if (status === 413) return 'size';
+  try {
+    const reason = JSON.parse(match[2])?.error;
+    if (reason === 'file type not allowed' || reason === 'invalid image type') return 'type';
+  } catch { /* Unrecognized response: do not retry. */ }
+  return undefined;
+}
+
 export async function uploadCatsLocalFile(options: {
   httpBaseUrl: string;
   filePath: string;

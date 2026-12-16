@@ -144,8 +144,24 @@ test('ZIP supports empty files, image type rejection and standard CRC-32', async
   }
 });
 
+test('ECS distinguishes the artifact cap from 413 on the original or ZIP upload without retrying', async () => {
+  for (const size of [268435457, 3 * 1024 ** 3]) {
+    const result = await deliver(Buffer.from('42'), { name: 'results.tar', change: () => ({ size }) });
+    assert.equal(result.error, 'ecs_artifact_too_large');
+    assert.deepEqual(result.offsets, [0]);
+    assert.deepEqual(result.attempts, []);
+  }
+  for (const rejectAt of [1, 2]) {
+    const result = await deliver(Buffer.from('42'), { send: async (_, attempt) => {
+      throw attempt === rejectAt ? rejected('secret', 413) : rejected();
+    } });
+    assert.equal(result.error, 'ecs_chat_too_large');
+    assert.equal(result.attempts.length, rejectAt);
+  }
+});
+
 test('ECS rejects corrupt chunks and unsafe filenames before upload, separately from SHA-256 failures', async () => {
-  for (const change of [{ size: 1 }, { size: 268435457 }, { offset_bytes: 1 }, { next_offset_bytes: 2 },
+  for (const change of [{ size: 1 }, { size: -1 }, { offset_bytes: 1 }, { next_offset_bytes: 2 },
     { content_base64: 'NDI=!' }, { artifact_id: 'wrong' }, ...['../file', 'a\\b', 'a:b', 'x\0y', 'NUL.csv',
       'foo.', 'bad\ud800', 'x\u202ey', 'x'.repeat(256)].map(name => ({ name }))]) {
     const { error, attempts } = await deliver(Buffer.from('42'), { change: () => change });

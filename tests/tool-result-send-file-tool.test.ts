@@ -119,6 +119,29 @@ describe('SendFileTool - ToolExecutionResult', () => {
     assert.strictEqual(tool.definition.controlMode, undefined);
   });
 
+  test('explicit CatsCo upload rejections distinguish size from unsupported types without retrying', async () => {
+    context.surface = 'catscompany';
+    context.executionScope = scope();
+    context.localDeviceGrant = deviceGrant();
+    context.sessionId = scope().sessionKey;
+    for (const [name, status, hint] of [['results.tar', 413, /大小限制.*精简结果/],
+      ['results.tar', 400, /无损打包.*ZIP/], ['results.zip', 400, /不要反复套包/]] as const) {
+      const file = path.join(testRoot, name);
+      fs.writeFileSync(file, 'synthetic');
+      let sends = 0;
+      context.channel = { chatId: 'chat-1', reply: async () => {}, sendFile: async () => {
+        sends++;
+        const body = status === 413 ? 'too large' : JSON.stringify({ error: 'file type not allowed' });
+        throw Object.assign(new Error(`Upload failed: ${status} - ${body}`), { status });
+      } };
+      const result = await tool.execute({ file_path: file, file_name: name }, context);
+      assert.strictEqual(result.ok, false);
+      assert.strictEqual(result.retryable, false);
+      assert.match(result.message, hint);
+      assert.strictEqual(sends, 1);
+    }
+  });
+
   test('missing file returns FILE_NOT_FOUND with resolved path', async () => {
     const result = await tool.execute(
       { file_path: 'missing.txt', file_name: 'missing.txt' },
