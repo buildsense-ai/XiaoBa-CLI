@@ -163,7 +163,7 @@ test('ECS continues a 3 GiB artifact in bounded chunks and stops on bad metadata
 });
 
 // Opt in for the real disk and loopback transfer; the default suite only needs two chunks.
-test('ECS streams a synthetic 3 GiB artifact through multipart on loopback', {
+test('ECS streams a synthetic 3 GiB artifact through sequential raw requests on loopback', {
   skip: process.env.XIAOBA_TEST_LARGE_UPLOAD !== '1',
 }, async t => {
   const size = 3 * 1024 ** 3;
@@ -172,7 +172,7 @@ test('ECS streams a synthetic 3 GiB artifact through multipart on loopback', {
   const hash = createHash('sha256');
   for (let n = 0; n < size; n += block.length) hash.update(block);
   const sha256 = hash.digest('hex');
-  const name = 'result.bin';
+  const name = '结果 + 100%.csv';
   let offset = 0;
   const client: McpBridgeClient = { close: async () => {}, listTools: async () => [], callTool: async (_, request) => {
     assert.equal(request.offset_bytes, offset);
@@ -182,12 +182,29 @@ test('ECS streams a synthetic 3 GiB artifact through multipart on loopback', {
     return { isError: false, contentText: '', structured: { artifact_id: 'f', size, sha256, name, offset_bytes,
       content_base64, next_offset_bytes: offset < size ? offset : undefined } };
   } };
-  let declared = 0;
+  const upload_id = 'ab'.repeat(16);
+  const digest = createHash('sha256');
+  let requests = 0;
   let received = 0;
   const server = createServer((req, res) => {
-    declared = Number(req.headers['content-length']);
-    req.on('data', chunk => { received += chunk.length; });
-    req.on('end', () => res.end(JSON.stringify({ name, size, url: '/uploads/result.bin' })));
+    const length = Number(req.headers['content-length']);
+    const end = received + length;
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/api/upload?type=file&raw=1');
+    assert.equal(req.headers.authorization, 'synthetic');
+    assert.equal(req.headers['content-type'], 'application/octet-stream');
+    assert.equal(req.headers['x-catsco-file-size'], String(size));
+    assert.equal(req.headers['x-catsco-file-name'], encodeURIComponent(name));
+    assert.equal(req.headers['x-catsco-upload-id'], requests++ ? upload_id : undefined);
+    assert.ok(length > 0 && length <= 256 * 1024 ** 2 && end <= size);
+    assert.equal(req.headers['content-range'], `bytes ${received}-${end - 1}/${size}`);
+    req.on('data', chunk => { received += chunk.length; digest.update(chunk); });
+    req.on('end', () => {
+      assert.equal(received, end);
+      res.statusCode = received < size ? 202 : 200;
+      res.end(JSON.stringify(received < size ? { upload_id, next_offset_bytes: end }
+        : { name, size, type: 'file', url: '/uploads/files/result.csv' }));
+    });
   });
   server.listen(0, '127.0.0.1');
   t.after(() => server.close());
@@ -204,11 +221,11 @@ test('ECS streams a synthetic 3 GiB artifact through multipart on loopback', {
   assert.ok(result.ok, JSON.stringify(result));
   assert.deepEqual(JSON.parse(String(result.content)), { delivered: true, name, size, sha256 });
   assert.equal(offset, size);
-  assert.equal(received, declared);
-  assert.ok(received > size && received < size + 1024);
+  assert.equal(received, size);
+  assert.equal(digest.digest('hex'), sha256);
   assert.equal(existsSync(staged), false);
   const { maxRSS } = process.resourceUsage();
-  t.diagnostic(`chunks=${offset / block.length}, multipart=${received}, peak RSS=${maxRSS} KiB`);
+  t.diagnostic(`chunks=${offset / block.length}, requests=${requests}, bytes=${received}, peak RSS=${maxRSS} KiB`);
   assert.ok(maxRSS < 512 * 1024);
 });
 
