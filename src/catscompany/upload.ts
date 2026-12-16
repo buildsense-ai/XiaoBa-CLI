@@ -3,19 +3,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Readable } from 'stream';
 import { Logger } from '../utils/logger';
+import { uploadDirectChatFile } from './chat-file-direct';
+export { downloadMessage } from './chat-file-direct';
 
 export type CatsUploadType = 'image' | 'file';
 
 export const CHAT_ATTACHMENT_MAX = 2 * 1024 ** 3;
 export const DELIVERY_MAX = 16 * 1024 ** 3;
-
-// Only a CatsCo access ticket belongs in chat, never a storage signature.
-export function downloadMessage(link: unknown): string {
-  if (typeof link !== 'string' || !/^https:\/\/[a-zA-Z0-9.-]+(?::[0-9]+)?\/api\/chat-download\/[A-Za-z0-9_-]{32,2048}$/.test(link)) {
-    throw new Error('未收到有效的会话下载链接，已停止发送');
-  }
-  return `大文件下载（请使用原会话账号，24 小时内有效）：\n${link}`;
-}
 
 export interface UploadResult {
   delivery?: 'chat_link';
@@ -87,10 +81,15 @@ export async function uploadCatsLocalFile(options: {
 
   const httpBaseUrl = options.httpBaseUrl.replace(/\/$/, '');
   const uploadType = options.type || inferCatsUploadType(resolvedPath);
-  const link = stat.size > CHAT_ATTACHMENT_MAX;
   if (stat.size > DELIVERY_MAX) throw new Error('文件超过 16 GiB 交付上限');
-  if (link && !options.chatTopic) throw new Error('大文件必须通过原会话的下载链接交付');
-  const url = link ? `${httpBaseUrl}/api/chat-files` : `${httpBaseUrl}/api/upload?type=${uploadType}`;
+  if (stat.size > CHAT_ATTACHMENT_MAX) {
+    if (!options.chatTopic) throw new Error('大文件必须通过原会话的下载链接交付');
+    return uploadDirectChatFile({
+      httpBaseUrl, filePath: resolvedPath, stat, authHeader: options.authHeader,
+      topic: options.chatTopic, timeoutMs: options.timeoutMs || UPLOAD_IDLE_MS,
+    });
+  }
+  const url = `${httpBaseUrl}/api/upload?type=${uploadType}`;
   const filename = path.basename(resolvedPath);
   const mimeType = MIME_BY_EXT[path.extname(filename).toLowerCase()] || 'application/octet-stream';
   const boundary = `----CatsCoFormBoundary${crypto.randomBytes(16).toString('hex')}`;
@@ -107,7 +106,7 @@ export async function uploadCatsLocalFile(options: {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('文件上传超时')), options.timeoutMs || UPLOAD_IDLE_MS);
   timer.unref();
-  const chunked = link || uploadType === 'file' && !isCatsImageFileName(filename) && stat.size > RAW_CHUNK_BYTES;
+  const chunked = uploadType === 'file' && !isCatsImageFileName(filename) && stat.size > RAW_CHUNK_BYTES;
   let readOffset = 0;
   async function* requestBody(end: number) {
     if (!chunked) yield head;
@@ -137,8 +136,7 @@ export async function uploadCatsLocalFile(options: {
       const end = chunked ? Math.min(start + RAW_CHUNK_BYTES, stat.size) : stat.size;
       const headers: Record<string, string> = { Authorization: options.authHeader };
       if (chunked) {
-        if (link) headers['X-CatsCo-Topic'] = options.chatTopic!;
-        headers['Content-Type'] = link ? 'application/octet-stream' : mimeType;
+        headers['Content-Type'] = mimeType;
         headers['Content-Length'] = String(end - start);
         headers['Content-Range'] = `bytes ${start}-${end - 1}/${stat.size}`;
         headers['X-CatsCo-File-Name'] = encodeURIComponent(filename);
@@ -156,12 +154,8 @@ export async function uploadCatsLocalFile(options: {
         const init: RequestInit & { duplex: 'half' } = {
           method: 'POST', redirect: 'error', headers, body: body as any, duplex: 'half', signal: controller.signal,
         };
-        const res = await fetch(chunked && !link ? `${url}&raw=1` : url, init);
+        const res = await fetch(chunked ? `${url}&raw=1` : url, init);
         if (!res.ok) {
-          if (link) {
-            await res.body?.cancel();
-            throw new Error(`私有 ZOS 大文件上传失败 (${res.status})，未发送附件`);
-          }
           const text = limitLogText(await res.text());
           // Only an explicit initial type rejection may trigger ECS ZIP fallback.
           if (start && res.status !== 413) throw new Error(`分块上传中断 (${res.status})，请核对服务端上传状态`);
@@ -183,17 +177,13 @@ export async function uploadCatsLocalFile(options: {
             start = end;
             continue;
           }
-          if (result?.name !== filename || result.size !== stat.size || result.type !== (link ? 'chat_link' : 'file')
+          if (result?.name !== filename || result.size !== stat.size || result.type !== 'file'
             || result.upload_id !== undefined || result.next_offset_bytes !== undefined) {
             throw new Error('服务端未确认完整文件，请核对上传状态');
           }
         }
         if (res.status !== 200 || typeof result?.url !== 'string' || !result.url.trim()) {
           throw new Error('附件上传结果无效');
-        }
-        if (link) {
-          downloadMessage(result.url);
-          return { url: result.url, size: stat.size, name: filename, delivery: 'chat_link' };
         }
         Logger.info(`[CatsCompany] 上传成功: ${result.name || filename}, size=${result.size || stat.size} bytes`);
         return { url: result.url, name: result.name || filename, size: result.size || stat.size };
