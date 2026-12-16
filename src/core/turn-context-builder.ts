@@ -40,6 +40,8 @@ export interface BuildTurnContextParams {
   sessionType?: string;
   sessionRoute?: SessionRoute;
   executionScope?: ExecutionScope;
+  workspaceRoot?: string;
+  currentDirectory?: string;
   localDeviceGrant?: ScopedLocalDeviceGrant;
   deviceGrants?: ScopedDeviceGrant[];
   deviceSelection?: ScopedDeviceSelection;
@@ -130,6 +132,8 @@ export class TurnContextBuilder {
       sessionType: params.sessionType,
       sessionRoute: params.sessionRoute,
       executionScope: params.executionScope,
+      workspaceRoot: params.workspaceRoot,
+      currentDirectory: params.currentDirectory,
       localDeviceGrant: params.localDeviceGrant,
       deviceGrants: params.deviceGrants,
       deviceSelection: params.deviceSelection,

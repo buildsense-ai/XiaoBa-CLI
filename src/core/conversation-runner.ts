@@ -1316,6 +1316,8 @@ export class ConversationRunner {
       sessionKey,
       sessionType: this.toolExecutionContext?.surface,
       executionScope: this.toolExecutionContext?.executionScope,
+      workspaceRoot: this.toolExecutionContext?.workspaceRoot,
+      currentDirectory: this.toolExecutionContext?.getCurrentDirectory?.() || this.toolExecutionContext?.workingDirectory,
       localDeviceGrant: this.toolExecutionContext?.localDeviceGrant,
       deviceGrants: this.toolExecutionContext?.deviceGrants,
       deviceSelection: this.toolExecutionContext?.deviceSelection,

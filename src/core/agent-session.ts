@@ -51,6 +51,13 @@ import type { PendingUserInputProvider, TaskFollowupProvider } from './conversat
 import { resolveModelContextWindow } from '../utils/model-context-window';
 import { parseSessionKeyV2 } from './session-router';
 import {
+  ensureIsolatedUnavailableDir,
+  ensureIsolatedWorkspaceDirs,
+  isDirectoryAllowedForIsolatedCwd,
+  resolveIsolatedWorkspaceScope,
+  type IsolatedWorkspaceResolution,
+} from './workspace-isolation';
+import {
   classifyModelError,
   isModelImageSafetyError,
   type ModelErrorCategory,
@@ -351,6 +358,7 @@ export class AgentSession {
   private readonly metrics = new MetricsCollector();
   private resumeInFlight = false;
   private currentDirectory: string;
+  private activeIsolatedWorkspaceResolution: IsolatedWorkspaceResolution = { active: false };
   private creditTask?: CreditTaskRuntime;
   private creditTurnInFlight = false;
   private creditResumeOptions?: HandleMessageOptions;
@@ -520,14 +528,63 @@ export class AgentSession {
   private updateCurrentDirectory(directory: string): void {
     const resolved = path.resolve(directory);
     if (!this.isExistingDirectory(resolved)) return;
+    if (this.activeIsolatedWorkspaceResolution.active) {
+      if (!this.activeIsolatedWorkspaceResolution.ok) {
+        Logger.info(
+          `[会话 ${this.key}] 多用户隔离处于 fail-closed 状态，拒绝持久化工作目录: ${resolved}`,
+        );
+        return;
+      }
+      if (!isDirectoryAllowedForIsolatedCwd(resolved, this.activeIsolatedWorkspaceResolution.scope)) {
+        Logger.info(
+          `[会话 ${this.key}] 拒绝持久化越界工作目录: ${resolved} (允许范围: ${this.activeIsolatedWorkspaceResolution.scope.workDir}, ${this.activeIsolatedWorkspaceResolution.scope.tmpDir})`,
+        );
+        return;
+      }
+    }
     if (resolved === this.currentDirectory) return;
     this.currentDirectory = resolved;
     this.lifecycleManager.saveCurrentDirectory(resolved);
   }
 
   private resetCurrentDirectory(): void {
-    this.currentDirectory = this.defaultDirectory;
-    this.lifecycleManager.saveCurrentDirectory(this.defaultDirectory);
+    const target = this.activeIsolatedWorkspaceResolution.active
+      ? (this.activeIsolatedWorkspaceResolution.ok
+        ? this.activeIsolatedWorkspaceResolution.scope.workDir
+        : ensureIsolatedUnavailableDir(this.defaultDirectory, this.key))
+      : this.defaultDirectory;
+    this.currentDirectory = target;
+    if (!this.activeIsolatedWorkspaceResolution.active || this.activeIsolatedWorkspaceResolution.ok) {
+      this.lifecycleManager.saveCurrentDirectory(target);
+    }
+  }
+
+  private syncIsolatedWorkspaceForTurn(executionScope?: ExecutionScope): void {
+    const surface = this.sessionRoute?.source
+      || this.sessionType
+      || (this.key.startsWith('cc_') ? 'catscompany' : this.extractSessionType(this.key));
+    const resolution = resolveIsolatedWorkspaceScope(
+      this.defaultDirectory,
+      executionScope,
+      this.key,
+      process.env,
+      surface,
+    );
+    this.activeIsolatedWorkspaceResolution = resolution;
+    if (!resolution.active) {
+      return;
+    }
+    if (!resolution.ok) {
+      // Fail-closed: never fall back to the shared workspace root or keep a previous user's directory.
+      this.currentDirectory = ensureIsolatedUnavailableDir(this.defaultDirectory, this.key);
+      return;
+    }
+    ensureIsolatedWorkspaceDirs(resolution.scope);
+    if (!this.isExistingDirectory(this.currentDirectory)
+      || !isDirectoryAllowedForIsolatedCwd(this.currentDirectory, resolution.scope)) {
+      this.currentDirectory = resolution.scope.workDir;
+      this.lifecycleManager.saveCurrentDirectory(resolution.scope.workDir);
+    }
   }
 
   private extractSessionType(key: string): string {
@@ -1279,6 +1336,7 @@ export class AgentSession {
         }
 
         failurePhase = 'session_init';
+        this.syncIsolatedWorkspaceForTurn(executionScope);
         await this.init({
           callbacks,
           signal: this.activeAbortController.signal,
@@ -1853,6 +1911,7 @@ export class AgentSession {
     this.stopSubAgents('父会话 clear');
     this.messages = [];
     const state = this.lifecycleManager.clear();
+    this.activeIsolatedWorkspaceResolution = { active: false };
     this.currentDirectory = this.defaultDirectory;
     this.initialized = state.initialized;
     this.promptTrace = undefined;
