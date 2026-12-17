@@ -88,7 +88,7 @@ import { hostname, platform } from 'os';
 import * as fs from 'fs';
 import { ConfigManager } from '../utils/config';
 import { resolvePrimaryModelVisionCapability } from '../utils/model-capabilities';
-import { createCatsCoSessionRoute } from '../core/session-router';
+import { createCatsCoSessionRoute, parseSessionKeyV2 } from '../core/session-router';
 import { ReadTool } from '../tools/read-tool';
 import { GlobTool } from '../tools/glob-tool';
 import { GrepTool } from '../tools/grep-tool';
@@ -4359,6 +4359,47 @@ export class CatsCompanyBot {
     if (msg.serviceRunId) serviceRunReceiptRouter.complete(msg.serviceRunId);
   }
 
+  private buildReceiptExecutionScope(
+    sessionKey: string,
+    topic: string,
+    senderId: string,
+    text: string,
+    source: QueuedMessage['source'],
+  ): ExecutionScope {
+    const parsedV2 = parseSessionKeyV2(sessionKey);
+    const trimmedTopic = topic.trim();
+    const isGroup = parsedV2?.topicType === 'group'
+      || sessionKey.startsWith('cc_group:')
+      || sessionKey.startsWith('cc_group_')
+      || trimmedTopic.startsWith('grp_');
+    const isP2p = parsedV2?.topicType === 'p2p'
+      || sessionKey.startsWith('cc_user:')
+      || sessionKey.startsWith('cc_p2p_')
+      || trimmedTopic.startsWith('p2p_');
+    const envelope = createCatsCoMessageEnvelope({
+      topic,
+      senderId,
+      text,
+      isGroup,
+      botUid: this.botUid,
+    });
+    const baseScope = createExecutionScope(envelope);
+    const resolvedTopicType = isGroup ? 'group' : (isP2p ? 'p2p' : baseScope.topicType);
+    const receiptPermissionsSource = source === 'service_run_receipt' || source === 'compute_task_receipt'
+      ? source
+      : baseScope.permissionsSource;
+    return {
+      ...baseScope,
+      sessionKey: sessionKey || baseScope.sessionKey,
+      topicType: resolvedTopicType,
+      // Keep identityTrust as 'legacy_context' / isTrusted=false so platform receipt
+      // turns never escalate into server_canonical human-turn privileges; workspace
+      // isolation explicitly recognizes locally tracked receipt registrations via
+      // permissionsSource (which wire messages cannot forge in message-envelope.ts).
+      permissionsSource: receiptPermissionsSource,
+    };
+  }
+
   private enqueueServiceRunReceiptTurn(
     sessionKey: string,
     topic: string,
@@ -4373,7 +4414,7 @@ export class CatsCompanyBot {
       topic,
       senderId,
       seq: 0,
-      executionScope: createExecutionScope(createCatsCoMessageEnvelope({ topic, senderId, text })),
+      executionScope: this.buildReceiptExecutionScope(sessionKey, topic, senderId, text, source),
       receivedAt: Date.now(),
       source,
       ...(extras.fallbackSummary ? { fallbackSummary: extras.fallbackSummary } : {}),

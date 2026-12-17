@@ -235,6 +235,15 @@ export class ShellTool implements Tool {
     const remoteResult = await executeRouteIfRemote(context, route, 'execute_shell', 'execute_shell', args);
     if (remoteResult) return remoteResult;
 
+    const isolatedWorkspace = resolveContextIsolatedWorkspace(context);
+    if (isolatedWorkspace.active && !isolatedWorkspace.ok) {
+      return {
+        ok: false,
+        errorCode: 'PERMISSION_DENIED',
+        message: isolatedWorkspace.reason,
+      };
+    }
+
     if (description) {
       Logger.info(`Executing command: ${description}`);
     }
