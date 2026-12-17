@@ -28,6 +28,12 @@ export type IsolatedSendFileDecision =
   | { ok: false; errorCode: 'PERMISSION_DENIED'; message: string };
 
 const SAFE_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const INVALID_ACTOR_IDS = new Set(['unknown', 'unknown_actor']);
+const INVALID_TOPIC_IDS = new Set(['unknown', 'unknown_topic']);
+const TRUSTED_RECEIPT_PERMISSIONS_SOURCES = new Set([
+  'service_run_receipt',
+  'compute_task_receipt',
+]);
 
 export function isMultiUserWorkspaceIsolationEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = String(env[MULTI_USER_WORKSPACE_ISOLATION_ENV] ?? '').trim().toLowerCase();
@@ -84,7 +90,12 @@ export function resolveIsolatedWorkspaceScope(
     };
   }
 
-  if (executionScope.identityTrust !== 'server_canonical' || !executionScope.isTrusted) {
+  const isTrustedReceiptScope = TRUSTED_RECEIPT_PERMISSIONS_SOURCES.has(
+    String(executionScope.permissionsSource ?? '').trim(),
+  );
+  const isTrustedScope = (executionScope.identityTrust === 'server_canonical' && executionScope.isTrusted)
+    || isTrustedReceiptScope;
+  if (!isTrustedScope) {
     return {
       active: true,
       ok: false,
@@ -93,7 +104,7 @@ export function resolveIsolatedWorkspaceScope(
   }
 
   const rawActorUserId = String(executionScope.actorUserId ?? '').trim();
-  const userSegment = rawActorUserId.toLowerCase() === 'unknown'
+  const userSegment = INVALID_ACTOR_IDS.has(rawActorUserId.toLowerCase())
     ? null
     : sanitizeWorkspaceScopeSegment(rawActorUserId);
   if (!userSegment) {
@@ -136,7 +147,7 @@ export function resolveIsolatedWorkspaceScope(
 
   if (executionScope.topicType === 'group') {
     const rawTopicId = String(executionScope.topicId ?? '').trim();
-    const topicSegment = rawTopicId.toLowerCase() === 'unknown_topic'
+    const topicSegment = INVALID_TOPIC_IDS.has(rawTopicId.toLowerCase())
       ? null
       : sanitizeWorkspaceScopeSegment(rawTopicId);
     if (!topicSegment) {
@@ -214,9 +225,18 @@ export function isDirectoryAllowedForIsolatedCwd(
 }
 
 export function resolveContextIsolatedWorkspace(
-  context: Pick<ToolExecutionContext, 'workspaceRoot' | 'workingDirectory' | 'executionScope' | 'sessionId' | 'surface'>,
+  context: Pick<
+    ToolExecutionContext,
+    'workspaceRoot' | 'workingDirectory' | 'executionScope' | 'sessionId' | 'surface' | 'deviceRpcReceiver'
+  >,
   env: NodeJS.ProcessEnv = process.env,
 ): IsolatedWorkspaceResolution {
+  // Explicit-device RPC receivers (thin_tool_rpc / device_rpc) execute already-authorized
+  // remote tool calls on the target device's own working directory, not inside a shared
+  // cloud bot's agent_self multi-user workspace.
+  if (context.deviceRpcReceiver) {
+    return { active: false };
+  }
   const baseRoot = context.workspaceRoot || context.workingDirectory || process.cwd();
   return resolveIsolatedWorkspaceScope(
     baseRoot,
@@ -229,7 +249,10 @@ export function resolveContextIsolatedWorkspace(
 
 export function validateIsolatedSendFilePath(
   absolutePath: string,
-  context: Pick<ToolExecutionContext, 'workspaceRoot' | 'workingDirectory' | 'executionScope' | 'sessionId' | 'surface'>,
+  context: Pick<
+    ToolExecutionContext,
+    'workspaceRoot' | 'workingDirectory' | 'executionScope' | 'sessionId' | 'surface' | 'deviceRpcReceiver'
+  >,
   env: NodeJS.ProcessEnv = process.env,
 ): IsolatedSendFileDecision {
   const resolution = resolveContextIsolatedWorkspace(context, env);
@@ -274,7 +297,10 @@ export function validateIsolatedSendFilePath(
 
 export function withIsolatedTempEnvironment(
   env: NodeJS.ProcessEnv,
-  context: Pick<ToolExecutionContext, 'workspaceRoot' | 'workingDirectory' | 'executionScope' | 'sessionId' | 'surface'>,
+  context: Pick<
+    ToolExecutionContext,
+    'workspaceRoot' | 'workingDirectory' | 'executionScope' | 'sessionId' | 'surface' | 'deviceRpcReceiver'
+  >,
   flagEnv: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const resolution = resolveContextIsolatedWorkspace(context, flagEnv);

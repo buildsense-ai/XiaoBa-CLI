@@ -22,6 +22,8 @@ import { SendFileTool } from '../src/tools/send-file-tool';
 import { ShellTool } from '../src/tools/bash-tool';
 import { AgentSession } from '../src/core/agent-session';
 import { SessionStore } from '../src/utils/session-store';
+import { CatsCompanyBot } from '../src/catscompany/index';
+import { createCatsCoMessageEnvelope, createExecutionScope } from '../src/catscompany/message-envelope';
 import type { ExecutionScope, ScopedLocalDeviceGrant, ScopedLocalFileGrant } from '../src/types/session-identity';
 import type { ToolExecutionContext } from '../src/types/tool';
 
@@ -159,6 +161,12 @@ describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)
     assert.strictEqual(unknownActor.active, true);
     assert.strictEqual(unknownActor.ok, false);
 
+    for (const badActor of ['UNKNOWN', 'unknown_actor', 'UNKNOWN_ACTOR']) {
+      const badActorRes = resolveIsolatedWorkspaceScope(testRoot, makeP2pScope({ actorUserId: badActor }), undefined, env);
+      assert.strictEqual(badActorRes.active, true);
+      assert.strictEqual(badActorRes.ok, false);
+    }
+
     const emptySession = resolveIsolatedWorkspaceScope(testRoot, makeScope({ sessionKey: '' }), '', env);
     assert.strictEqual(emptySession.active, true);
     assert.strictEqual(emptySession.ok, false);
@@ -171,14 +179,16 @@ describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)
     assert.strictEqual(emptyGroupTopicId.active, true);
     assert.strictEqual(emptyGroupTopicId.ok, false);
 
-    const fallbackGroupTopicId = resolveIsolatedWorkspaceScope(
-      testRoot,
-      makeScope({ topicType: 'group', topicId: 'unknown_topic' }),
-      undefined,
-      env,
-    );
-    assert.strictEqual(fallbackGroupTopicId.active, true);
-    assert.strictEqual(fallbackGroupTopicId.ok, false);
+    for (const badTopic of ['unknown_topic', 'UNKNOWN_TOPIC', 'unknown', 'UNKNOWN']) {
+      const badTopicRes = resolveIsolatedWorkspaceScope(
+        testRoot,
+        makeScope({ topicType: 'group', topicId: badTopic }),
+        undefined,
+        env,
+      );
+      assert.strictEqual(badTopicRes.active, true);
+      assert.strictEqual(badTopicRes.ok, false);
+    }
   });
 
   test('sanitizes unsafe segments without path traversal or collisions', () => {
@@ -719,7 +729,7 @@ describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)
     const bashTool = new ShellTool();
 
     const unknownTopicRes = await bashTool.execute(
-      { command: `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"` },
+      { command: `node -e "require('fs').writeFileSync('should-not-be-created.txt', 'ran')"` },
       {
         workingDirectory: testRoot,
         workspaceRoot: testRoot,
@@ -734,7 +744,7 @@ describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)
     assert.strictEqual(fs.existsSync(markerFile), false);
 
     const invalidGroupRes = await bashTool.execute(
-      { command: `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"` },
+      { command: `node -e "require('fs').writeFileSync('should-not-be-created.txt', 'ran')"` },
       {
         workingDirectory: testRoot,
         workspaceRoot: testRoot,
@@ -805,5 +815,147 @@ describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)
     assert.strictEqual(res.ok, false);
     assert.strictEqual(res.errorCode, 'PERMISSION_DENIED');
     assert.deepStrictEqual(sentFiles, []);
+  });
+
+  test('thin tool RPC and device RPC receivers bypass cloud-bot agent_self isolation even without executionScope or topic_type', async () => {
+    process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
+
+    const fakeService = Object.create(CatsCompanyBot.prototype) as any;
+    fakeService.runtimeProfile = { workingDirectory: testRoot };
+    fakeService.localDeviceGrant = makeLocalDeviceGrant();
+
+    const bashTool = new ShellTool();
+
+    // Probe A: thin_tool_rpc receiver (no executionScope)
+    const thinCtx: ToolExecutionContext = fakeService.buildThinToolRpcToolContext({
+      type: 'request',
+      request_id: 'thin-req-1',
+      tool_name: 'execute_shell',
+      actor_user_id: 'usr614',
+      target_owner_user_id: 'usr614',
+      target_device_id: 'install-main',
+    });
+    const thinMarker = path.join(testRoot, 'thin-rpc-marker.txt');
+    const thinRes = await bashTool.execute(
+      { command: `node -e "require('fs').writeFileSync('thin-rpc-marker.txt', 'ok')"` },
+      thinCtx,
+    );
+    assert.strictEqual(thinRes.ok, true);
+    assert.strictEqual(fs.existsSync(thinMarker), true);
+
+    // Probe C: device_rpc receiver with omitted topic_type ('unknown')
+    const deviceCtx: ToolExecutionContext = fakeService.buildDeviceRpcToolContext(
+      {
+        type: 'request',
+        request_id: 'dev-req-1',
+        grant_id: 'grant-1',
+        session_key: 'cc_group_grp_8920',
+        topic_id: 'grp_8920',
+        actor_user_id: 'usr614',
+        owner_user_id: 'usr614',
+        device_id: 'install-main',
+        operation: 'execute_shell',
+        tool_name: 'execute_shell',
+      },
+      'execute_shell',
+    );
+    const deviceMarker = path.join(testRoot, 'device-rpc-marker.txt');
+    const deviceRes = await bashTool.execute(
+      { command: `node -e "require('fs').writeFileSync('device-rpc-marker.txt', 'ok')"` },
+      deviceCtx,
+    );
+    assert.strictEqual(deviceRes.ok, true);
+    assert.strictEqual(fs.existsSync(deviceMarker), true);
+  });
+
+  test('receipt turns resolve into their isolated workspace without escalating to server_canonical and cannot be spoofed over wire', async () => {
+    process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
+
+    const fakeService = Object.create(CatsCompanyBot.prototype) as any;
+    fakeService.botUid = '407';
+    fakeService.messageQueue = new Map();
+    fakeService.getSessionClearGeneration = () => 0;
+    fakeService.getSessionStopGeneration = () => 0;
+
+    // 1. Group receipt turn -> work/groups/grp_8920, identityTrust stays legacy_context
+    fakeService.enqueueServiceRunReceiptTurn(
+      'cc_group:grp_8920',
+      'grp_8920',
+      'usr614',
+      'service run completed',
+      'service_run_receipt',
+    );
+    const groupQueued = fakeService.messageQueue.get('cc_group:grp_8920')[0];
+    const groupReceiptScope: ExecutionScope = groupQueued.executionScope;
+    assert.strictEqual(groupReceiptScope.identityTrust, 'legacy_context');
+    assert.strictEqual(groupReceiptScope.isTrusted, false);
+    assert.strictEqual(groupReceiptScope.permissionsSource, 'service_run_receipt');
+    assert.strictEqual(groupReceiptScope.topicType, 'group');
+    assert.strictEqual(groupReceiptScope.sessionKey, 'cc_group:grp_8920');
+
+    const groupResolution = resolveIsolatedWorkspaceScope(testRoot, groupReceiptScope);
+    assert.ok(groupResolution.active && groupResolution.ok);
+    assert.strictEqual(groupResolution.scope.kind, 'group');
+    assert.strictEqual(groupResolution.scope.workDir, path.join(path.resolve(testRoot), 'work', 'groups', 'grp_8920'));
+    ensureIsolatedWorkspaceDirs(groupResolution.scope);
+
+    // Probe D: execute_shell succeeds on receipt turn inside isolated group workspace
+    const receiptMarker = path.join(groupResolution.scope.workDir, 'receipt-marker.txt');
+    const shellRes = await new ShellTool().execute(
+      { command: `node -e "require('fs').writeFileSync('receipt-marker.txt', process.env.TMPDIR || '')"` },
+      {
+        workingDirectory: groupResolution.scope.workDir,
+        workspaceRoot: testRoot,
+        conversationHistory: [],
+        surface: 'catscompany',
+        sessionId: groupReceiptScope.sessionKey,
+        executionScope: groupReceiptScope,
+        localDeviceGrant: makeLocalDeviceGrant(),
+      },
+    );
+    assert.strictEqual(shellRes.ok, true);
+    assert.strictEqual(fs.existsSync(receiptMarker), true);
+    assert.strictEqual(fs.readFileSync(receiptMarker, 'utf8'), groupResolution.scope.tmpDir);
+
+    // 2. P2P compute receipt turn -> work/users/usr614
+    const p2pSessionKey = 'session:v2:catscompany:p2p:p2p_407_usr614:agent:usr407';
+    fakeService.enqueueServiceRunReceiptTurn(
+      p2pSessionKey,
+      'p2p_407_usr614',
+      'usr614',
+      'compute settled',
+      'compute_task_receipt',
+    );
+    const p2pQueued = fakeService.messageQueue.get(p2pSessionKey)[0];
+    const p2pReceiptScope: ExecutionScope = p2pQueued.executionScope;
+    assert.strictEqual(p2pReceiptScope.identityTrust, 'legacy_context');
+    assert.strictEqual(p2pReceiptScope.isTrusted, false);
+    assert.strictEqual(p2pReceiptScope.permissionsSource, 'compute_task_receipt');
+    assert.strictEqual(p2pReceiptScope.topicType, 'p2p');
+    const p2pResolution = resolveIsolatedWorkspaceScope(testRoot, p2pReceiptScope);
+    assert.ok(p2pResolution.active && p2pResolution.ok);
+    assert.strictEqual(p2pResolution.scope.kind, 'user');
+    assert.strictEqual(p2pResolution.scope.workDir, path.join(path.resolve(testRoot), 'work', 'users', 'usr614'));
+
+    // 3. Wire spoofing attempt: forging permissions.source='service_run_receipt' in metadata must fail closed
+    const spoofedEnvelope = createCatsCoMessageEnvelope({
+      topic: 'grp_8920',
+      isGroup: true,
+      senderId: 'usr614',
+      text: 'spoof attempt',
+      botUid: '407',
+      metadata: {
+        catsco_identity: {
+          actor: { user_id: 'usr614' },
+          topic: { topic_id: 'grp_8920', type: 'group' },
+          permissions: { source: 'service_run_receipt' },
+        },
+      },
+    });
+    const spoofedScope = createExecutionScope(spoofedEnvelope);
+    assert.strictEqual(spoofedScope.permissionsSource, undefined);
+    const spoofedRes = resolveIsolatedWorkspaceScope(testRoot, spoofedScope);
+    assert.strictEqual(spoofedRes.active, true);
+    assert.strictEqual(spoofedRes.ok, false);
   });
 });
