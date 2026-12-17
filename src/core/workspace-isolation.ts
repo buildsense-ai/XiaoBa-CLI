@@ -6,9 +6,13 @@ import type { ToolExecutionContext } from '../types/tool';
 
 export const MULTI_USER_WORKSPACE_ISOLATION_ENV = 'XIAOBA_MULTI_USER_WORKSPACE_ISOLATION';
 
+export type IsolatedWorkspaceScopeKind = 'user' | 'group';
+
 export interface IsolatedWorkspaceScope {
+  kind: IsolatedWorkspaceScopeKind;
   baseRoot: string;
   userId: string;
+  topicId?: string;
   sessionKey: string;
   workDir: string;
   tmpDir: string;
@@ -88,7 +92,10 @@ export function resolveIsolatedWorkspaceScope(
     };
   }
 
-  const userSegment = sanitizeWorkspaceScopeSegment(executionScope.actorUserId);
+  const rawActorUserId = String(executionScope.actorUserId ?? '').trim();
+  const userSegment = rawActorUserId.toLowerCase() === 'unknown'
+    ? null
+    : sanitizeWorkspaceScopeSegment(rawActorUserId);
   if (!userSegment) {
     return {
       active: true,
@@ -108,16 +115,56 @@ export function resolveIsolatedWorkspaceScope(
   }
 
   const resolvedBaseRoot = path.resolve(baseRoot || process.cwd());
+  const tmpDir = path.join(resolvedBaseRoot, 'tmp', 'sessions', sessionSegment);
+
+  if (executionScope.topicType === 'p2p') {
+    const trimmedTopicId = String(executionScope.topicId ?? '').trim();
+    return {
+      active: true,
+      ok: true,
+      scope: {
+        kind: 'user',
+        baseRoot: resolvedBaseRoot,
+        userId: rawActorUserId,
+        topicId: trimmedTopicId || undefined,
+        sessionKey: String(rawSessionKey).trim(),
+        workDir: path.join(resolvedBaseRoot, 'work', 'users', userSegment),
+        tmpDir,
+      },
+    };
+  }
+
+  if (executionScope.topicType === 'group') {
+    const rawTopicId = String(executionScope.topicId ?? '').trim();
+    const topicSegment = rawTopicId.toLowerCase() === 'unknown_topic'
+      ? null
+      : sanitizeWorkspaceScopeSegment(rawTopicId);
+    if (!topicSegment) {
+      return {
+        active: true,
+        ok: false,
+        reason: '多用户工作区隔离已开启，但当前群聊请求缺少有效的 topicId，已拒绝访问本地工作区。',
+      };
+    }
+    return {
+      active: true,
+      ok: true,
+      scope: {
+        kind: 'group',
+        baseRoot: resolvedBaseRoot,
+        userId: rawActorUserId,
+        topicId: rawTopicId,
+        sessionKey: String(rawSessionKey).trim(),
+        workDir: path.join(resolvedBaseRoot, 'work', 'groups', topicSegment),
+        tmpDir,
+      },
+    };
+  }
+
   return {
     active: true,
-    ok: true,
-    scope: {
-      baseRoot: resolvedBaseRoot,
-      userId: executionScope.actorUserId.trim(),
-      sessionKey: String(rawSessionKey).trim(),
-      workDir: path.join(resolvedBaseRoot, 'work', 'users', userSegment),
-      tmpDir: path.join(resolvedBaseRoot, 'tmp', 'sessions', sessionSegment),
-    },
+    ok: false,
+    reason: '多用户工作区隔离已开启，但当前请求缺少有效的会话类型（p2p/group），已拒绝访问本地工作区。',
   };
 }
 
@@ -200,6 +247,19 @@ export function validateIsolatedSendFilePath(
     return { ok: true };
   }
 
+  if (scope.kind === 'group') {
+    return {
+      ok: false,
+      errorCode: 'PERMISSION_DENIED',
+      message: [
+        '该文件不在当前群聊的隔离工作区或当前会话临时目录内，已阻止通过 send_file 外发。',
+        `当前群聊共享目录: ${scope.workDir}`,
+        `当前会话临时目录: ${scope.tmpDir}`,
+        '如属于其他群聊、用户私聊目录或历史归档目录的文件，请勿发送；如为本群协作所需文件，请确认其位于当前群聊共享目录或让成员重新上传。',
+      ].join('\n'),
+    };
+  }
+
   return {
     ok: false,
     errorCode: 'PERMISSION_DENIED',
@@ -207,7 +267,7 @@ export function validateIsolatedSendFilePath(
       '该文件不在当前用户的隔离工作区或当前会话临时目录内，已阻止通过 send_file 外发。',
       `当前用户专属目录: ${scope.workDir}`,
       `当前会话临时目录: ${scope.tmpDir}`,
-      '如属于其他用户或历史归档目录的文件，请勿发送；如为当前用户自己的文件，请确认其位于当前专属目录或让用户重新上传。',
+      '如属于其他用户、群聊目录或历史归档目录的文件，请勿发送；如为当前用户自己的文件，请确认其位于当前专属目录或让用户重新上传。',
     ].join('\n'),
   };
 }

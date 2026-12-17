@@ -15,6 +15,7 @@ import { findCatsCoAttachmentCacheSessionRoot } from '../catscompany/attachment-
 import { renderMachineResourcesForPrompt } from '../utils/machine-resources';
 import {
   getIsolatedUnavailableDir,
+  isDirectoryAllowedForIsolatedCwd,
   resolveIsolatedWorkspaceScope,
   type IsolatedWorkspaceResolution,
 } from './workspace-isolation';
@@ -117,15 +118,22 @@ export function buildRuntimeContextText(
   const lines = [TRANSIENT_RUNTIME_CONTEXT_PREFIX];
   if (isolatedResolution?.active) {
     if (isolatedResolution.ok) {
-      lines.push('多用户工作区隔离已启用（当前为共享云端运行体）：');
-      lines.push(`- 当前用户专属工作目录：${isolatedResolution.scope.workDir}`);
-      lines.push(`- 当前会话专属临时目录：${isolatedResolution.scope.tmpDir}`);
-      lines.push('- 个人新建任务与产出默认在当前用户专属工作目录内创建与读写；严禁搜索、读取、引用或发送其他用户的目录、其他会话临时目录或历史归档目录中的文件。');
+      if (isolatedResolution.scope.kind === 'group') {
+        lines.push('多用户工作区隔离已启用（当前为共享云端运行体 · 群聊协作工作区）：');
+        lines.push(`- 当前群聊共享工作目录：${isolatedResolution.scope.workDir}`);
+        lines.push(`- 当前会话专属临时目录：${isolatedResolution.scope.tmpDir}`);
+        lines.push('- 本群的新建任务与协作产出默认在当前群聊共享工作目录内创建与读写（群内成员共用）；严禁搜索、读取、引用或发送其他群聊目录、个人私聊目录、其他会话临时目录或历史归档目录中的文件。');
+      } else {
+        lines.push('多用户工作区隔离已启用（当前为共享云端运行体 · 个人私聊工作区）：');
+        lines.push(`- 当前用户专属工作目录：${isolatedResolution.scope.workDir}`);
+        lines.push(`- 当前会话专属临时目录：${isolatedResolution.scope.tmpDir}`);
+        lines.push('- 个人新建任务与产出默认在当前用户专属工作目录内创建与读写；严禁搜索、读取、引用或发送其他用户的目录、其他群聊目录、其他会话临时目录或历史归档目录中的文件。');
+      }
       lines.push('');
     } else {
       lines.push('多用户工作区隔离已启用，但当前消息身份未通过服务端可信校验，本轮工作区已锁定（fail-closed）：');
       lines.push(`- 原因：${isolatedResolution.reason}`);
-      lines.push('- 本轮严禁搜索、读取、引用、写入或发送宿主机任何用户工作目录或公共根目录中的文件；请告知用户当前身份未通过校验并在有效 CatsCo 会话中重试。');
+      lines.push('- 本轮严禁搜索、读取、引用、写入或发送宿主机任何用户工作目录、群聊目录或公共根目录中的文件；请告知用户当前身份未通过校验并在有效 CatsCo 会话中重试。');
       lines.push('');
     }
   }
@@ -268,7 +276,9 @@ export function buildRuntimeContextSnapshot(params: BuildRuntimeContextParams): 
   );
   const agentCwd = isolatedResolution.active
     ? (isolatedResolution.ok
-      ? (params.currentDirectory || isolatedResolution.scope.workDir)
+      ? (params.currentDirectory && isDirectoryAllowedForIsolatedCwd(params.currentDirectory, isolatedResolution.scope)
+        ? params.currentDirectory
+        : isolatedResolution.scope.workDir)
       : getIsolatedUnavailableDir(baseRoot, params.executionScope?.sessionKey || params.sessionKey))
     : (params.currentDirectory || process.cwd());
 

@@ -25,7 +25,7 @@ import { SessionStore } from '../src/utils/session-store';
 import type { ExecutionScope, ScopedLocalDeviceGrant, ScopedLocalFileGrant } from '../src/types/session-identity';
 import type { ToolExecutionContext } from '../src/types/tool';
 
-describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
+describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)', () => {
   let testRoot: string;
   let prevFlag: string | undefined;
 
@@ -62,6 +62,16 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     };
   }
 
+  function makeP2pScope(overrides: Partial<ExecutionScope> = {}): ExecutionScope {
+    return makeScope({
+      sessionKey: 'cc_p2p_614',
+      topicId: 'p2p_407_614',
+      topicType: 'p2p',
+      actorUserId: '614',
+      ...overrides,
+    });
+  }
+
   function makeLocalDeviceGrant(): ScopedLocalDeviceGrant {
     return {
       kind: 'catscompany_body',
@@ -84,15 +94,38 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     assert.deepStrictEqual(res, { active: false });
   });
 
-  test('resolves per-user workDir and per-session tmpDir when enabled for CatsCo', () => {
+  test('resolves per-user workDir for p2p and per-group workDir for group chats when enabled', () => {
     const env = { [MULTI_USER_WORKSPACE_ISOLATION_ENV]: '1' };
-    const res = resolveIsolatedWorkspaceScope(testRoot, makeScope({ actorUserId: '614', sessionKey: 'cc_group_grp_8920' }), undefined, env);
-    assert.strictEqual(res.active, true);
-    assert.strictEqual(res.ok, true);
-    if (!res.active || !res.ok) throw new Error('expected ok');
 
-    assert.strictEqual(res.scope.workDir, path.join(path.resolve(testRoot), 'work', 'users', '614'));
-    assert.strictEqual(res.scope.tmpDir, path.join(path.resolve(testRoot), 'tmp', 'sessions', 'cc_group_grp_8920'));
+    const p2pRes = resolveIsolatedWorkspaceScope(testRoot, makeP2pScope({ actorUserId: '614', sessionKey: 'cc_p2p_614' }), undefined, env);
+    assert.strictEqual(p2pRes.active, true);
+    assert.strictEqual(p2pRes.ok, true);
+    if (!p2pRes.active || !p2pRes.ok) throw new Error('expected ok for p2p');
+    assert.strictEqual(p2pRes.scope.kind, 'user');
+    assert.strictEqual(p2pRes.scope.workDir, path.join(path.resolve(testRoot), 'work', 'users', '614'));
+    assert.strictEqual(p2pRes.scope.tmpDir, path.join(path.resolve(testRoot), 'tmp', 'sessions', 'cc_p2p_614'));
+
+    const groupResA = resolveIsolatedWorkspaceScope(
+      testRoot,
+      makeScope({ actorUserId: '614', topicId: 'grp_8920', sessionKey: 'cc_group_grp_8920' }),
+      undefined,
+      env,
+    );
+    const groupResB = resolveIsolatedWorkspaceScope(
+      testRoot,
+      makeScope({ actorUserId: '100', topicId: 'grp_8920', sessionKey: 'cc_group_grp_8920' }),
+      undefined,
+      env,
+    );
+    assert.strictEqual(groupResA.active && groupResA.ok, true);
+    assert.strictEqual(groupResB.active && groupResB.ok, true);
+    if (!groupResA.active || !groupResA.ok || !groupResB.active || !groupResB.ok) {
+      throw new Error('expected ok for group');
+    }
+    assert.strictEqual(groupResA.scope.kind, 'group');
+    assert.strictEqual(groupResA.scope.workDir, path.join(path.resolve(testRoot), 'work', 'groups', 'grp_8920'));
+    assert.strictEqual(groupResB.scope.workDir, groupResA.scope.workDir);
+    assert.strictEqual(groupResA.scope.tmpDir, path.join(path.resolve(testRoot), 'tmp', 'sessions', 'cc_group_grp_8920'));
   });
 
   test('non-CatsCo sources stay inactive even when flag is ON', () => {
@@ -122,9 +155,30 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     assert.strictEqual(emptyActor.active, true);
     assert.strictEqual(emptyActor.ok, false);
 
+    const unknownActor = resolveIsolatedWorkspaceScope(testRoot, makeP2pScope({ actorUserId: 'unknown' }), undefined, env);
+    assert.strictEqual(unknownActor.active, true);
+    assert.strictEqual(unknownActor.ok, false);
+
     const emptySession = resolveIsolatedWorkspaceScope(testRoot, makeScope({ sessionKey: '' }), '', env);
     assert.strictEqual(emptySession.active, true);
     assert.strictEqual(emptySession.ok, false);
+
+    const unknownTopicType = resolveIsolatedWorkspaceScope(testRoot, makeScope({ topicType: 'unknown' }), undefined, env);
+    assert.strictEqual(unknownTopicType.active, true);
+    assert.strictEqual(unknownTopicType.ok, false);
+
+    const emptyGroupTopicId = resolveIsolatedWorkspaceScope(testRoot, makeScope({ topicType: 'group', topicId: '   ' }), undefined, env);
+    assert.strictEqual(emptyGroupTopicId.active, true);
+    assert.strictEqual(emptyGroupTopicId.ok, false);
+
+    const fallbackGroupTopicId = resolveIsolatedWorkspaceScope(
+      testRoot,
+      makeScope({ topicType: 'group', topicId: 'unknown_topic' }),
+      undefined,
+      env,
+    );
+    assert.strictEqual(fallbackGroupTopicId.active, true);
+    assert.strictEqual(fallbackGroupTopicId.ok, false);
   });
 
   test('sanitizes unsafe segments without path traversal or collisions', () => {
@@ -154,41 +208,52 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     assert.ok(resolved.endsWith(path.join('nonexistent-dir', 'report.xlsx')));
   });
 
-  test('SendFileTool blocks cross-user, legacy work, data/sessions, and symlink escapes when enabled', async () => {
+  test('SendFileTool enables same-group collaboration while blocking cross-group, personal p2p, legacy, and symlink escapes', async () => {
     process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
 
-    const scopeA = makeScope({ actorUserId: '614', sessionKey: 'cc_group_grp_8920' });
-    const resolvedA = resolveIsolatedWorkspaceScope(testRoot, scopeA);
-    assert.ok(resolvedA.active && resolvedA.ok);
-    ensureIsolatedWorkspaceDirs(resolvedA.scope);
+    const groupScopeA = makeScope({ actorUserId: '614', topicId: 'grp_8920', sessionKey: 'cc_group_grp_8920' });
+    const groupScopeB = makeScope({ actorUserId: '100', topicId: 'grp_8920', sessionKey: 'cc_group_grp_8920' });
+    const resolvedGroup = resolveIsolatedWorkspaceScope(testRoot, groupScopeA);
+    assert.ok(resolvedGroup.active && resolvedGroup.ok);
+    ensureIsolatedWorkspaceDirs(resolvedGroup.scope);
 
-    // Prepare files in A's workspace, A's session tmp, B's workspace, legacy work/, and data/sessions/
-    const ownWorkFile = path.join(resolvedA.scope.workDir, 'my-report.xlsx');
-    const ownTmpFile = path.join(resolvedA.scope.tmpDir, 'draft.png');
-    const otherUserDir = path.join(testRoot, 'work', 'users', '100');
+    // Prepare files in grp_8920 (created by A), grp_8920 tmp, another group grp_5358,
+    // personal p2p workspaces for A and B, legacy work/, and data/sessions/
+    const groupSharedFile = path.join(resolvedGroup.scope.workDir, 'shared-campaign.xlsx');
+    const groupTmpFile = path.join(resolvedGroup.scope.tmpDir, 'draft.png');
+    const otherGroupDir = path.join(testRoot, 'work', 'groups', 'grp_5358');
+    const userADir = path.join(testRoot, 'work', 'users', '614');
+    const userBDir = path.join(testRoot, 'work', 'users', '100');
     const legacyDir = path.join(testRoot, 'work', 'reimbursement');
     const sessionsDir = path.join(testRoot, 'data', 'sessions');
-    fs.mkdirSync(otherUserDir, { recursive: true });
+    fs.mkdirSync(otherGroupDir, { recursive: true });
+    fs.mkdirSync(userADir, { recursive: true });
+    fs.mkdirSync(userBDir, { recursive: true });
     fs.mkdirSync(legacyDir, { recursive: true });
     fs.mkdirSync(sessionsDir, { recursive: true });
 
-    const otherUserFile = path.join(otherUserDir, 'secret.xlsx');
+    const otherGroupFile = path.join(otherGroupDir, 'other-group.xlsx');
+    const userAPrivateFile = path.join(userADir, 'a-private.xlsx');
+    const userBPrivateFile = path.join(userBDir, 'b-private.xlsx');
     const legacyFile = path.join(legacyDir, '未报销台账.xlsx');
     const sessionLogFile = path.join(sessionsDir, 'cc_group_grp_5358.jsonl');
 
-    fs.writeFileSync(ownWorkFile, 'own-work');
-    fs.writeFileSync(ownTmpFile, 'own-tmp');
-    fs.writeFileSync(otherUserFile, 'other-user');
+    fs.writeFileSync(groupSharedFile, 'group-shared');
+    fs.writeFileSync(groupTmpFile, 'group-tmp');
+    fs.writeFileSync(otherGroupFile, 'other-group');
+    fs.writeFileSync(userAPrivateFile, 'a-private');
+    fs.writeFileSync(userBPrivateFile, 'b-private');
     fs.writeFileSync(legacyFile, 'legacy-reimbursement');
     fs.writeFileSync(sessionLogFile, '{"secret":true}');
 
     const sentFiles: string[] = [];
-    const context: ToolExecutionContext = {
-      workingDirectory: resolvedA.scope.workDir,
+    // User B acts in the same group grp_8920
+    const groupContextB: ToolExecutionContext = {
+      workingDirectory: resolvedGroup.scope.workDir,
       workspaceRoot: testRoot,
       conversationHistory: [],
       surface: 'catscompany',
-      executionScope: scopeA,
+      executionScope: groupScopeB,
       localDeviceGrant: makeLocalDeviceGrant(),
       channel: {
         chatId: 'grp_8920',
@@ -201,53 +266,62 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
 
     const tool = new SendFileTool();
 
-    // 1. Own workDir file allowed
-    const okWork = await tool.execute({ file_path: 'my-report.xlsx', file_name: 'my-report.xlsx' }, context);
-    assert.strictEqual(okWork.ok, true);
+    // 1. User B can send the shared group file created during User A's turn
+    const okGroupWork = await tool.execute({ file_path: 'shared-campaign.xlsx', file_name: 'shared-campaign.xlsx' }, groupContextB);
+    assert.strictEqual(okGroupWork.ok, true);
 
-    // 2. Own session tmpDir file allowed
-    const okTmp = await tool.execute({ file_path: ownTmpFile, file_name: 'draft.png' }, context);
+    // 2. Group session tmpDir file allowed
+    const okTmp = await tool.execute({ file_path: groupTmpFile, file_name: 'draft.png' }, groupContextB);
     assert.strictEqual(okTmp.ok, true);
 
-    // 3. Other user's file blocked
-    const blockedOther = await tool.execute({ file_path: otherUserFile, file_name: 'secret.xlsx' }, context);
-    assert.strictEqual(blockedOther.ok, false);
-    assert.strictEqual(blockedOther.errorCode, 'PERMISSION_DENIED');
+    // 3. Another group's file blocked
+    const blockedOtherGroup = await tool.execute({ file_path: otherGroupFile, file_name: 'other-group.xlsx' }, groupContextB);
+    assert.strictEqual(blockedOtherGroup.ok, false);
+    assert.strictEqual(blockedOtherGroup.errorCode, 'PERMISSION_DENIED');
 
-    // 4. Legacy shared work/reimbursement file blocked
-    const blockedLegacy = await tool.execute({ file_path: legacyFile, file_name: '未报销台账.xlsx' }, context);
+    // 4. Personal P2P files (both A's and B's own) are blocked from leaking into group chat
+    const blockedUserA = await tool.execute({ file_path: userAPrivateFile, file_name: 'a-private.xlsx' }, groupContextB);
+    assert.strictEqual(blockedUserA.ok, false);
+    assert.strictEqual(blockedUserA.errorCode, 'PERMISSION_DENIED');
+
+    const blockedUserB = await tool.execute({ file_path: userBPrivateFile, file_name: 'b-private.xlsx' }, groupContextB);
+    assert.strictEqual(blockedUserB.ok, false);
+    assert.strictEqual(blockedUserB.errorCode, 'PERMISSION_DENIED');
+
+    // 5. Legacy shared work/reimbursement file blocked
+    const blockedLegacy = await tool.execute({ file_path: legacyFile, file_name: '未报销台账.xlsx' }, groupContextB);
     assert.strictEqual(blockedLegacy.ok, false);
     assert.strictEqual(blockedLegacy.errorCode, 'PERMISSION_DENIED');
 
-    // 5. Traversal via ../ blocked
+    // 6. Traversal via ../ blocked
     const blockedTraversal = await tool.execute(
       { file_path: '../../reimbursement/未报销台账.xlsx', file_name: '未报销台账.xlsx' },
-      context,
+      groupContextB,
     );
     assert.strictEqual(blockedTraversal.ok, false);
     assert.strictEqual(blockedTraversal.errorCode, 'PERMISSION_DENIED');
 
-    // 6. data/sessions/ blocked
-    const blockedSession = await tool.execute({ file_path: sessionLogFile, file_name: 'log.jsonl' }, context);
+    // 7. data/sessions/ blocked
+    const blockedSession = await tool.execute({ file_path: sessionLogFile, file_name: 'log.jsonl' }, groupContextB);
     assert.strictEqual(blockedSession.ok, false);
     assert.strictEqual(blockedSession.errorCode, 'PERMISSION_DENIED');
 
-    // 7. Symlink inside user's workDir pointing outside must be blocked
-    const symlinkPath = path.join(resolvedA.scope.workDir, 'escape-link.xlsx');
+    // 8. Symlink inside group workDir pointing outside must be blocked
+    const symlinkPath = path.join(resolvedGroup.scope.workDir, 'escape-link.xlsx');
     let symlinkCreated = false;
     try {
-      fs.symlinkSync(otherUserFile, symlinkPath);
+      fs.symlinkSync(otherGroupFile, symlinkPath);
       symlinkCreated = true;
     } catch {
       // Windows without Developer Mode / admin privilege may refuse symlink creation.
     }
     if (symlinkCreated) {
-      const blockedSymlink = await tool.execute({ file_path: symlinkPath, file_name: 'escape-link.xlsx' }, context);
+      const blockedSymlink = await tool.execute({ file_path: symlinkPath, file_name: 'escape-link.xlsx' }, groupContextB);
       assert.strictEqual(blockedSymlink.ok, false);
       assert.strictEqual(blockedSymlink.errorCode, 'PERMISSION_DENIED');
     }
 
-    // 8. Authorized current-session CatsCo attachment grant still allowed
+    // 9. Authorized current-session CatsCo attachment grant still allowed
     const attachmentDir = path.join(testRoot, 'tmp', 'downloads', 'cc_group_grp_8920');
     fs.mkdirSync(attachmentDir, { recursive: true });
     const attachmentFile = path.join(attachmentDir, 'uploaded.pdf');
@@ -263,12 +337,12 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       fileType: 'file',
       size: stat.size,
       mtimeMs: stat.mtimeMs,
-      sessionKey: scopeA.sessionKey,
-      topicId: scopeA.topicId,
-      topicType: scopeA.topicType,
-      actorUserId: scopeA.actorUserId,
-      agentId: scopeA.agentId,
-      agentBodyId: scopeA.agentBodyId,
+      sessionKey: groupScopeB.sessionKey,
+      topicId: groupScopeB.topicId,
+      topicType: groupScopeB.topicType,
+      actorUserId: groupScopeB.actorUserId,
+      agentId: groupScopeB.agentId,
+      agentBodyId: groupScopeB.agentBodyId,
       deviceBodyId: 'body-main',
       deviceInstallationId: 'install-main',
       identityTrust: 'server_canonical',
@@ -278,10 +352,39 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     };
     const okAttachment = await tool.execute(
       { file_path: attachmentFile, file_name: 'uploaded.pdf' },
-      { ...context, localFileGrants: [localGrant] },
+      { ...groupContextB, localFileGrants: [localGrant] },
     );
     assert.strictEqual(okAttachment.ok, true);
     assert.strictEqual(sentFiles.length, 3);
+
+    // 10. P2P chat isolates to work/users/<uid> and blocks other users and group dirs
+    const p2pScopeA = makeP2pScope({ actorUserId: '614', sessionKey: 'cc_p2p_614' });
+    const resolvedP2pA = resolveIsolatedWorkspaceScope(testRoot, p2pScopeA);
+    assert.ok(resolvedP2pA.active && resolvedP2pA.ok);
+    ensureIsolatedWorkspaceDirs(resolvedP2pA.scope);
+    const p2pContextA: ToolExecutionContext = {
+      workingDirectory: resolvedP2pA.scope.workDir,
+      workspaceRoot: testRoot,
+      conversationHistory: [],
+      surface: 'catscompany',
+      executionScope: p2pScopeA,
+      localDeviceGrant: makeLocalDeviceGrant(),
+      channel: {
+        chatId: 'p2p_407_614',
+        sendText: async () => {},
+        sendFile: async (_chatId, filePath) => {
+          sentFiles.push(filePath);
+        },
+      },
+    };
+    const okOwnP2p = await tool.execute({ file_path: 'a-private.xlsx', file_name: 'a-private.xlsx' }, p2pContextA);
+    assert.strictEqual(okOwnP2p.ok, true);
+    const blockedOtherUserInP2p = await tool.execute({ file_path: userBPrivateFile, file_name: 'b-private.xlsx' }, p2pContextA);
+    assert.strictEqual(blockedOtherUserInP2p.ok, false);
+    assert.strictEqual(blockedOtherUserInP2p.errorCode, 'PERMISSION_DENIED');
+    const blockedGroupInP2p = await tool.execute({ file_path: groupSharedFile, file_name: 'shared-campaign.xlsx' }, p2pContextA);
+    assert.strictEqual(blockedGroupInP2p.ok, false);
+    assert.strictEqual(blockedGroupInP2p.errorCode, 'PERMISSION_DENIED');
   });
 
   test('SendFileTool preserves legacy behavior when isolation flag is OFF', async () => {
@@ -362,15 +465,18 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     assert.deepStrictEqual(persisted, [ownSubdir]);
   });
 
-  test('AgentSession resets stale cwd to isolated user workDir, blocks out-of-scope persistence, and switches on speaker change', () => {
+  test('AgentSession keeps shared group cwd across speakers, resets stale user/legacy cwd, and isolates p2p to users/<uid>', () => {
     process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
 
     const legacyReimbursement = path.join(testRoot, 'work', 'reimbursement');
+    const staleUserDir = path.join(testRoot, 'work', 'users', '614');
     fs.mkdirSync(legacyReimbursement, { recursive: true });
+    fs.mkdirSync(staleUserDir, { recursive: true });
 
-    const sessionKey = `cc_group_grp_iso_${Date.now()}`;
+    const topicId = `grp_iso_${Date.now()}`;
+    const sessionKey = `cc_group_${topicId}`;
     const store = SessionStore.getInstance();
-    store.saveRuntimeState(sessionKey, { currentDirectory: legacyReimbursement });
+    store.saveRuntimeState(sessionKey, { currentDirectory: staleUserDir });
 
     const session = new AgentSession(
       sessionKey,
@@ -390,39 +496,39 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     );
 
     try {
-      // Initial loaded cwd was the stale legacy directory
-      assert.strictEqual((session as any).currentDirectory, legacyReimbursement);
+      // Initial loaded cwd was the stale per-user directory from legacy state
+      assert.strictEqual((session as any).currentDirectory, staleUserDir);
 
-      // Sync for User 614 resets stale cwd into work/users/614
-      const scope614 = makeScope({ actorUserId: '614', sessionKey });
+      // Sync for User 614 in group resets stale cwd into work/groups/<topicId>
+      const scope614 = makeScope({ actorUserId: '614', topicId, sessionKey });
       (session as any).syncIsolatedWorkspaceForTurn(scope614);
-      const expected614 = path.join(path.resolve(testRoot), 'work', 'users', '614');
-      assert.strictEqual((session as any).currentDirectory, expected614);
-      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected614);
+      const expectedGroupDir = path.join(path.resolve(testRoot), 'work', 'groups', topicId);
+      assert.strictEqual((session as any).currentDirectory, expectedGroupDir);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expectedGroupDir);
 
-      // Attempting to persist out-of-scope legacy dir is rejected
+      // Attempting to persist out-of-scope legacy or personal user dir is rejected
       (session as any).updateCurrentDirectory(legacyReimbursement);
-      assert.strictEqual((session as any).currentDirectory, expected614);
-      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected614);
+      (session as any).updateCurrentDirectory(staleUserDir);
+      assert.strictEqual((session as any).currentDirectory, expectedGroupDir);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expectedGroupDir);
 
-      // Subdirectory inside user 614's workspace is accepted
-      const sub614 = path.join(expected614, 'reimbursement');
-      fs.mkdirSync(sub614, { recursive: true });
-      (session as any).updateCurrentDirectory(sub614);
-      assert.strictEqual((session as any).currentDirectory, sub614);
+      // Subdirectory inside the group's shared workspace is accepted
+      const subCampaign = path.join(expectedGroupDir, 'campaign');
+      fs.mkdirSync(subCampaign, { recursive: true });
+      (session as any).updateCurrentDirectory(subCampaign);
+      assert.strictEqual((session as any).currentDirectory, subCampaign);
 
-      // Deleted in-scope subdirectory resets cleanly back to work/users/614 on next turn
-      fs.rmSync(sub614, { recursive: true, force: true });
-      (session as any).syncIsolatedWorkspaceForTurn(scope614);
-      assert.strictEqual((session as any).currentDirectory, expected614);
-      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected614);
-
-      // Switching speaker to User 100 moves cwd to work/users/100
-      const scope100 = makeScope({ actorUserId: '100', sessionKey });
+      // Switching speaker to User 100 in the SAME group preserves the shared group subdir
+      const scope100 = makeScope({ actorUserId: '100', topicId, sessionKey });
       (session as any).syncIsolatedWorkspaceForTurn(scope100);
-      const expected100 = path.join(path.resolve(testRoot), 'work', 'users', '100');
-      assert.strictEqual((session as any).currentDirectory, expected100);
-      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected100);
+      assert.strictEqual((session as any).currentDirectory, subCampaign);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, subCampaign);
+
+      // Deleted in-scope subdirectory resets cleanly back to work/groups/<topicId> on next turn
+      fs.rmSync(subCampaign, { recursive: true, force: true });
+      (session as any).syncIsolatedWorkspaceForTurn(scope100);
+      assert.strictEqual((session as any).currentDirectory, expectedGroupDir);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expectedGroupDir);
 
       // Missing executionScope on legacy cc_ session enters per-session fail-closed quarantine dir (NOT shared testRoot)
       // and keeps updateCurrentDirectory blocked so cwd cannot escape back to the shared root.
@@ -441,7 +547,7 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
       (session as any).updateCurrentDirectory(legacyReimbursement);
       (session as any).updateCurrentDirectory(testRoot);
       assert.strictEqual((session as any).currentDirectory, unavailableDir);
-      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expected100);
+      assert.strictEqual(store.loadRuntimeState(sessionKey).currentDirectory, expectedGroupDir);
     } finally {
       store.deleteRuntimeState(sessionKey);
       store.deleteSession(sessionKey);
@@ -461,36 +567,63 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     assert.strictEqual(isDirectoryAllowedForIsolatedCwd(path.join(testRoot, 'work', 'users', '999'), res.scope), false);
   });
 
-  test('runtime-context injects isolation guidance and isolated agent_self cwd when enabled', () => {
-    const scope = makeScope();
+  test('runtime-context injects group vs p2p isolation guidance and clamps stale agent_self cwd', () => {
+    const groupScope = makeScope();
+    const p2pScope = makeP2pScope();
     const offMsg = buildRuntimeContextMessage({
-      sessionKey: scope.sessionKey,
+      sessionKey: groupScope.sessionKey,
       sessionType: 'catscompany',
-      executionScope: scope,
+      executionScope: groupScope,
       workspaceRoot: testRoot,
     });
     assert.ok(offMsg && typeof offMsg.content === 'string');
     assert.ok(!offMsg.content.includes('多用户工作区隔离已启用'));
 
     process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
-    const onMsg = buildRuntimeContextMessage({
-      sessionKey: scope.sessionKey,
+    const groupMsg = buildRuntimeContextMessage({
+      sessionKey: groupScope.sessionKey,
       sessionType: 'catscompany',
-      executionScope: scope,
+      executionScope: groupScope,
       workspaceRoot: testRoot,
     });
-    assert.ok(onMsg && typeof onMsg.content === 'string');
-    assert.ok(onMsg.content.includes('多用户工作区隔离已启用'));
-    assert.ok(onMsg.content.includes(path.join(path.resolve(testRoot), 'work', 'users', '614')));
-    assert.ok(onMsg.content.includes(path.join(path.resolve(testRoot), 'tmp', 'sessions', 'cc_group_grp_8920')));
+    assert.ok(groupMsg && typeof groupMsg.content === 'string');
+    assert.ok(groupMsg.content.includes('群聊协作工作区'));
+    assert.ok(groupMsg.content.includes(path.join(path.resolve(testRoot), 'work', 'groups', 'grp_8920')));
+    assert.ok(groupMsg.content.includes(path.join(path.resolve(testRoot), 'tmp', 'sessions', 'cc_group_grp_8920')));
 
-    const snapshot = buildRuntimeContextSnapshot({
-      sessionKey: scope.sessionKey,
+    // Stale personal currentDirectory is clamped back to group workDir in snapshot
+    const groupSnapshot = buildRuntimeContextSnapshot({
+      sessionKey: groupScope.sessionKey,
       sessionType: 'catscompany',
-      executionScope: scope,
+      executionScope: groupScope,
+      workspaceRoot: testRoot,
+      currentDirectory: path.join(path.resolve(testRoot), 'work', 'users', '614'),
+    });
+    assert.strictEqual(
+      groupSnapshot?.executionTargets[0]?.cwd,
+      path.join(path.resolve(testRoot), 'work', 'groups', 'grp_8920'),
+    );
+
+    const p2pMsg = buildRuntimeContextMessage({
+      sessionKey: p2pScope.sessionKey,
+      sessionType: 'catscompany',
+      executionScope: p2pScope,
       workspaceRoot: testRoot,
     });
-    assert.strictEqual(snapshot?.executionTargets[0]?.cwd, path.join(path.resolve(testRoot), 'work', 'users', '614'));
+    assert.ok(p2pMsg && typeof p2pMsg.content === 'string');
+    assert.ok(p2pMsg.content.includes('个人私聊工作区'));
+    assert.ok(p2pMsg.content.includes(path.join(path.resolve(testRoot), 'work', 'users', '614')));
+
+    const p2pSnapshot = buildRuntimeContextSnapshot({
+      sessionKey: p2pScope.sessionKey,
+      sessionType: 'catscompany',
+      executionScope: p2pScope,
+      workspaceRoot: testRoot,
+    });
+    assert.strictEqual(
+      p2pSnapshot?.executionTargets[0]?.cwd,
+      path.join(path.resolve(testRoot), 'work', 'users', '614'),
+    );
 
     // Fail-closed: untrusted CatsCo scope still injects explicit isolation-locked guidance and quarantine cwd
     const untrustedScope = makeScope({ identityTrust: 'legacy_context', isTrusted: false });
@@ -502,14 +635,14 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     });
     assert.ok(failClosedMsg && typeof failClosedMsg.content === 'string');
     assert.ok(failClosedMsg.content.includes('本轮工作区已锁定（fail-closed）'));
-    assert.ok(!failClosedMsg.content.includes('work/users/614'));
+    assert.ok(!failClosedMsg.content.includes('work/groups/grp_8920'));
 
     const failClosedSnapshot = buildRuntimeContextSnapshot({
       sessionKey: untrustedScope.sessionKey,
       sessionType: 'catscompany',
       executionScope: untrustedScope,
       workspaceRoot: testRoot,
-      currentDirectory: path.join(path.resolve(testRoot), 'work', 'users', '614'),
+      currentDirectory: path.join(path.resolve(testRoot), 'work', 'groups', 'grp_8920'),
     });
     assert.strictEqual(
       failClosedSnapshot?.executionTargets[0]?.cwd,
@@ -560,7 +693,7 @@ describe('Multi-user workspace isolation (Strategy Y + Plan 1)', () => {
     const runtimeMsg = messages.find(m => m.role === 'system' && String(m.content).includes('[transient_runtime_context]'));
     assert.ok(runtimeMsg, 'expected refreshed runtime context message');
     assert.ok(String(runtimeMsg.content).includes(resolved.scope.workDir));
-    assert.ok(!String(runtimeMsg.content).includes(path.join(process.cwd(), 'work', 'users', '614')));
+    assert.ok(!String(runtimeMsg.content).includes(path.join(process.cwd(), 'work', 'groups', 'grp_8920')));
   });
 
   test('validateIsolatedSendFilePath fails closed when CatsCo executionScope is untrusted', () => {
