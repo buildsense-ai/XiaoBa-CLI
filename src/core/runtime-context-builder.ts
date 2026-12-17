@@ -131,9 +131,9 @@ export function buildRuntimeContextText(
       }
       lines.push('');
     } else {
-      lines.push('多用户工作区隔离已启用，但当前消息身份未通过服务端可信校验，本轮工作区已锁定（fail-closed）：');
+      lines.push('多用户工作区隔离已启用，当前会话工作区校验未通过，本轮工作区已锁定（fail-closed）：');
       lines.push(`- 原因：${isolatedResolution.reason}`);
-      lines.push('- 本轮严禁搜索、读取、引用、写入或发送宿主机任何用户工作目录、群聊目录或公共根目录中的文件；请告知用户当前身份未通过校验并在有效 CatsCo 会话中重试。');
+      lines.push('- 本轮严禁搜索、读取、引用、写入或发送宿主机任何用户工作目录、群聊目录或公共根目录中的文件；请告知用户当前会话无法确认安全工作区，并在有效的 CatsCo 私聊或群聊会话中重试。');
       lines.push('');
     }
   }

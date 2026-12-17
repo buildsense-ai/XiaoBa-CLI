@@ -7,7 +7,10 @@ import { resolveToolPath } from '../utils/tool-path-resolver';
 import { resolveLocalFileAccess, resolveLocalFileReference } from './local-file-gateway';
 import { resolveOutboundTarget } from './outbound-gateway';
 import { formatCatsCoVisiblePath, isCatsCoToolGatewayContext } from './tool-gateway';
-import { validateIsolatedSendFilePath } from '../core/workspace-isolation';
+import {
+  resolveContextIsolatedWorkspace,
+  validateIsolatedSendFilePath,
+} from '../core/workspace-isolation';
 
 export class SendFileTool implements Tool {
   definition: ToolDefinition = {
@@ -105,6 +108,15 @@ export class SendFileTool implements Tool {
         ok: false,
         errorCode: earlyTarget.errorCode,
         message: earlyTarget.message,
+      };
+    }
+
+    const isolatedWorkspace = resolveContextIsolatedWorkspace(context);
+    if (isolatedWorkspace.active && !isolatedWorkspace.ok) {
+      return {
+        ok: false,
+        errorCode: 'PERMISSION_DENIED',
+        message: isolatedWorkspace.reason,
       };
     }
 

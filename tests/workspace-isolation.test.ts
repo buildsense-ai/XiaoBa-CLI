@@ -712,4 +712,98 @@ describe('Multi-user workspace isolation (Strategy X: p2p->users, group->groups)
       assert.strictEqual(decision.errorCode, 'PERMISSION_DENIED');
     }
   });
+
+  test('ShellTool blocks local execution without spawning when isolation fails closed (unknown topicType / invalid group topicId)', async () => {
+    process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
+    const markerFile = path.join(testRoot, 'should-not-be-created.txt');
+    const bashTool = new ShellTool();
+
+    const unknownTopicRes = await bashTool.execute(
+      { command: `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"` },
+      {
+        workingDirectory: testRoot,
+        workspaceRoot: testRoot,
+        conversationHistory: [],
+        surface: 'catscompany',
+        executionScope: makeScope({ topicType: 'unknown' }),
+        localDeviceGrant: makeLocalDeviceGrant(),
+      },
+    );
+    assert.strictEqual(unknownTopicRes.ok, false);
+    assert.strictEqual(unknownTopicRes.errorCode, 'PERMISSION_DENIED');
+    assert.strictEqual(fs.existsSync(markerFile), false);
+
+    const invalidGroupRes = await bashTool.execute(
+      { command: `node -e "require('fs').writeFileSync(${JSON.stringify(markerFile)}, 'ran')"` },
+      {
+        workingDirectory: testRoot,
+        workspaceRoot: testRoot,
+        conversationHistory: [],
+        surface: 'catscompany',
+        executionScope: makeScope({ topicType: 'group', topicId: 'unknown_topic' }),
+        localDeviceGrant: makeLocalDeviceGrant(),
+      },
+    );
+    assert.strictEqual(invalidGroupRes.ok, false);
+    assert.strictEqual(invalidGroupRes.errorCode, 'PERMISSION_DENIED');
+    assert.strictEqual(fs.existsSync(markerFile), false);
+  });
+
+  test('SendFileTool fails closed on unknown topicType even when a matching attachment grant is present', async () => {
+    process.env[MULTI_USER_WORKSPACE_ISOLATION_ENV] = '1';
+
+    const unknownScope = makeScope({ topicType: 'unknown', topicId: 'weird_topic', sessionKey: 'cc_unknown_weird_topic' });
+    const attachmentDir = path.join(testRoot, 'tmp', 'downloads', 'cc_unknown_weird_topic');
+    fs.mkdirSync(attachmentDir, { recursive: true });
+    const attachmentFile = path.join(attachmentDir, 'uploaded.pdf');
+    fs.writeFileSync(attachmentFile, 'pdf-bytes');
+    const stat = fs.statSync(attachmentFile);
+    const now = Date.now();
+    const localGrant: ScopedLocalFileGrant = {
+      kind: 'catscompany_attachment',
+      source: 'catscompany',
+      attachmentRef: 'catsco_attachment:att-unknown',
+      filePath: attachmentFile,
+      fileName: 'uploaded.pdf',
+      fileType: 'file',
+      size: stat.size,
+      mtimeMs: stat.mtimeMs,
+      sessionKey: unknownScope.sessionKey,
+      topicId: unknownScope.topicId,
+      topicType: unknownScope.topicType,
+      actorUserId: unknownScope.actorUserId,
+      agentId: unknownScope.agentId,
+      agentBodyId: unknownScope.agentBodyId,
+      deviceBodyId: 'body-main',
+      deviceInstallationId: 'install-main',
+      identityTrust: 'server_canonical',
+      operations: ['read_file', 'send_file'],
+      createdAt: now,
+      expiresAt: now + 60_000,
+    };
+
+    const sentFiles: string[] = [];
+    const res = await new SendFileTool().execute(
+      { file_path: attachmentFile, file_name: 'uploaded.pdf' },
+      {
+        workingDirectory: testRoot,
+        workspaceRoot: testRoot,
+        conversationHistory: [],
+        surface: 'catscompany',
+        executionScope: unknownScope,
+        localDeviceGrant: makeLocalDeviceGrant(),
+        localFileGrants: [localGrant],
+        channel: {
+          chatId: unknownScope.topicId,
+          sendText: async () => {},
+          sendFile: async (_chatId, filePath) => {
+            sentFiles.push(filePath);
+          },
+        },
+      },
+    );
+    assert.strictEqual(res.ok, false);
+    assert.strictEqual(res.errorCode, 'PERMISSION_DENIED');
+    assert.deepStrictEqual(sentFiles, []);
+  });
 });
