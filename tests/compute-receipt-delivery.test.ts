@@ -429,6 +429,116 @@ test('结算后作业回执不再向模型提供 send_file，旧调用指回本�
   assert.deepEqual(advertised, [['catsco_compute'], ['catsco_compute'], ['send_file', 'catsco_compute']]);
 });
 
+test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 ready 机器上取包', async t => {
+  const { CatsCoMcpToolBridge } = await import('../src/mcp/mcp-tool-bridge');
+  const { ToolManager } = await import('../src/tools/tool-manager');
+  const { bot } = harness(t);
+  const manager = new ToolManager(process.cwd(), {}, { enabledToolNames: [] });
+  const route = { sessionId: SESSION_KEY, channel: { chatId: TOPIC }, executionScope: { actorUserId: '38' } };
+  const catalog = { mode: 'ecs', action: 'software_catalog' };
+  const software_id = 'blender@4.5.18/linux-x64';
+  const quote_id = `ecs_${'9'.repeat(32)}`;
+  const fetch = { mode: 'ecs', action: 'software_fetch', quote_id, machine_index: 1, software_id };
+  let failure: 'remote' | 'transport' | undefined;
+  const calls: Record<string, unknown>[] = [];
+  const bridge = new CatsCoMcpToolBridge({
+    toolManager: manager, resolveEndpoint: () => ({ url: 'https://mock.invalid', token: 'mock' }),
+    onComputeTaskPending: info => computeTaskReceiptRouter.track(info),
+    createClient: () => ({
+      listTools: async () => [{ name: 'catsco_compute' }], close: async () => {},
+      callTool: async (_, args) => {
+        if (failure === 'transport') throw new Error('https://private.invalid/secret');
+        if (failure === 'remote') return { isError: true, contentText: 'failed: /private/secret' };
+        calls.push(args);
+        return { isError: false, contentText: '', structured: args.action === 'software_catalog'
+          ? { packages: [{ software_id }] } : { quote_id, path: '/private/package' } };
+      },
+    }),
+  });
+  await bridge.refresh();
+  const tool = manager.getTool('catsco_compute')!;
+  const run = (args: object, context = route) => tool.execute(args, context as any);
+  assert.equal((await run(catalog)).sensitiveContent, true);
+  trackQuote(quote_id);
+  assert.equal((await run({ mode: 'ecs', action: 'confirm', quote_id })).ok, true);
+  const unconfirmed = `ecs_${'8'.repeat(32)}`;
+  trackQuote(unconfirmed);
+  const results: any[] = [];
+  let detached!: Promise<any>;
+  const session = bot.sessionManager.get(SESSION_KEY);
+  const ready = { kind: 'ecs', event: 'ready', receipt_id: 'software-ready', quote_id, machine_index: 1 };
+  const denied: any[] = [];
+  session.handleRuntimeObservation = async () => {
+    denied.push(await run(fetch));
+    return { text: 'done', visibleToUser: true };
+  };
+  await bot.handleComputeTaskReceipt({ ...ready, receipt_id: 'no-machine', machine_index: undefined });
+  await bot.handleComputeTaskReceipt({ ...ready, receipt_id: 'not-ready', event: 'expiring' });
+  assert.deepEqual(denied.map(result => result.errorCode), ['ecs_receipt_scope', 'ecs_receipt_scope']);
+  session.handleRuntimeObservation = async () => {
+    results.push(await run(catalog), await run(fetch));
+    detached = new Promise(resolve => setImmediate(() => resolve(run(fetch))));
+    for (const bad of [{ quote_id: unconfirmed }, { machine_index: 0 }, { machine_index: undefined },
+      { machine_index: '1' }, { software_id: '' }, { software_id: 'https://example.invalid/a' },
+      { command: 'echo test' }, { path: '/private' }, { deliver_to_chat: true }, { Action: 'exec' }]) {
+      results.push(await run({ ...fetch, ...bad }));
+    }
+    for (const action of ['quote', 'confirm', 'extend', 'credentials', 'unknown']) {
+      results.push(await run({ mode: 'ecs', action, quote_id }));
+    }
+    results.push(await run(fetch, { ...route, sessionId: 'other' }),
+      await run(fetch, { ...route, channel: { chatId: 'other' } }),
+      await run(catalog, { ...route, sessionId: 'other' }), await run({ ...catalog, quote_id: unconfirmed }),
+      await run({ ...catalog, command: 'echo test' }), await run({ mode: 'ecs', action: 'exec' }));
+    computeTaskReceiptRouter.consume({ kind: 'ecs', quote_id, receipt_id: 'closing', event: 'settled' });
+    results.push(await run(fetch));
+    return { text: 'done', visibleToUser: true };
+  };
+  await bot.handleComputeTaskReceipt(ready);
+  results.push(await detached);
+  computeTaskReceiptRouter.complete(quote_id, 'closing');
+  session.handleRuntimeObservation = async () => {
+    results.push(await run({ ...fetch, quote_id: unconfirmed }));
+    return { text: 'done', visibleToUser: true };
+  };
+  await bot.handleComputeTaskReceipt({ ...ready, quote_id: unconfirmed, receipt_id: 'unconfirmed' });
+  assert.equal(results[0].sensitiveContent, true);
+  assert.equal(results[1].sensitiveContent, true);
+  assert.match(results[1].content, /private\/package/);
+  for (const result of results.slice(2)) assert.equal(result.errorCode, 'ecs_receipt_scope');
+  assert.deepEqual(calls, [catalog, { mode: 'ecs', action: 'confirm', quote_id }, catalog, fetch]);
+  for (const kind of ['transport', 'remote'] as const) {
+    failure = kind;
+    const error = await run(catalog);
+    assert.equal(error.ok, false);
+    assert.doesNotMatch(JSON.stringify(error), /private|secret/);
+  }
+});
+
+test('ECS 软件库：实时事件和历史过程块只展示模式与动作，不转发参数及结果', async t => {
+  const { extractContentBlocks } = await import('../src/catscompany/content-blocks');
+  const { bot } = harness(t);
+  const live: unknown[] = [];
+  bot.sender.sendToolUse = async (_: string, id: string, name: string, input: object) => live.push({ id, name, input });
+  bot.sender.sendToolResult = async (_: string, id: string, content: string) => live.push({ id, content });
+  const callbacks = (CatsCompanyBot.prototype as any).buildSessionCallbacks.call(bot, TOPIC);
+  const secret = 'https://mock.invalid/pkg?token=secret /private/package raw receipt password';
+  const name = 'catsco_compute';
+  for (const action of ['software_catalog', 'software_fetch']) {
+    const input = { mode: 'ecs', action, software_id: secret, progress: { output: secret } };
+    await callbacks.onToolStart(name, action, input);
+    await callbacks.onToolEnd(name, action, secret);
+    const blocks = extractContentBlocks([
+      { role: 'assistant', content: '', tool_calls: [{ id: action, type: 'function', function: { name, arguments: JSON.stringify(input) } }] },
+      { role: 'tool', tool_call_id: action, content: secret },
+    ]);
+    assert.deepEqual(blocks[0].input, { mode: 'ecs', action });
+    assert.deepEqual(live.at(-2), { id: action, name, input: blocks[0].input });
+    assert.match(String(blocks[1].content), /已隐藏/);
+    assert.doesNotMatch(JSON.stringify({ blocks, live }), /mock.invalid|private|secret|receipt|password/);
+  }
+});
+
 test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保留回执，提醒和产物回原会话', async t => {
   const { CatsCoMcpToolBridge } = await import('../src/mcp/mcp-tool-bridge');
   const { ToolManager } = await import('../src/tools/tool-manager');
