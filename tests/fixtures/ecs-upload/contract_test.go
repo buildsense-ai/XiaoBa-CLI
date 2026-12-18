@@ -33,7 +33,7 @@ func TestECSChatArchive(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	source := filepath.Join(dir, "primes.bin")
+	source := filepath.Join(dir, "primes.unsupported")
 	if err := os.WriteFile(source, input, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +58,7 @@ func TestECSChatArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer z.Close()
-	if len(z.File) != 1 || z.File[0].Name != "primes.bin" || z.File[0].UncompressedSize64 != uint64(len(input)) {
+	if len(z.File) != 1 || z.File[0].Name != "primes.unsupported" || z.File[0].UncompressedSize64 != uint64(len(input)) {
 		t.Fatal("unexpected archive entries or size")
 	}
 	f, err := z.File[0].Open()
@@ -70,7 +70,7 @@ func TestECSChatArchive(t *testing.T) {
 	if err != nil || !bytes.Equal(got, input) {
 		t.Fatalf("archive data mismatch: %v", err)
 	}
-	t.Logf("direct .bin rejected; uploaded ZIP round trip: %d bytes, sha256=%x", len(got), sha256.Sum256(got))
+	t.Logf("direct .unsupported rejected; uploaded ZIP round trip: %d bytes, sha256=%x", len(got), sha256.Sum256(got))
 }
 
 const exercise = `
@@ -87,7 +87,7 @@ const client = { callTool: async (tool, args) => {
   assert.equal(tool, 'catsco_compute');
   const offset = args.offset_bytes;
   const end = Math.min(offset + args.max_bytes, bytes.length);
-  return { structured: { name: 'primes.bin', artifact_id: 'result', size: bytes.length, sha256,
+  return { structured: { name: 'primes.unsupported', artifact_id: 'result', size: bytes.length, sha256,
     offset_bytes: offset, content_base64: bytes.subarray(offset, end).toString('base64'),
     next_offset_bytes: end < bytes.length ? end : undefined } };
 } };
