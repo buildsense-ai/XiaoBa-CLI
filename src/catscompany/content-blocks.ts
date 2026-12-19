@@ -30,8 +30,26 @@ function truncate(s: string, max: number): string {
   return s.slice(0, max) + `...(${s.length} chars)`;
 }
 
+// Share the same projection between live progress and replayed code-mode blocks.
+// Tool results can contain signed URLs or machine-local paths, including on errors.
+export class SoftwareToolDisplay {
+  private readonly calls = new Set<string>();
+
+  input(name: string, id: string, input: Record<string, unknown>): Record<string, unknown> {
+    if (name !== 'catsco_compute' || input?.mode !== 'ecs'
+      || (input.action !== 'software_catalog' && input.action !== 'software_fetch')) return input;
+    this.calls.add(id);
+    return { mode: 'ecs', action: input.action };
+  }
+
+  result(id?: string): string | undefined {
+    return id !== undefined && this.calls.delete(id) ? '软件库调用详情已隐藏。' : undefined;
+  }
+}
+
 export function extractContentBlocks(newMessages: Message[]): CatsContentBlock[] {
   const blocks: CatsContentBlock[] = [];
+  const software = new SoftwareToolDisplay();
 
   for (const msg of newMessages) {
     if (msg.role === 'assistant') {
@@ -48,7 +66,7 @@ export function extractContentBlocks(newMessages: Message[]): CatsContentBlock[]
           } catch {
             input = { raw: tc.function.arguments };
           }
-          blocks.push({ type: 'tool_use', id: tc.id, name, input });
+          blocks.push({ type: 'tool_use', id: tc.id, name, input: software.input(name, tc.id, input) });
         }
       }
 
@@ -61,7 +79,7 @@ export function extractContentBlocks(newMessages: Message[]): CatsContentBlock[]
       blocks.push({
         type: 'tool_result',
         tool_use_id: msg.tool_call_id,
-        content,
+        content: software.result(msg.tool_call_id) ?? content,
       });
     }
   }
