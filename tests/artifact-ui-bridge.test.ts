@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import {
+  ARTIFACT_UI_BRIDGE_ERROR_CODES,
   ArtifactUIBridgeClient,
   ArtifactUIBridgeError,
   normalizeArtifactBridgeActorUid,
@@ -857,5 +858,100 @@ describe('Per-turn tail context and AgentSession runtime plumbing', () => {
       executionScope: makeTrustedScope('p2p_7_43', 'usr8'),
     });
     assert.equal(otherUserResolver, undefined);
+  });
+
+  test('ignores legacy V1 gateway-webmcp tools_sync with empty or non-UI-Bridge tools and evicts stale bridge on downgrade', async () => {
+    const client = new CatsClient({
+      serverUrl: 'ws://127.0.0.1:0/ws',
+      apiKey: 'test-key',
+      bodyId: 'body-1',
+    });
+    (client as any).ws = { readyState: 1, send: () => {}, close: () => {} };
+
+    // 1. Legacy V1 gateway-webmcp tools_sync with empty tools[] is ignored
+    (client as any).handleMessage({
+      artifact_webmcp: {
+        type: 'tools_sync',
+        bridge_id: 'awm_legacy_empty',
+        app_id: 'legacy-app-1',
+        topic_id: 'p2p_7_43',
+        actor_user_id: 'usr7',
+        tools: [],
+      },
+    });
+    assert.equal(client.getActiveArtifactUIBridge('p2p_7_43', 'usr7'), undefined);
+
+    // 2. Legacy V1 gateway-webmcp tools_sync with custom non-UI-Bridge tools is ignored
+    (client as any).handleMessage({
+      artifact_webmcp: {
+        type: 'tools_sync',
+        bridge_id: 'awm_legacy_custom',
+        app_id: 'legacy-app-2',
+        topic_id: 'p2p_7_43',
+        actor_user_id: 'usr7',
+        tools: [{ name: 'legacy_search' }, { name: 'submit_annotation' }],
+      },
+    });
+    assert.equal(client.getActiveArtifactUIBridge('p2p_7_43', 'usr7'), undefined);
+
+    // 3. Active UI Bridge that later re-syncs non-UI-Bridge tools is evicted and rejects pending calls
+    (client as any).handleMessage({
+      artifact_webmcp: {
+        type: 'tools_sync',
+        bridge_id: 'awm_v2_downgrade',
+        app_id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+        topic_id: 'p2p_7_43',
+        actor_user_id: 'usr7',
+        tools: [{ name: 'ui.snapshot' }, { name: 'ui.act' }],
+      },
+    });
+    assert.equal(client.getActiveArtifactUIBridge('p2p_7_43', 'usr7')?.bridgeId, 'awm_v2_downgrade');
+
+    const pending = client.callArtifactUIBridge('awm_v2_downgrade', 'ui.snapshot', {}, 5_000);
+    (client as any).handleMessage({
+      artifact_webmcp: {
+        type: 'tools_sync',
+        bridge_id: 'awm_v2_downgrade',
+        app_id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+        topic_id: 'p2p_7_43',
+        actor_user_id: 'usr7',
+        tools: [],
+      },
+    });
+    assert.equal(client.getActiveArtifactUIBridge('p2p_7_43', 'usr7'), undefined);
+    await assert.rejects(pending, (err: any) => err?.code === ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN);
+
+    // 4. Non-catscompany executionScope is rejected by sidebar_ui_* tools
+    (client as any).handleMessage({
+      artifact_webmcp: {
+        type: 'tools_sync',
+        bridge_id: 'awm_v2_scope',
+        app_id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+        topic_id: 'p2p_7_43',
+        actor_user_id: 'usr7',
+        tools: [{ name: 'ui.snapshot' }],
+      },
+    });
+    const manager = new ToolManager('/tmp/xiaoba-ui-bridge-non-cc', {
+      surface: 'catscompany',
+      artifactUIBridge: client.getArtifactUIBridgeRuntime(),
+      executionScope: {
+        ...makeTrustedScope('p2p_7_43', 'usr7'),
+        source: 'cli' as any,
+      },
+    });
+    const nonCcRes = await manager.executeTool({
+      id: 'call-non-cc',
+      type: 'function',
+      function: { name: 'sidebar_ui_snapshot', arguments: '{}' },
+    });
+    assert.equal(nonCcRes.ok, false);
+    assert.equal(nonCcRes.errorCode, ARTIFACT_UI_BRIDGE_ERROR_CODES.NOT_OPEN);
+
+    // 5. Explicit client.disconnect() immediately evicts active bridges and fails pending calls
+    const pendingBeforeDisconnect = client.callArtifactUIBridge('awm_v2_scope', 'ui.snapshot', {}, 5_000);
+    client.disconnect();
+    assert.equal(client.getActiveArtifactUIBridge('p2p_7_43', 'usr7'), undefined);
+    await assert.rejects(pendingBeforeDisconnect, (err: any) => err?.code === ARTIFACT_UI_BRIDGE_ERROR_CODES.TRANSPORT_CLOSED);
   });
 });

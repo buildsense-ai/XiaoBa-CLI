@@ -1733,6 +1733,7 @@ export class CatsClient extends EventEmitter {
     this.clearReadyTimeout();
     this.awaitingReady = false;
     this.stopHeartbeat();
+    this.artifactUIBridge.handleDisconnect();
     this.ws?.close();
   }
 }

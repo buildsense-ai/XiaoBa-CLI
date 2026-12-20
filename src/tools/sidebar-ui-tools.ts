@@ -42,7 +42,7 @@ function resolveScopedBridge(
 ): { ok: true; bridge: ArtifactUIBridgeRecord } | { ok: false; result: ToolExecutionResult } {
   const runtime = context.artifactUIBridge;
   const scope = context.executionScope;
-  if (!runtime || !scope || !scope.isTrusted || !scope.topicId || !scope.actorUserId) {
+  if (!runtime || !scope || scope.source !== 'catscompany' || !scope.isTrusted || !scope.topicId || !scope.actorUserId) {
     return notOpenResult();
   }
 

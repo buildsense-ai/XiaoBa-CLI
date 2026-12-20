@@ -8,6 +8,12 @@ import { Logger } from '../utils/logger';
 
 export const DEFAULT_ARTIFACT_UI_BRIDGE_TIMEOUT_MS = 25_000;
 
+export const UI_BRIDGE_TOOL_NAMES = new Set<string>([
+  'ui.snapshot',
+  'ui.act',
+  'ui.diagnostics',
+]);
+
 export const ARTIFACT_UI_BRIDGE_ERROR_CODES = {
   NOT_OPEN: 'UI_BRIDGE_NOT_OPEN',
   GENERIC_ERROR: 'UI_BRIDGE_ERROR',
@@ -157,6 +163,21 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
         && Boolean((entry as Record<string, unknown>).name)
       ))
       : [];
+
+    const hasUIBridgeTool = tools.some(tool => UI_BRIDGE_TOOL_NAMES.has(tool.name));
+    if (!hasUIBridgeTool) {
+      if (this.byBridgeId.has(bridgeId)) {
+        this.removeBridge(bridgeId);
+        this.rejectPendingCallsForBridge(
+          bridgeId,
+          new ArtifactUIBridgeError(
+            ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN,
+            `${ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN}: Sidebar bridge no longer exposes UI Bridge tools`,
+          ),
+        );
+      }
+      return;
+    }
 
     const record: ArtifactUIBridgeRecord = {
       bridgeId,
