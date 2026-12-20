@@ -29,6 +29,7 @@ import {
   type LocalControlSessionStatus,
 } from './local-control-server';
 import { WakeupDispatcher, type WakeupDispatchOutcome } from './wakeup-dispatcher';
+import { createSidebarUITools } from '../tools/sidebar-ui-tools';
 import { WakeupStore, validateCatsCoWakeupRoute, type WakeupInboxRecord, type WakeupRevokeReason } from './wakeup-store';
 import { WatchBranchManager, type WatchBranchWakeupBridge } from '../core/watch-branch-manager';
 import { normalizeTargetDeviceId, parseExplicitTargetDeviceId, WatchBranchStore } from '../core/watch-branch-store';
@@ -685,11 +686,19 @@ function combineAbortSignals(signals: AbortSignal[]): AbortSignal {
 }
 
 export function createCatsCompanyRuntime(sessionTTL?: number): AdapterRuntimeBundle {
-  return createAdapterRuntime({
+  const bundle = createAdapterRuntime({
     surface: 'catscompany',
     sessionTTL,
     promptSnapshotMode: 'mutable-identity',
   });
+  // CatsCo sidebar UI Bridge tools are channel-native static capabilities; ensure
+  // older saved runtime-profile.json `tools.enabled` lists do not silently drop them.
+  for (const tool of createSidebarUITools()) {
+    if (!bundle.services.toolManager.hasTool(tool.definition.name)) {
+      bundle.services.toolManager.registerTool(tool);
+    }
+  }
+  return bundle;
 }
 
 export function shouldActivateCatsCompanyMessage(
@@ -5803,16 +5812,24 @@ export class CatsCompanyBot {
       || executionScope.topicId !== topic || normalizeCatsUid(executionScope.agentId) !== agentUid
       || !msg.senderId || normalizeCatsUid(executionScope.actorUserId) !== normalizeCatsUid(msg.senderId)) return;
     const actorUid = normalizeCatsUid(executionScope.actorUserId);
-    const initialBridge = this.bot?.getActiveArtifactUIBridge?.(topic, actorUid);
+    const uiBridgeToolsAvailable = !this.agentServices?.toolManager
+      || this.agentServices.toolManager.hasTool('sidebar_ui_snapshot');
+    const initialBridge = uiBridgeToolsAvailable
+      ? this.bot?.getActiveArtifactUIBridge?.(topic, actorUid)
+      : undefined;
     if (!sidebarArtifact && !initialBridge) return;
     return async (workspaceRoot, signal) => {
       if (normalizeCatsUid(this.botUid) !== agentUid || this.shuttingDown) return;
       if (signal?.aborted) return;
-      const liveBridge = this.bot?.getActiveArtifactUIBridge?.(topic, actorUid);
+      const liveBridge = uiBridgeToolsAvailable
+        ? this.bot?.getActiveArtifactUIBridge?.(topic, actorUid)
+        : undefined;
       if (sidebarArtifact) {
         const location = await locateSidebarArtifactProject(sidebarArtifact, workspaceRoot);
         if (signal?.aborted || this.shuttingDown || normalizeCatsUid(this.botUid) !== agentUid) return;
-        const resolvedLiveBridge = this.bot?.getActiveArtifactUIBridge?.(topic, actorUid) ?? liveBridge;
+        const resolvedLiveBridge = uiBridgeToolsAvailable
+          ? (this.bot?.getActiveArtifactUIBridge?.(topic, actorUid) ?? liveBridge)
+          : undefined;
         if (!resolvedLiveBridge) {
           return { ...sidebarArtifact, ...location };
         }

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, test } from 'node:test';
 import {
   ARTIFACT_UI_BRIDGE_ERROR_CODES,
@@ -14,7 +17,7 @@ import { buildSidebarArtifactHint, isSidebarArtifactHint } from '../src/core/sid
 import { OpenAIProvider } from '../src/providers/openai-provider';
 import { AnthropicProvider } from '../src/providers/anthropic-provider';
 import { AgentSession } from '../src/core/agent-session';
-import { CatsCompanyBot } from '../src/catscompany/index';
+import { CatsCompanyBot, createCatsCompanyRuntime } from '../src/catscompany/index';
 import type { AIService } from '../src/core/ai-service';
 import type { Message } from '../src/types';
 import type { ExecutionScope } from '../src/types/session-identity';
@@ -953,5 +956,41 @@ describe('Per-turn tail context and AgentSession runtime plumbing', () => {
     client.disconnect();
     assert.equal(client.getActiveArtifactUIBridge('p2p_7_43', 'usr7'), undefined);
     await assert.rejects(pendingBeforeDisconnect, (err: any) => err?.code === ARTIFACT_UI_BRIDGE_ERROR_CODES.TRANSPORT_CLOSED);
+  });
+
+  test('createCatsCompanyRuntime registers static sidebar_ui_* tools even when legacy runtime-profile.json omits them', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-legacy-profile-'));
+    const profilePath = path.join(tmpDir, 'runtime-profile.json');
+    fs.writeFileSync(profilePath, JSON.stringify({
+      schemaVersion: 1,
+      profile: {
+        workingDirectory: tmpDir,
+        tools: {
+          enabled: ['read_file', 'execute_shell', 'skill'],
+        },
+      },
+    }), 'utf-8');
+
+    const prevPath = process.env.XIAOBA_RUNTIME_PROFILE_PATH;
+    process.env.XIAOBA_RUNTIME_PROFILE_PATH = profilePath;
+    t.after(() => {
+      if (prevPath === undefined) delete process.env.XIAOBA_RUNTIME_PROFILE_PATH;
+      else process.env.XIAOBA_RUNTIME_PROFILE_PATH = prevPath;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const runtime = createCatsCompanyRuntime();
+    const names = runtime.services.toolManager.getToolDefinitions().map(d => d.name);
+    assert.ok(names.includes('sidebar_ui_snapshot'));
+    assert.ok(names.includes('sidebar_ui_act'));
+    assert.ok(names.includes('sidebar_ui_diagnostics'));
+
+    // Also verify buildSidebarArtifactHint explicitly prefers sidebar_ui_* over artifact-cli when bridge is live
+    const hint = buildSidebarArtifactHint({
+      id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+      title: '协作任务看板',
+      uiBridge: { bridgeId: 'awm_pref_1', title: '协作任务看板' },
+    });
+    assert.match(String(hint.content), /Prefer these sidebar_ui_\* tools over artifact-cli/);
   });
 });

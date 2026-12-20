@@ -144,6 +144,10 @@ export class ToolManager implements ToolExecutor {
     this.tools.delete(name);
   }
 
+  hasTool(name: string): boolean {
+    return this.tools.has(name);
+  }
+
   setContextDefaults(contextDefaults: Partial<ToolExecutionContext>): void {
     this.contextDefaults = {
       ...this.contextDefaults,

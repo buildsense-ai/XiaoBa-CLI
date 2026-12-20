@@ -293,3 +293,11 @@ export class SidebarUIDiagnosticsTool implements Tool {
     return invokeUIBridgeMethod('ui.diagnostics', args, {}, context);
   }
 }
+
+export function createSidebarUITools(): Tool[] {
+  return [
+    new SidebarUISnapshotTool(),
+    new SidebarUIActTool(),
+    new SidebarUIDiagnosticsTool(),
+  ];
+}
