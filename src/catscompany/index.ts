@@ -2849,6 +2849,7 @@ export class CatsCompanyBot {
           currentUserApprovalInputs: [currentUserApprovalInputFromCatsMessage(msg)],
           artifactContextRef: msg.artifactContextRef,
           resolveSidebarArtifact: this.createSidebarArtifactResolver(msg),
+          artifactUIBridge: this.bot?.getArtifactUIBridgeRuntime?.(),
           artifactTaskRef: msg.artifactTaskRef,
           skillConnectorGrants: msg.skillConnectorGrants,
           localDeviceGrant: this.localDeviceGrant,
@@ -5642,6 +5643,7 @@ export class CatsCompanyBot {
             currentUserApprovalInputs: msg.approvalInput ? [msg.approvalInput] : null,
             artifactContextRef: msg.artifactContextRef,
             resolveSidebarArtifact: this.createSidebarArtifactResolver(msg),
+            artifactUIBridge: this.bot?.getArtifactUIBridgeRuntime?.(),
             artifactTaskRef: msg.artifactTaskRef,
             skillConnectorGrants: msg.skillConnectorGrants,
             localDeviceGrant: this.localDeviceGrant,
@@ -5796,16 +5798,49 @@ export class CatsCompanyBot {
   private createSidebarArtifactResolver(msg: Pick<QueuedMessage, 'sidebarArtifact' | 'topic' | 'senderId' | 'executionScope'>): SidebarArtifactResolver | undefined {
     const { sidebarArtifact, topic, executionScope } = msg;
     const agentUid = normalizeCatsUid(this.botUid);
-    if (!sidebarArtifact || !agentUid || executionScope?.source !== 'catscompany'
+    if (!agentUid || executionScope?.source !== 'catscompany'
       || executionScope.identityTrust !== 'server_canonical' || !executionScope.isTrusted
       || executionScope.topicId !== topic || normalizeCatsUid(executionScope.agentId) !== agentUid
       || !msg.senderId || normalizeCatsUid(executionScope.actorUserId) !== normalizeCatsUid(msg.senderId)) return;
+    const actorUid = normalizeCatsUid(executionScope.actorUserId);
+    const initialBridge = this.bot?.getActiveArtifactUIBridge?.(topic, actorUid);
+    if (!sidebarArtifact && !initialBridge) return;
     return async (workspaceRoot, signal) => {
       if (normalizeCatsUid(this.botUid) !== agentUid || this.shuttingDown) return;
       if (signal?.aborted) return;
-      const location = await locateSidebarArtifactProject(sidebarArtifact, workspaceRoot);
-      if (signal?.aborted || this.shuttingDown || normalizeCatsUid(this.botUid) !== agentUid) return;
-      return { ...sidebarArtifact, ...location };
+      const liveBridge = this.bot?.getActiveArtifactUIBridge?.(topic, actorUid);
+      if (sidebarArtifact) {
+        const location = await locateSidebarArtifactProject(sidebarArtifact, workspaceRoot);
+        if (signal?.aborted || this.shuttingDown || normalizeCatsUid(this.botUid) !== agentUid) return;
+        const resolvedLiveBridge = this.bot?.getActiveArtifactUIBridge?.(topic, actorUid) ?? liveBridge;
+        if (!resolvedLiveBridge) {
+          return { ...sidebarArtifact, ...location };
+        }
+        const bridgeTitle = resolvedLiveBridge.title
+          || (!resolvedLiveBridge.appId || resolvedLiveBridge.appId === sidebarArtifact.id ? sidebarArtifact.title : undefined)
+          || resolvedLiveBridge.appId;
+        return {
+          ...sidebarArtifact,
+          ...location,
+          uiBridge: {
+            bridgeId: resolvedLiveBridge.bridgeId,
+            appId: resolvedLiveBridge.appId || sidebarArtifact.id,
+            title: bridgeTitle,
+          },
+        };
+      }
+      if (!liveBridge) return;
+      const appId = liveBridge.appId || liveBridge.bridgeId;
+      const title = liveBridge.title || liveBridge.appId || 'Sidebar App';
+      return {
+        id: appId,
+        title,
+        uiBridge: {
+          bridgeId: liveBridge.bridgeId,
+          appId: liveBridge.appId || undefined,
+          title: liveBridge.title || title,
+        },
+      };
     };
   }
 

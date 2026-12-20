@@ -240,6 +240,8 @@ export interface HandleMessageOptions {
   wakeupRecordId?: string;
   /** Session-scoped Watch Branch tool & urgent-observation runtime. */
   watchBranchRuntime?: import('../types/tool').WatchBranchToolRuntime;
+  /** Trusted CatsCo sidebar UI Bridge runtime handle scoped to the active turn. */
+  artifactUIBridge?: import('../types/tool').ArtifactUIBridgeRuntime;
 }
 
 export interface HandleExternalWakeupOptions extends HandleMessageOptions {
@@ -1181,6 +1183,7 @@ export class AgentSession {
       let skipMemoryBranch: boolean | undefined;
       let wakeupRecordId: string | undefined;
       let watchBranchRuntime: import('../types/tool').WatchBranchToolRuntime | undefined;
+      let artifactUIBridge: import('../types/tool').ArtifactUIBridgeRuntime | undefined;
 
       if (callbacksOrOptions) {
         if (
@@ -1208,6 +1211,7 @@ export class AgentSession {
           || 'skipMemoryBranch' in callbacksOrOptions
           || 'wakeupRecordId' in callbacksOrOptions
           || 'watchBranchRuntime' in callbacksOrOptions
+          || 'artifactUIBridge' in callbacksOrOptions
         ) {
           // 新签名 HandleMessageOptions
           const opts = callbacksOrOptions as HandleMessageOptions;
@@ -1238,6 +1242,7 @@ export class AgentSession {
           skipMemoryBranch = opts.skipMemoryBranch;
           wakeupRecordId = opts.wakeupRecordId;
           watchBranchRuntime = opts.watchBranchRuntime;
+          artifactUIBridge = opts.artifactUIBridge;
         } else {
           // 旧签名 SessionCallbacks
           callbacks = callbacksOrOptions as SessionCallbacks;
@@ -1382,6 +1387,7 @@ export class AgentSession {
             skipMemoryBranch,
             wakeupRecordId,
             watchBranchRuntime,
+            artifactUIBridge,
             deferActivityTurnEnd: true,
           });
           finishDeferredActivityTurn = result.finishActivityTurn;
