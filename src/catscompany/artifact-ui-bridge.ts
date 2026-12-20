@@ -8,6 +8,18 @@ import { Logger } from '../utils/logger';
 
 export const DEFAULT_ARTIFACT_UI_BRIDGE_TIMEOUT_MS = 25_000;
 
+export const ARTIFACT_UI_BRIDGE_ERROR_CODES = {
+  NOT_OPEN: 'UI_BRIDGE_NOT_OPEN',
+  GENERIC_ERROR: 'UI_BRIDGE_ERROR',
+  INVALID_REQUEST: 'invalid_request',
+  PAGE_NOT_OPEN: 'page_not_open',
+  STALE_REF: 'stale_ref',
+  ABORTED: 'aborted',
+  TIMEOUT: 'timeout',
+  TRANSPORT_CLOSED: 'transport_closed',
+  TOOL_ERROR: 'tool_error',
+} as const;
+
 export interface ArtifactWebMcpErrorPayload {
   code: string;
   message: string;
@@ -167,10 +179,10 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
     this.rejectPendingCallsForBridge(
       bridgeId,
       new ArtifactUIBridgeError(
-        'page_not_open',
+        ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN,
         reason
-          ? `page_not_open: Artifact sidebar page detached (${reason})`
-          : 'page_not_open: Artifact sidebar page detached',
+          ? `${ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN}: Artifact sidebar page detached (${reason})`
+          : `${ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN}: Artifact sidebar page detached`,
       ),
     );
   }
@@ -193,13 +205,13 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
       : undefined;
     const error = rawError
       ? {
-          code: String(rawError.code ?? 'tool_error').trim() || 'tool_error',
+          code: String(rawError.code ?? ARTIFACT_UI_BRIDGE_ERROR_CODES.TOOL_ERROR).trim() || ARTIFACT_UI_BRIDGE_ERROR_CODES.TOOL_ERROR,
           message: String(rawError.message ?? 'Artifact UI Bridge tool call failed').trim() || 'Artifact UI Bridge tool call failed',
         }
       : undefined;
 
     const isError = Boolean(raw.is_error) || Boolean(error);
-    if (isError && error?.code === 'page_not_open') {
+    if (isError && error?.code === ARTIFACT_UI_BRIDGE_ERROR_CODES.PAGE_NOT_OPEN) {
       this.removeBridge(pending.bridgeId);
     }
 
@@ -247,10 +259,10 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
     const bridgeId = String(params.bridgeId ?? '').trim();
     const name = String(params.name ?? '').trim();
     if (!bridgeId || !name) {
-      throw new ArtifactUIBridgeError('invalid_request', 'bridgeId and tool name are required');
+      throw new ArtifactUIBridgeError(ARTIFACT_UI_BRIDGE_ERROR_CODES.INVALID_REQUEST, 'bridgeId and tool name are required');
     }
     if (params.abortSignal?.aborted) {
-      throw new ArtifactUIBridgeError('aborted', 'Artifact UI Bridge tool call was aborted');
+      throw new ArtifactUIBridgeError(ARTIFACT_UI_BRIDGE_ERROR_CODES.ABORTED, 'Artifact UI Bridge tool call was aborted');
     }
 
     const callId = buildCallId();
@@ -262,7 +274,7 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
       const timer = setTimeout(() => {
         this.deletePendingCall(callId);
         reject(new ArtifactUIBridgeError(
-          'tool_call_timeout',
+          ARTIFACT_UI_BRIDGE_ERROR_CODES.TIMEOUT,
           `Artifact UI Bridge call ${name} (${callId}) timed out after ${timeoutMs}ms`,
         ));
       }, timeoutMs);
@@ -271,7 +283,7 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
       if (params.abortSignal) {
         const onAbort = () => {
           this.deletePendingCall(callId);
-          reject(new ArtifactUIBridgeError('aborted', 'Artifact UI Bridge tool call was aborted'));
+          reject(new ArtifactUIBridgeError(ARTIFACT_UI_BRIDGE_ERROR_CODES.ABORTED, 'Artifact UI Bridge tool call was aborted'));
         };
         params.abortSignal.addEventListener('abort', onAbort, { once: true });
         cleanupAbort = () => {
@@ -310,7 +322,7 @@ export class ArtifactUIBridgeClient implements ArtifactUIBridgeRuntime {
   handleDisconnect(reason = 'WebSocket closed before receiving Artifact UI Bridge result'): void {
     this.byBridgeId.clear();
     this.byScope.clear();
-    const err = new ArtifactUIBridgeError('transport_closed', reason);
+    const err = new ArtifactUIBridgeError(ARTIFACT_UI_BRIDGE_ERROR_CODES.TRANSPORT_CLOSED, reason);
     for (const [callId, pending] of Array.from(this.pendingCalls.entries())) {
       this.deletePendingCall(callId);
       pending.reject(err);

@@ -17,7 +17,6 @@ export type { ComputeTaskReceipt as CatsComputeTaskReceipt } from './compute-tas
 export type { CatsSessionForkControl, CatsSessionForkCompletion, CatsSessionForkStatus } from './session-fork';
 import {
   ArtifactUIBridgeClient,
-  type CatsArtifactWebMcpMessage,
 } from './artifact-ui-bridge';
 import type {
   ArtifactUIBridgeCallResult,
@@ -25,6 +24,7 @@ import type {
   ArtifactUIBridgeRuntime,
 } from '../types/tool';
 export {
+  ARTIFACT_UI_BRIDGE_ERROR_CODES,
   ArtifactUIBridgeClient,
   ArtifactUIBridgeError,
   normalizeArtifactBridgeActorUid,
@@ -696,7 +696,7 @@ export class CatsClient extends EventEmitter {
     } else if (msg.skill_mutation_grant) {
       this.handleSkillMutationGrantMessage(msg.skill_mutation_grant);
     } else if (msg.artifact_webmcp) {
-      this.handleArtifactWebMcpMessage(msg.artifact_webmcp);
+      this.artifactUIBridge.handleIncomingMessage(msg.artifact_webmcp);
     } else if (msg.data) {
       Logger.info(
         `[CatsCompany] 收到消息: topic=${msg.data.topic || '-'}, ` +
@@ -858,11 +858,6 @@ export class CatsClient extends EventEmitter {
     this.emit('skill_mutation_grant_result', message);
   }
 
-  private handleArtifactWebMcpMessage(raw: unknown): void {
-    this.artifactUIBridge.handleIncomingMessage(raw);
-    this.emit('artifact_webmcp', raw as CatsArtifactWebMcpMessage);
-  }
-
   getArtifactUIBridgeRuntime(): ArtifactUIBridgeRuntime {
     return this.artifactUIBridge;
   }
@@ -871,20 +866,15 @@ export class CatsClient extends EventEmitter {
     return this.artifactUIBridge.getActiveBridgeForScope(topicId, actorUserId);
   }
 
-  getArtifactUIBridgeByIdForScope(
-    bridgeId: string,
-    topicId: string,
-    actorUserId: string,
-  ): ArtifactUIBridgeRecord | undefined {
-    return this.artifactUIBridge.getBridgeByIdForScope(bridgeId, topicId, actorUserId);
-  }
-
   callArtifactUIBridge(
     bridgeId: string,
     method: string,
     params: Record<string, unknown> = {},
-    options?: { timeoutMs?: number; abortSignal?: AbortSignal },
+    timeoutOrOptions?: number | { timeoutMs?: number; abortSignal?: AbortSignal },
   ): Promise<ArtifactUIBridgeCallResult> {
+    const options = typeof timeoutOrOptions === 'number'
+      ? { timeoutMs: timeoutOrOptions }
+      : timeoutOrOptions;
     return this.artifactUIBridge.callTool({
       bridgeId,
       name: method,

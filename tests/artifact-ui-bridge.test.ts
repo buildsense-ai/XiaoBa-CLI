@@ -245,6 +245,27 @@ describe('Artifact UI Bridge WS state machine', () => {
     const res = await callPromise;
     assert.equal(res.isError, false);
     assert.deepEqual(res.structuredContent, { errors: [], networkFailures: [] });
+
+    // Numeric 4th arg compatibility (Spec L161: callArtifactUIBridge(bridgeId, method, params, timeoutMs))
+    const timedOutCall = client.callArtifactUIBridge('awm_ws_1', 'ui.snapshot', {}, 25);
+    await assert.rejects(
+      timedOutCall,
+      (err: unknown) => err instanceof ArtifactUIBridgeError && err.code === 'timeout',
+    );
+
+    // Options object 4th arg compatibility ({ timeoutMs?, abortSignal? })
+    const controller = new AbortController();
+    const abortedCall = client.callArtifactUIBridge(
+      'awm_ws_1',
+      'ui.snapshot',
+      {},
+      { timeoutMs: 5_000, abortSignal: controller.signal },
+    );
+    controller.abort();
+    await assert.rejects(
+      abortedCall,
+      (err: unknown) => err instanceof ArtifactUIBridgeError && err.code === 'aborted',
+    );
   });
 });
 
@@ -509,6 +530,134 @@ describe('Fixed static sidebar_ui_* native tools', () => {
     assert.equal(res.retryable, true);
     assert.match(String(res.content), /stale_ref/);
     assert.match(String(res.content), /Submit/);
+  });
+
+  test('falls back to content when tool_result sends explicit structured_content: null (success and error)', async () => {
+    let callIndex = 0;
+    const bridgeClient = new ArtifactUIBridgeClient({
+      send: envelope => {
+        const call = envelope.artifact_webmcp;
+        if (call.type === 'tool_call') {
+          callIndex += 1;
+          const idx = callIndex;
+          queueMicrotask(() => {
+            if (idx === 1) {
+              bridgeClient.handleIncomingMessage({
+                type: 'tool_result',
+                bridge_id: call.bridge_id,
+                call_id: call.call_id,
+                is_error: false,
+                structured_content: null,
+                content: [{ type: 'text', text: '{"title":"Fallback Snapshot","elements":[]}' }],
+              });
+            } else {
+              bridgeClient.handleIncomingMessage({
+                type: 'tool_result',
+                bridge_id: call.bridge_id,
+                call_id: call.call_id,
+                is_error: true,
+                error: { code: 'action_failed', message: 'Target button is disabled' },
+                structured_content: null,
+                content: [{ type: 'text', text: 'disabled' }],
+              });
+            }
+          });
+        }
+      },
+    });
+    bridgeClient.handleIncomingMessage({
+      type: 'tools_sync',
+      bridge_id: 'awm_null_sc',
+      app_id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+      topic_id: 'p2p_7_43',
+      actor_user_id: 'usr7',
+      tools: [{ name: 'ui.snapshot' }, { name: 'ui.act' }],
+    });
+
+    const manager = new ToolManager('/tmp/xiaoba-ui-bridge-null-sc', {
+      surface: 'catscompany',
+      artifactUIBridge: bridgeClient,
+      executionScope: makeTrustedScope('p2p_7_43', 'usr7'),
+    });
+
+    const okRes = await manager.executeTool({
+      id: 'call-null-sc-ok',
+      type: 'function',
+      function: { name: 'sidebar_ui_snapshot', arguments: '{}' },
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.content, '{"title":"Fallback Snapshot","elements":[]}');
+
+    const errRes = await manager.executeTool({
+      id: 'call-null-sc-err',
+      type: 'function',
+      function: {
+        name: 'sidebar_ui_act',
+        arguments: JSON.stringify({ action: 'click', ref: 'e1' }),
+      },
+    });
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.errorCode, 'action_failed');
+    assert.equal(errRes.content, 'action_failed: Target button is disabled');
+  });
+
+  test('exposes optional timeout_ms in sidebar_ui_act schema and forwards it for action=wait', async () => {
+    const bridgeClient = new ArtifactUIBridgeClient({
+      send: envelope => {
+        const call = envelope.artifact_webmcp;
+        if (call.type === 'tool_call') {
+          queueMicrotask(() => {
+            bridgeClient.handleIncomingMessage({
+              type: 'tool_result',
+              bridge_id: call.bridge_id,
+              call_id: call.call_id,
+              is_error: false,
+              structured_content: {
+                echoed_arguments: call.arguments,
+              },
+            });
+          });
+        }
+      },
+    });
+    bridgeClient.handleIncomingMessage({
+      type: 'tools_sync',
+      bridge_id: 'awm_wait_1',
+      app_id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+      topic_id: 'p2p_7_43',
+      actor_user_id: 'usr7',
+      tools: [{ name: 'ui.act' }],
+    });
+
+    const manager = new ToolManager('/tmp/xiaoba-ui-bridge-wait', {
+      surface: 'catscompany',
+      artifactUIBridge: bridgeClient,
+      executionScope: makeTrustedScope('p2p_7_43', 'usr7'),
+    });
+
+    const actDef = manager.getToolDefinitions().find(def => def.name === 'sidebar_ui_act');
+    assert.equal(actDef?.parameters?.properties?.timeout_ms?.type, 'number');
+
+    const res = await manager.executeTool({
+      id: 'call-wait-timeout',
+      type: 'function',
+      function: {
+        name: 'sidebar_ui_act',
+        arguments: JSON.stringify({
+          action: 'wait',
+          text: 'Submitted',
+          timeout_ms: 4000,
+        }),
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(JSON.parse(String(res.content)), {
+      echoed_arguments: {
+        action: 'wait',
+        text: 'Submitted',
+        timeout_ms: 4000,
+      },
+    });
   });
 });
 

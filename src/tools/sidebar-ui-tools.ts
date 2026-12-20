@@ -1,3 +1,4 @@
+import { ARTIFACT_UI_BRIDGE_ERROR_CODES } from '../catscompany/artifact-ui-bridge';
 import type {
   ArtifactUIBridgeCallResult,
   ArtifactUIBridgeRecord,
@@ -9,7 +10,7 @@ import type {
 
 export const NO_ACTIVE_UI_BRIDGE_MESSAGE = 'No active UI Bridge sidebar page is open for this conversation';
 
-const SUPPORTED_UI_ACTIONS = new Set([
+const SUPPORTED_UI_ACTION_LIST = [
   'click',
   'type',
   'select',
@@ -17,9 +18,23 @@ const SUPPORTED_UI_ACTIONS = new Set([
   'scroll',
   'press_key',
   'wait',
-]);
+] as const;
+const SUPPORTED_UI_ACTIONS = new Set<string>(SUPPORTED_UI_ACTION_LIST);
 
-const SUPPORTED_SCROLL_DIRECTIONS = new Set(['up', 'down', 'top', 'bottom']);
+const SUPPORTED_SCROLL_DIRECTION_LIST = ['up', 'down', 'top', 'bottom'] as const;
+const SUPPORTED_SCROLL_DIRECTIONS = new Set<string>(SUPPORTED_SCROLL_DIRECTION_LIST);
+
+function notOpenResult(): { ok: false; result: ToolExecutionResult } {
+  return {
+    ok: false,
+    result: {
+      ok: false,
+      errorCode: ARTIFACT_UI_BRIDGE_ERROR_CODES.NOT_OPEN,
+      message: NO_ACTIVE_UI_BRIDGE_MESSAGE,
+      retryable: false,
+    },
+  };
+}
 
 function resolveScopedBridge(
   args: unknown,
@@ -28,15 +43,7 @@ function resolveScopedBridge(
   const runtime = context.artifactUIBridge;
   const scope = context.executionScope;
   if (!runtime || !scope || !scope.isTrusted || !scope.topicId || !scope.actorUserId) {
-    return {
-      ok: false,
-      result: {
-        ok: false,
-        errorCode: 'UI_BRIDGE_NOT_OPEN',
-        message: NO_ACTIVE_UI_BRIDGE_MESSAGE,
-        retryable: false,
-      },
-    };
+    return notOpenResult();
   }
 
   const rawBridgeId = args && typeof args === 'object' && !Array.isArray(args)
@@ -49,15 +56,7 @@ function resolveScopedBridge(
     : runtime.getActiveBridgeForScope(scope.topicId, scope.actorUserId);
 
   if (!bridge) {
-    return {
-      ok: false,
-      result: {
-        ok: false,
-        errorCode: 'UI_BRIDGE_NOT_OPEN',
-        message: NO_ACTIVE_UI_BRIDGE_MESSAGE,
-        retryable: false,
-      },
-    };
+    return notOpenResult();
   }
 
   return { ok: true, bridge };
@@ -86,21 +85,22 @@ function extractTextContent(content: unknown): string {
 }
 
 function formatBridgeCallResult(result: ArtifactUIBridgeCallResult): ToolExecutionResult {
+  const hasStructuredContent = result.structuredContent !== undefined && result.structuredContent !== null;
   if (result.isError) {
-    const errorCode = result.error?.code || 'UI_BRIDGE_ERROR';
+    const errorCode = result.error?.code || ARTIFACT_UI_BRIDGE_ERROR_CODES.GENERIC_ERROR;
     const baseMessage = result.error?.message || extractTextContent(result.content) || 'Artifact UI Bridge call failed';
-    const message = result.structuredContent !== undefined
+    const message = hasStructuredContent
       ? `${errorCode}: ${baseMessage}\n${JSON.stringify(result.structuredContent)}`
       : `${errorCode}: ${baseMessage}`;
     return {
       ok: false,
       errorCode,
       message,
-      retryable: errorCode === 'stale_ref',
+      retryable: errorCode === ARTIFACT_UI_BRIDGE_ERROR_CODES.STALE_REF,
     };
   }
 
-  if (result.structuredContent !== undefined) {
+  if (hasStructuredContent) {
     return {
       ok: true,
       content: JSON.stringify(result.structuredContent),
@@ -134,7 +134,7 @@ async function invokeUIBridgeMethod(
   } catch (error: any) {
     const code = typeof error?.code === 'string' && error.code.trim()
       ? error.code.trim()
-      : 'UI_BRIDGE_ERROR';
+      : ARTIFACT_UI_BRIDGE_ERROR_CODES.GENERIC_ERROR;
     return {
       ok: false,
       errorCode: code,
@@ -175,7 +175,7 @@ export class SidebarUIActTool implements Tool {
       properties: {
         action: {
           type: 'string',
-          enum: ['click', 'type', 'select', 'hover', 'scroll', 'press_key', 'wait'],
+          enum: [...SUPPORTED_UI_ACTION_LIST],
           description: 'Interactive action to execute on the currently open sidebar page.',
         },
         ref: {
@@ -196,7 +196,7 @@ export class SidebarUIActTool implements Tool {
         },
         direction: {
           type: 'string',
-          enum: ['up', 'down', 'top', 'bottom'],
+          enum: [...SUPPORTED_SCROLL_DIRECTION_LIST],
           description: 'Scroll direction for action="scroll".',
         },
         amount: {
@@ -214,6 +214,10 @@ export class SidebarUIActTool implements Tool {
         ms: {
           type: 'number',
           description: 'Duration in milliseconds to wait for action="wait".',
+        },
+        timeout_ms: {
+          type: 'number',
+          description: 'Maximum timeout in milliseconds when waiting for text in action="wait".',
         },
         bridge_id: {
           type: 'string',
@@ -239,7 +243,7 @@ export class SidebarUIActTool implements Tool {
       return {
         ok: false,
         errorCode: 'INVALID_TOOL_ARGUMENTS',
-        message: `Unsupported sidebar_ui_act action "${action}". Expected one of: click, type, select, hover, scroll, press_key, wait.`,
+        message: `Unsupported sidebar_ui_act action "${action}". Expected one of: ${SUPPORTED_UI_ACTION_LIST.join(', ')}.`,
         retryable: false,
       };
     }
@@ -248,7 +252,7 @@ export class SidebarUIActTool implements Tool {
       return {
         ok: false,
         errorCode: 'INVALID_TOOL_ARGUMENTS',
-        message: `Unsupported scroll direction "${String(args.direction)}". Expected one of: up, down, top, bottom.`,
+        message: `Unsupported scroll direction "${String(args.direction)}". Expected one of: ${SUPPORTED_SCROLL_DIRECTION_LIST.join(', ')}.`,
         retryable: false,
       };
     }
@@ -263,6 +267,7 @@ export class SidebarUIActTool implements Tool {
     if (typeof args.key === 'string' && args.key.trim()) params.key = args.key.trim();
     if (typeof args.text === 'string') params.text = args.text;
     if (typeof args.ms === 'number' && Number.isFinite(args.ms)) params.ms = args.ms;
+    if (typeof args.timeout_ms === 'number' && Number.isFinite(args.timeout_ms)) params.timeout_ms = args.timeout_ms;
 
     return invokeUIBridgeMethod('ui.act', args, params, context);
   }
