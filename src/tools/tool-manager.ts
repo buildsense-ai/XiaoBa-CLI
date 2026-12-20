@@ -28,6 +28,11 @@ import { ShareSkillHubSkillTool } from './share-skillhub-skill-tool';
 import { SkillHubTool } from './skillhub-tool';
 import { AskParentTool } from './ask-parent-tool';
 import { LocalComputeResourcesTool } from './local-compute-resources-tool';
+import {
+  SidebarUISnapshotTool,
+  SidebarUIActTool,
+  SidebarUIDiagnosticsTool,
+} from './sidebar-ui-tools';
 import { DEFAULT_TOOL_NAMES } from './default-tool-names';
 import { mergeToolExecutionContext } from '../utils/tool-context';
 import { confirmLocalToolExecution } from './local-tool-risk';
@@ -103,6 +108,9 @@ export class ToolManager implements ToolExecutor {
       new SkillHubTool(),
       new SkillTool(),
       new LocalComputeResourcesTool(),
+      new SidebarUISnapshotTool(),
+      new SidebarUIActTool(),
+      new SidebarUIDiagnosticsTool(),
     ];
 
     for (const tool of defaultTools) {
@@ -134,6 +142,10 @@ export class ToolManager implements ToolExecutor {
   /** 注销工具（MCP 工具桥按远端清单 diff 增量维护时使用）。 */
   unregisterTool(name: string): void {
     this.tools.delete(name);
+  }
+
+  hasTool(name: string): boolean {
+    return this.tools.has(name);
   }
 
   setContextDefaults(contextDefaults: Partial<ToolExecutionContext>): void {

@@ -11,6 +11,7 @@ import type {
   SkillConnectorGrant,
 } from '../types/session-identity';
 import {
+  ArtifactUIBridgeRuntime,
   ChannelCallbacks,
   CurrentUserApprovalInput,
   DeviceRpcTransport,
@@ -259,6 +260,8 @@ export interface RunAgentTurnParams {
   activityScopeId?: string;
   /** Session-scoped persistent Watch Branch runtime & urgent observation bridge. */
   watchBranchRuntime?: WatchBranchToolRuntime;
+  /** Trusted CatsCo sidebar UI Bridge runtime handle scoped to the active turn. */
+  artifactUIBridge?: ArtifactUIBridgeRuntime;
   /**
    * When true, successful returns defer emitting `turn_end` to the caller via
    * `RunAgentTurnResult.finishActivityTurn` so AgentSession can align the final
@@ -574,6 +577,7 @@ export class AgentTurnController {
         onTranscript: event => this.options.turnLogRecorder.recordEvent(episodeId, event),
         activityObserver: composedActivityObserver,
         watchBranchRuntime: params.watchBranchRuntime,
+        artifactUIBridge: params.artifactUIBridge,
       });
 
       let result;
@@ -824,6 +828,7 @@ export class AgentTurnController {
     onTranscript?: (event: SessionTranscriptEvent) => void;
     activityObserver?: TurnActivityObserver;
     watchBranchRuntime?: WatchBranchToolRuntime;
+    artifactUIBridge?: ArtifactUIBridgeRuntime;
   }): ConversationRunner {
     const surface = resolveSessionSurface(this.options.sessionKey, this.options.sessionType);
     return new ConversationRunner(
@@ -878,6 +883,7 @@ export class AgentTurnController {
           localFileGrants: options.localFileGrants,
           confirmToolExecution: options.confirmToolExecution,
           watchBranchRuntime: options.watchBranchRuntime,
+          artifactUIBridge: options.artifactUIBridge,
         },
       },
     );
