@@ -992,5 +992,33 @@ describe('Per-turn tail context and AgentSession runtime plumbing', () => {
       uiBridge: { bridgeId: 'awm_pref_1', title: '协作任务看板' },
     });
     assert.match(String(hint.content), /Prefer these sidebar_ui_\* tools over artifact-cli/);
+    assert.match(String(hint.content), /Omit bridge_id by default/);
+
+    // Verify stale explicit bridge_id returns retryable error hinting the same user's own active bridge_id
+    const bridgeClient = new ArtifactUIBridgeClient({ send: () => {} });
+    bridgeClient.handleIncomingMessage({
+      type: 'tools_sync',
+      bridge_id: 'awm_rotated_new',
+      app_id: 'art_e432f1af-883a-4a7b-870c-081682526b25',
+      topic_id: 'p2p_7_43',
+      actor_user_id: 'usr7',
+      tools: [{ name: 'ui.snapshot' }],
+    });
+    const manager = new ToolManager('/tmp/xiaoba-ui-bridge-stale', {
+      surface: 'catscompany',
+      artifactUIBridge: bridgeClient,
+      executionScope: makeTrustedScope('p2p_7_43', 'usr7'),
+    });
+    const staleRes = await manager.executeTool({
+      id: 'call-stale-bridge',
+      type: 'function',
+      function: {
+        name: 'sidebar_ui_snapshot',
+        arguments: JSON.stringify({ bridge_id: 'awm_rotated_old' }),
+      },
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.retryable, true);
+    assert.match(String(staleRes.content), /awm_rotated_new/);
   });
 });

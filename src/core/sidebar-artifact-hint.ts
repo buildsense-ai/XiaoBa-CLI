@@ -35,6 +35,7 @@ function buildUIBridgeNote(hint: SidebarArtifactHint): string {
   );
   return `\nLive sidebar UI Bridge ready (bridge_id: ${bridgeId}, title: ${title}). `
     + 'Use sidebar_ui_snapshot, sidebar_ui_act, and sidebar_ui_diagnostics to inspect and operate the currently open page directly. '
+    + 'Omit bridge_id by default so calls always target the active sidebar page. '
     + 'Prefer these sidebar_ui_* tools over artifact-cli / artifact-operator when operating the open sidebar page '
     + '(they update the visible UI immediately and run as the active viewer); '
     + 'only use artifact-cli for background/batch tasks, non-sidebar apps, or when the user explicitly requests CLI/API.';

@@ -51,10 +51,27 @@ function resolveScopedBridge(
     : undefined;
   const explicitBridgeId = typeof rawBridgeId === 'string' ? rawBridgeId.trim() : '';
 
-  const bridge = explicitBridgeId
-    ? runtime.getBridgeByIdForScope(explicitBridgeId, scope.topicId, scope.actorUserId)
-    : runtime.getActiveBridgeForScope(scope.topicId, scope.actorUserId);
+  if (explicitBridgeId) {
+    const matched = runtime.getBridgeByIdForScope(explicitBridgeId, scope.topicId, scope.actorUserId);
+    if (matched) {
+      return { ok: true, bridge: matched };
+    }
+    const activeOwnBridge = runtime.getActiveBridgeForScope(scope.topicId, scope.actorUserId);
+    if (activeOwnBridge) {
+      return {
+        ok: false,
+        result: {
+          ok: false,
+          errorCode: ARTIFACT_UI_BRIDGE_ERROR_CODES.NOT_OPEN,
+          message: `Stale bridge_id "${explicitBridgeId}". The active sidebar bridge_id for this conversation is "${activeOwnBridge.bridgeId}" (omit bridge_id to always target the currently open sidebar page).`,
+          retryable: true,
+        },
+      };
+    }
+    return notOpenResult();
+  }
 
+  const bridge = runtime.getActiveBridgeForScope(scope.topicId, scope.actorUserId);
   if (!bridge) {
     return notOpenResult();
   }
