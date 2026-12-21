@@ -1569,6 +1569,75 @@ test('ECS 软件目录和取包结果只进入紧接的模型请求，历史与�
   assert.doesNotMatch(JSON.stringify(result.newMessages), /solver@2/);
 });
 
+test('目录后核验工程：后续模型能区分成功、失败和隐藏，历史不留明细', async () => {
+  for (const failed of [false, true]) {
+    const name = 'catsco_compute';
+    const { manager, bridge } = createHarness({
+      listTools: () => [{ name, inputSchema: { properties: {
+        mode: { type: 'string', enum: ['ecs'] }, action: { type: 'string', enum: ['software_catalog', 'status'] },
+      } } }],
+      callTool: (_, args) => args.action === 'software_catalog'
+        ? { isError: failed, contentText: failed ? 'compute_software_unavailable: private-cause' : '',
+          structured: { packages: [{ runtime: { profile: 'private-runtime' } }] } }
+        : { isError: false, contentText: 'checked' },
+    });
+    await bridge.refresh();
+    const seen: string[] = [];
+    const runner = new ConversationRunner({ chat: async (messages: unknown) => {
+      const action = ['software_catalog', 'status'][seen.length];
+      seen.push(JSON.stringify(messages));
+      return action ? { content: '', toolCalls: [{ id: action, type: 'function', function: {
+        name, arguments: JSON.stringify({ mode: 'ecs', action }),
+      } }] } : { content: 'done' };
+    } } as any, manager, { stream: false });
+    const result = await runner.run([{ role: 'user', content: 'check' }]);
+    assert.match(seen[1], failed ? /软件库暂不可用/ : /private-runtime/);
+    for (const history of [seen[2], JSON.stringify(result.newMessages)]) {
+      assert.doesNotMatch(history, /private-runtime|private-cause/);
+      assert.match(history, failed ? /软件目录查询失败/ : /软件目录查询成功.*已隐藏.*重新查询/);
+      assert.doesNotMatch(history, failed ? /目录查询成功/ : /目录查询失败/);
+    }
+  }
+});
+
+test('ECS 工程输入与运行时：先核对授权和传输，受控入口不再解包', async () => {
+  const name = 'catsco_compute';
+  const { manager, bridge } = createHarness({ listTools: () => [{ name, inputSchema: { properties: {
+    mode: { type: 'string', enum: ['ecs'] }, action: { type: 'string' }, content_base64: { type: 'string' },
+  } } }] });
+  await bridge.refresh();
+  const hint = manager.getTool(name)!.definition.description;
+  assert.match(hint, /租前.*字节数.*SHA-256.*put_file.*content_base64.*本地路径.*手抄/);
+  assert.match(hint, /授权.*原会话.*不带凭据.*不跟随跳转.*校验/);
+  assert.match(hint, /software_catalog.*仅.*下一.*明细.*不代表失败/);
+  assert.match(hint, /runtime_ready.*executable.*不.*重新解包/);
+});
+
+test('受控取包仅接受同机同包、已自检的内网入口，保留旧包协议', async () => {
+  const args = { mode: 'ecs', action: 'software_fetch', quote_id: `ecs_${'a'.repeat(32)}`,
+    software_id: 'blender@4.5.18/linux-x64', machine_index: 0 };
+  const sha256 = 'a'.repeat(64);
+  const runtime = { profile: 'blender-cycles-v1', sha256: 'b'.repeat(64) };
+  const ready = { mode: 'ecs', software_source: 'internal', machine_index: 0, software_id: args.software_id,
+    runtime, sha256, runtime_ready: true, executable: `/root/.cats-software/${sha256}/env-${runtime.sha256}/run` };
+  const fetch = (structured: unknown) => createHarness({
+    callTool: () => ({ isError: false, contentText: 'conflicting-hint', structured }),
+  }).bridge.executeRemoteTool('catsco_compute', args);
+  const good = await fetch(ready);
+  assert.ok(good.ok && good.sensitiveContent);
+  assert.ok(String(good.content).includes(ready.executable));
+  assert.doesNotMatch(String(good.content), /conflicting-hint/);
+  for (const change of [{ machine_index: 1 }, { software_id: 'other@1/linux-x64' }, { runtime_ready: false },
+    { runtime_ready: undefined }, { runtime: null }, { software_source: 'mirrors' }, { executable: undefined },
+    { executable: '/tmp/other' }, { runtime: { ...runtime, sha256: 'f'.repeat(64) } }]) {
+    const bad = await fetch({ ...ready, ...change });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.errorCode, 'compute_software_runtime_invalid');
+    assert.doesNotMatch(JSON.stringify(bad), /conflicting-hint|cats-software|tmp\/other/);
+  }
+  assert.equal((await fetch({ path: '/legacy/package' })).ok, true);
+});
+
 test('软件库错误只发送本地文案，不拼接服务端错误和原始结构', async () => {
   const detail = 'https://private.invalid/token /secret';
   for (const [suffix, hint] of Object.entries({
@@ -1576,6 +1645,8 @@ test('软件库错误只发送本地文案，不拼接服务端错误和原始�
     budget_exhausted: /未确认.*停止.*总准备预算/, partial_progress: /新增分段.*尚未校验.*总准备预算.*续传/,
     invalid_request: /timeout_seconds/, region_unavailable: /内网.*不自动/,
     not_found: /未收录/, unavailable: /暂不可用/, fetch_failed: /取包失败/,
+    runtime_bundle_failed: /依赖包.*校验/, runtime_unpack_failed: /解包.*磁盘/,
+    runtime_dependencies_failed: /动态库.*ABI/, runtime_probe_failed: /自检.*正式作业/,
     resolve_invalid: /公开包名.*精确版本/, resolve_unavailable: /公开仓库.*勿擅自联网/,
     resolve_busy: /繁忙.*稍后再试/, lock_expired: /已过期.*重新解析.*哈希.*software_id/,
   })) {

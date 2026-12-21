@@ -1,5 +1,5 @@
 import { ecsReceiptSendFileBlock } from '../catscompany/ecs-receipt-turn';
-import { softwareDisplayInput } from '../catscompany/ecs-software';
+import { softwareDisplayInput, softwareHistorySummary } from '../catscompany/ecs-software';
 import { checkCreditTask, currentCreditTask, isManualCreditResume } from './credit-task-runtime';
 import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -2392,7 +2392,10 @@ export class ConversationRunner {
       throw error;
     }
     const toolDuration = Date.now() - toolStart;
-    const reportContent = result.sensitiveContent ? '敏感工具结果已隐藏。' : result.content;
+    const reportContent = !result.sensitiveContent ? result.content : softwareHistorySummary(
+      args.privateCall && softwareDisplayInput(toolName, toolCall.function.arguments)?.action,
+      result.ok === true && !result.errorCode,
+    );
     const reportText = contentToString(reportContent);
     if (this.activityObserver && activityCallId) {
       this.emitActivityToolEndFromResult(

@@ -681,6 +681,9 @@ test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保�
       assert.match(text, /software_catalog.*software_fetch.*quote_id.*machine_index.*software_id.*不自动转公网/);
       assert.match(text, /联网授权.*无离线限制.*mirror_count>0.*software_source=mirrors.*旧服务/);
       assert.match(text, /超时.*新增分段.*总准备预算.*续传.*无进展不重复/);
+      assert.match(text, /runtime_ready.*executable.*不要重新解包/);
+      assert.match(text, /自检失败.*不.*正式作业/);
+      assert.doesNotMatch(text, /取包成功还要解包/);
       assert.match(text, /未收录.*受信包管理器.*多个可信源.*测速排序.*低并发.*5–10 秒无进度换源.*Range.*断点续传.*官方摘要/);
       assert.match(text, /计算、归档、回传、退机.*止损.*不擅自重开或续租/);
       await run('exec', { quote_id, command: 'python -m pip install numpy' });

@@ -5,6 +5,25 @@ export function isEcsSoftwareAction(action: unknown): boolean {
   return action === 'software_catalog' || action === 'software_resolve' || action === 'software_fetch';
 }
 
+export const SOFTWARE_RUNTIME_GUIDANCE =
+  '先备好输入和作业。软件调用明细仅下一步可见，历史隐藏明细不代表失败，需核对时重新查询目录，不要因此重复取包。' +
+  '内网包标有 runtime 时取包已含解包和自检。仅 runtime_ready=true 且有 executable 时，紧接着直接用该入口，不要重新解包；' +
+  '缺少预期入口或自检失败时不要启动正式作业。仅普通压缩包需自行解包、核验依赖。';
+
+// Persist only a fixed outcome, never a server string, identifier or executable.
+export function softwareHistorySummary(action: unknown, success: boolean): string {
+  switch (action) {
+    case 'software_catalog': return success
+      ? '软件目录查询成功，明细已隐藏。需要当前信息时重新查询目录并立即使用。'
+      : '软件目录查询失败，明细已隐藏。不要据此推断没有可用软件。';
+    case 'software_resolve': return success ? '软件解析成功，明细已隐藏。' : '软件解析失败，明细已隐藏。';
+    case 'software_fetch': return success
+      ? '取包成功，明细已隐藏。不要因此重复取包；请核对原机准备状态。'
+      : '取包失败，明细已隐藏。未确认环境可用，不要启动正式作业。';
+    default: return '敏感工具结果已隐藏。';
+  }
+}
+
 // The server owns the repository list. Accept identifiers, never a locator or a shell fragment.
 export function validSoftwareResolve(args: Record<string, unknown>): boolean {
   const { software_repo: repo, software_name: name, software_version: version,
