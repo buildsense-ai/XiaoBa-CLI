@@ -15,6 +15,21 @@ import { normalizeSessionForkControl, type CatsSessionForkCompletion, type CatsS
 import type { ComputeTaskReceipt as CatsComputeTaskReceipt } from './compute-task-receipts';
 export type { ComputeTaskReceipt as CatsComputeTaskReceipt } from './compute-task-receipts';
 export type { CatsSessionForkControl, CatsSessionForkCompletion, CatsSessionForkStatus } from './session-fork';
+import {
+  ArtifactUIBridgeClient,
+} from './artifact-ui-bridge';
+import type {
+  ArtifactUIBridgeCallResult,
+  ArtifactUIBridgeRecord,
+  ArtifactUIBridgeRuntime,
+} from '../types/tool';
+export {
+  ARTIFACT_UI_BRIDGE_ERROR_CODES,
+  ArtifactUIBridgeClient,
+  ArtifactUIBridgeError,
+  normalizeArtifactBridgeActorUid,
+  type CatsArtifactWebMcpMessage,
+} from './artifact-ui-bridge';
 
 export type { UploadResult } from './upload';
 
@@ -381,6 +396,7 @@ export class CatsClient extends EventEmitter {
     reject: (err: Error) => void; timer: NodeJS.Timeout;
   }>();
   private pendingSkillMutationGrants = new Map<string, PendingSkillMutationGrant>();
+  private readonly artifactUIBridge: ArtifactUIBridgeClient;
   private pingTimer: NodeJS.Timeout | null = null;
   private pongTimer: NodeJS.Timeout | null = null;
   private connectTimer: NodeJS.Timeout | null = null;
@@ -412,6 +428,9 @@ export class CatsClient extends EventEmitter {
 
   constructor(private config: CatsClientConfig) {
     super();
+    this.artifactUIBridge = new ArtifactUIBridgeClient({
+      send: envelope => this.sendOrThrow(envelope),
+    });
   }
 
   connect(): void {
@@ -572,6 +591,9 @@ export class CatsClient extends EventEmitter {
         'timeout',
         'WebSocket closed before receiving a Skill mutation grant result'
       ));
+      this.artifactUIBridge.handleDisconnect(
+        'WebSocket closed before receiving Artifact UI Bridge result',
+      );
       // 业务层拒绝（就绪超时 / HTTP 4xx：鉴权 401/403、Body 绑定冲突 409 等）不切换端点：
       // 兄弟域名是同一后端，切过去只会重复被拒。只有连接层失败（超时/网络/DNS 等）才轮换。
       const endpointFailure = !this.attemptReachedReady
@@ -673,6 +695,8 @@ export class CatsClient extends EventEmitter {
       } else { pending.resolve(result.grant); }
     } else if (msg.skill_mutation_grant) {
       this.handleSkillMutationGrantMessage(msg.skill_mutation_grant);
+    } else if (msg.artifact_webmcp) {
+      this.artifactUIBridge.handleIncomingMessage(msg.artifact_webmcp);
     } else if (msg.data) {
       Logger.info(
         `[CatsCompany] 收到消息: topic=${msg.data.topic || '-'}, ` +
@@ -832,6 +856,32 @@ export class CatsClient extends EventEmitter {
       }
     }
     this.emit('skill_mutation_grant_result', message);
+  }
+
+  getArtifactUIBridgeRuntime(): ArtifactUIBridgeRuntime {
+    return this.artifactUIBridge;
+  }
+
+  getActiveArtifactUIBridge(topicId: string, actorUserId: string): ArtifactUIBridgeRecord | undefined {
+    return this.artifactUIBridge.getActiveBridgeForScope(topicId, actorUserId);
+  }
+
+  callArtifactUIBridge(
+    bridgeId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutOrOptions?: number | { timeoutMs?: number; abortSignal?: AbortSignal },
+  ): Promise<ArtifactUIBridgeCallResult> {
+    const options = typeof timeoutOrOptions === 'number'
+      ? { timeoutMs: timeoutOrOptions }
+      : timeoutOrOptions;
+    return this.artifactUIBridge.callTool({
+      bridgeId,
+      name: method,
+      arguments: params,
+      timeoutMs: options?.timeoutMs,
+      abortSignal: options?.abortSignal,
+    });
   }
 
   private skillMutationGrantResultMatchesRuntime(message: CatsSkillMutationGrantMessage): boolean {
@@ -1683,6 +1733,7 @@ export class CatsClient extends EventEmitter {
     this.clearReadyTimeout();
     this.awaitingReady = false;
     this.stopHeartbeat();
+    this.artifactUIBridge.handleDisconnect();
     this.ws?.close();
   }
 }

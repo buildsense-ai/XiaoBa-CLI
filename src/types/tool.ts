@@ -299,6 +299,45 @@ export interface WatchBranchToolRuntime {
   flushUnconsumedObservations(options?: { stoppedOrCleared?: boolean }): Promise<void>;
 }
 
+/** Active CatsCo sidebar UI Bridge state exposed via a narrow runtime handle. */
+export interface ArtifactUIBridgeRecord {
+  bridgeId: string;
+  appId: string;
+  topicId: string;
+  actorUserId: string;
+  tools: Array<{ name: string; [key: string]: unknown }>;
+  title?: string;
+  updatedAt: number;
+}
+
+/** Normalized result returned by a CatsCo `artifact_webmcp` `tool_result` frame. */
+export interface ArtifactUIBridgeCallResult {
+  bridgeId: string;
+  callId: string;
+  appId?: string;
+  topicId?: string;
+  isError: boolean;
+  content?: unknown;
+  structuredContent?: unknown;
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+
+/** Narrow runtime handle allowing static `sidebar_ui_*` tools to reach the user's open sidebar bridge. */
+export interface ArtifactUIBridgeRuntime {
+  getActiveBridgeForScope(topicId: string, actorUserId: string): ArtifactUIBridgeRecord | undefined;
+  getBridgeByIdForScope(bridgeId: string, topicId: string, actorUserId: string): ArtifactUIBridgeRecord | undefined;
+  callTool(params: {
+    bridgeId: string;
+    name: string;
+    arguments?: Record<string, unknown>;
+    timeoutMs?: number;
+    abortSignal?: AbortSignal;
+  }): Promise<ArtifactUIBridgeCallResult>;
+}
+
 /**
  * 工具执行上下文
  */
@@ -387,6 +426,8 @@ export interface ToolExecutionContext {
   artifactTaskRef?: string;
   /** 受信任的会话级 Watch Branch 管理与紧急观察运行时（绝不从模型参数读取）。 */
   watchBranchRuntime?: WatchBranchToolRuntime;
+  /** 受信任的 CatsCo 侧边栏 UI Bridge 运行时句柄（严格按当前 turn 的 (topicId, actorUserId) 隔离）。 */
+  artifactUIBridge?: ArtifactUIBridgeRuntime;
 }
 
 /**

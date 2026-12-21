@@ -56,6 +56,11 @@ const LOW_RISK_TOOLS = new Set([
   'watch_parent_status',
   'branch_sleep',
   'branch_notify_parent',
+  // Static CatsCo sidebar UI Bridge tools: scoped strictly to the speaking user's
+  // currently open sidebar page over CatsCo WS, never mutating local machine files/shell.
+  'sidebar_ui_snapshot',
+  'sidebar_ui_act',
+  'sidebar_ui_diagnostics',
 ]);
 
 const CONFIRM_TOOLS = new Set([

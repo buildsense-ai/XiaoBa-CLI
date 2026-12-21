@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { SidebarArtifactHint } from '../core/sidebar-artifact-hint';
+import { isHostedArtifactV2Id, type SidebarArtifactHint } from '../core/sidebar-artifact-hint';
 import { resolveLocalFileAccess } from '../tools/local-file-gateway';
 
 export type SidebarArtifactIdentity = Pick<SidebarArtifactHint, 'id' | 'title'>;
@@ -50,6 +50,7 @@ export async function locateSidebarArtifactProject(
   direct = process.env.CATSCO_SIDEBAR_ARTIFACT_PROJECTS,
   unified = process.env.CATSCO_SIDEBAR_ARTIFACT_ROOT,
 ): Promise<Pick<SidebarArtifactHint, 'projectRoot' | 'artifactRoot'>> {
+  if (isHostedArtifactV2Id(artifact.id)) return {};
   if (!path.isAbsolute(workspaceRoot) || (!direct && !unified)) return {};
   try {
     const workspace = await fs.realpath(workspaceRoot);

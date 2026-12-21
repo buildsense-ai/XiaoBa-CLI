@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { test } from 'node:test';
 import { createCatsCoMessageEnvelope } from '../src/catscompany/message-envelope';
 import { locateSidebarArtifactProject } from '../src/catscompany/sidebar-artifact-context';
-import { buildSidebarArtifactHint } from '../src/core/sidebar-artifact-hint';
+import { buildSidebarArtifactHint, isHostedArtifactV2Id, isSidebarArtifactHint } from '../src/core/sidebar-artifact-hint';
 import { AnthropicProvider } from '../src/providers/anthropic-provider';
 import { OpenAIProvider } from '../src/providers/openai-provider';
 import type { Message } from '../src/types';
@@ -72,6 +72,32 @@ test('points to the installed skill only when the project directory is unresolve
     assert.match(unresolved, /within existing tool permissions/);
     assert.match(unresolved, /Do not publish or change services/);
   }
+});
+
+test('keeps hosted V2 art_<uuid> sidebar hints neutral without legacy local-source or artifact-publish instructions', async (t) => {
+  const hosted = { id: 'art_e432f1af-883a-4a7b-870c-081682526b25', title: '协作任务看板' };
+  assert.equal(isHostedArtifactV2Id(hosted.id), true);
+  assert.equal(isHostedArtifactV2Id('app-a'), false);
+  assert.equal(isHostedArtifactV2Id('art_custom'), false);
+
+  const hint = buildSidebarArtifactHint(hosted);
+  assert.equal(isSidebarArtifactHint(hint), true);
+  const content = String(hint.content);
+  assert.doesNotMatch(content, /artifact-publish/);
+  assert.doesNotMatch(content, /local_source_root|shared_artifact_root/);
+  assert.doesNotMatch(content, /source is unavailable/);
+  assert.match(content, /"app_id":"art_e432f1af-883a-4a7b-870c-081682526b25"/);
+  assert.match(content, /"title":"协作任务看板"/);
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'sidebar-artifact-v2-'));
+  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
+  const workspace = path.join(tmp, 'work');
+  const matchingTitleDir = path.join(workspace, 'source', '协作任务看板');
+  await fs.mkdir(matchingTitleDir, { recursive: true });
+  assert.deepEqual(
+    await locateSidebarArtifactProject(hosted, workspace, JSON.stringify({ [hosted.id]: 'source/协作任务看板' }), 'source'),
+    {},
+  );
 });
 
 test('sidebar contents only change the request tail on OpenAI Chat/Responses and both Anthropic paths', () => {
