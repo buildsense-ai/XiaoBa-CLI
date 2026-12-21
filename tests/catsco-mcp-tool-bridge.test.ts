@@ -1480,7 +1480,8 @@ test('软件库错误只发送本地文案，不拼接服务端错误和原始�
   const detail = 'https://private.invalid/token /secret';
   for (const [suffix, hint] of Object.entries({
     mirrors_unavailable: /暂无.*镜像/, mirrors_exhausted: /镜像.*停止/, integrity_failed: /禁止安装/,
-    budget_exhausted: /预算.*停止/, invalid_request: /timeout_seconds/, region_unavailable: /内网.*不自动/,
+    budget_exhausted: /未确认.*停止.*总准备预算/, partial_progress: /新增分段.*尚未校验.*总准备预算.*续传/,
+    invalid_request: /timeout_seconds/, region_unavailable: /内网.*不自动/,
     not_found: /未收录/, unavailable: /暂不可用/, fetch_failed: /取包失败/,
   })) {
     const code = `compute_software_${suffix}`;

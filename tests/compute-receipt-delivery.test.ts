@@ -463,6 +463,13 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
   const tool = manager.getTool('catsco_compute')!;
   const run = (args: object, context = route) => tool.execute(args, context as any);
   assert.equal((await run(catalog)).sensitiveContent, true);
+  const single = { mode: 'ecs', action: 'software_fetch', quote_id, software_id };
+  assert.equal((await run(single)).sensitiveContent, true);
+  assert.equal((await run(fetch)).sensitiveContent, true);
+  assert.equal((await run(internal)).sensitiveContent, true);
+  for (const extra of [{ software_source: 'auto' }, { Software_Source: 'mirrors' }, { command: 'echo' }, { timeout_seconds: 9 }]) {
+    assert.equal((await run({ ...fetch, ...extra })).errorCode, 'ecs_receipt_scope');
+  }
   assert.equal((await run(mirrors)).errorCode, 'ecs_receipt_scope');
   assert.equal((await run({ ...catalog, timeout_seconds: 10 })).errorCode, 'ecs_receipt_scope');
   trackQuote(quote_id);
@@ -524,7 +531,7 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
   assert.match(results[1].content, /private\/package/);
   for (const result of results.slice(allowed.length)) assert.equal(result.errorCode, 'ecs_receipt_scope');
   // An internal miss does not trigger a second call or an implicit switch to mirrors.
-  assert.deepEqual(calls, [catalog, { mode: 'ecs', action: 'confirm', quote_id }, ...allowed, fetch]);
+  assert.deepEqual(calls, [catalog, single, fetch, internal, { mode: 'ecs', action: 'confirm', quote_id }, ...allowed, fetch]);
   for (const kind of ['transport', 'remote'] as const) {
     failure = kind;
     const error = await run(catalog);
@@ -643,6 +650,7 @@ test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保�
       assert.match(text, /自行安装依赖/);
       assert.match(text, /software_catalog.*software_fetch.*quote_id.*machine_index.*software_id.*不自动转公网/);
       assert.match(text, /联网授权.*无离线限制.*mirror_count>0.*software_source=mirrors.*旧服务/);
+      assert.match(text, /超时.*新增分段.*总准备预算.*续传.*无进展不重复/);
       assert.match(text, /未收录.*受信包管理器.*多个可信源.*测速排序.*低并发.*5–10 秒无进度换源.*Range.*断点续传.*官方摘要/);
       assert.match(text, /计算、归档、回传、退机.*止损.*不擅自重开或续租/);
       await run('exec', { quote_id, command: 'python -m pip install numpy' });

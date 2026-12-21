@@ -179,9 +179,10 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   compute_software_unavailable: '软件库暂不可用，请评估其他已授权来源及剩余租期。',
   compute_software_fetch_failed: '取包失败，请核对软件版本、地域、可用空间和剩余租期，勿反复重试。',
   compute_software_mirrors_unavailable: '该包暂无可用的受信公网镜像，请检查其他已授权来源。',
-  compute_software_mirrors_exhausted: '受信镜像均未能完成下载，停止重复尝试，重估剩余预算。',
+  compute_software_mirrors_exhausted: '受信镜像均不可用或过慢，停止盲目重试，评估已有环境或兼容版本及剩余预算。',
   compute_software_integrity_failed: '软件包完整性校验失败，禁止安装或执行，勿跳过校验。',
-  compute_software_budget_exhausted: '取包时间预算已用尽，停止重试，优先保存和回传已有结果，及时退机。',
+  compute_software_budget_exhausted: '本次取包时间不足或到时，未确认有新进展。停止重复取包，核对总准备预算，不足则保存回传并及时退机。',
+  compute_software_partial_progress: '本次取包到时，有新增分段数据但尚未校验。仅总准备预算仍足且预计可完成时，在原机用相同软件和来源续传，按剩余预算缩短时限；否则止损退机。',
   compute_software_invalid_request: '请核对原 ready 回执的 quote_id、machine_index 和目录 software_id。取包可选 software_source 仅 internal 或 mirrors，timeout_seconds 为 10–120 的整数；旧服务省略新字段。',
   bot_not_owned_by_caller: '上报的 bot 不属于当前登录账号，平台拒绝了这次调用。',
 };
@@ -455,9 +456,9 @@ export class CatsCoMcpToolBridge {
         '租前清点自有已安装环境及获准迁移的无秘密软件包，核对版本、架构、系统依赖和许可；用户文件经同意才可预传。' +
         '按实测带宽、磁盘、安装权限等限制估算准备、计算、归档和回传的总耗时与成本；未实测须标明假设。' +
         '支持时先查 action=software_catalog 的兼容版本；regions 仅指私有内网覆盖，优先同地域，不据此限定选机。' +
-        '仅原机 ready 回执可用 action=software_fetch，显式传原 quote_id、machine_index、software_id，不传 URL、命令或附件。' +
+        '机器就绪后 action=software_fetch 显式传原 quote_id、machine_index、software_id，不传 URL、命令或附件。' +
         (source && (!source.enum || source.enum.includes('mirrors'))
-          ? '不传 software_source 或传 internal 只走内网，不自动转公网。缺包且 mirror_count>0、已获联网授权并确认无离线限制，才可显式 software_source=mirrors 用平台受信公网镜像。取包可选 timeout_seconds 为 10–120 的整数，给计算、归档、回传和退机留足预算。'
+          ? '不传 software_source 或传 internal 只走内网，不自动转公网。缺包且 mirror_count>0、已获联网授权并确认无离线限制，仅原机 ready 回执可显式 software_source=mirrors 用平台受信公网镜像。单次 timeout_seconds 为 10–120 的整数；超时仅确认有新增进展且总准备预算允许才续传，给计算、归档、回传和退机留足预算。'
           : '仅用同地域内网库，不自动转公网，不传新版取包参数。') +
         '目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
         '仅 mode=ecs：对用户按平台方案说明硬件、租期和进度，不透露供应商、专属型号、地域 ID 或接口限制。结算用订单 action=status 核对预占、实扣和退回，未知不猜；仅用户明确要求查账时按可用能力调用 bill_evidence。' +
