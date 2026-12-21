@@ -36,15 +36,6 @@ function processCount(pattern: string): number {
   }
 }
 
-function sleepProcessCount(): number {
-  try {
-    const output = execSync(`ps -eo comm | awk '$1 == "sleep"' | wc -l`).toString().trim();
-    return Number.parseInt(output, 10) || 0;
-  } catch {
-    return 0;
-  }
-}
-
 function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -297,11 +288,21 @@ describe('ShellTool resource guards', () => {
 
   test('leaves no watchdog sleep behind after a fast command', POSIX_ONLY, async () => {
     const tool = new ShellTool();
-    const before = sleepProcessCount();
+    // Other test files start and stop unrelated sleeps. Observe the real detached
+    // watchdog's process group, including children orphaned if only its shell exits.
+    const start = tool['spawnTimeoutWatchdog'].bind(tool);
+    const groups: number[] = [];
+    tool['spawnTimeoutWatchdog'] = (...args) => {
+      const watchdog = start(...args);
+      if (watchdog?.pid) groups.push(watchdog.pid);
+      return watchdog;
+    };
     const result = await tool.execute({ command: 'echo quick-command', timeout: 30_000 }, context);
     assert.equal(result.ok, true);
     await delay(400);
-    assert.equal(sleepProcessCount(), before, 'no stray watchdog sleep processes allowed');
+    assert.equal(groups.length, 1, 'expected one real watchdog');
+    assert.throws(() => process.kill(-groups[0], 0), { code: 'ESRCH' },
+      'the watchdog and all its children must be gone');
   });
 
   test('kills the whole process group when the deadline is hit', POSIX_ONLY, async () => {
