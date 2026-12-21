@@ -15,7 +15,7 @@ import { isEcsComputeQuoteId } from '../catscompany/compute-task-receipts';
 import { getMachineResourceSnapshot, isMachineResourcesDisabled } from '../utils/machine-resources';
 import { Logger } from '../utils/logger';
 import { checkEcsReceiptCall, deliverEcsArtifact } from '../catscompany/ecs-receipt-turn';
-import { isEcsSoftwareAction, RESOLVE_FIELDS } from '../catscompany/ecs-software';
+import { isEcsSoftwareAction, RESOLVE_FIELDS, SOFTWARE_RUNTIME_GUIDANCE } from '../catscompany/ecs-software';
 import type { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolParameter } from '../types/tool';
 
 export interface McpBridgeToolInfo {
@@ -183,6 +183,11 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   compute_software_not_found: '软件库未收录此包，请核对目录版本和架构，或按授权改用受信包管理器。',
   compute_software_unavailable: '软件库暂不可用，请评估其他已授权来源及剩余租期。',
   compute_software_fetch_failed: '取包失败，请核对软件版本、地域、可用空间和剩余租期，勿反复重试。',
+  compute_software_runtime_bundle_failed: '依赖包获取或校验失败，不要改用公网或启动正式作业。',
+  compute_software_runtime_unpack_failed: '运行时解包失败，核对磁盘空间和软件版本，不要执行残留文件。',
+  compute_software_runtime_dependencies_failed: '运行时动态库缺失或 ABI 不兼容，不要绕过依赖检查。',
+  compute_software_runtime_probe_failed: '启动或微型计算自检失败，不要启动正式作业。',
+  compute_software_runtime_invalid: '运行时回执不完整或与原机、软件不一致，不能确认自检通过，不要启动正式作业。',
   compute_software_mirrors_unavailable: '该包暂无可用的受信公网镜像，请检查其他已授权来源。',
   compute_software_mirrors_exhausted: '受信镜像均不可用或过慢，停止盲目重试，评估已有环境或兼容版本及剩余预算。',
   compute_software_integrity_failed: '软件包完整性校验失败，禁止安装或执行，勿跳过校验。',
@@ -467,7 +472,7 @@ export class CatsCoMcpToolBridge {
         '；不传 quote_id、机器参数、URL、路径、命令或其他字段。只查公开包名，不上传私有依赖或秘密。' +
         '核对来源和包名防混淆，按实际平台、ABI 从 packages 选单个文件，核对 name、version、platform、filename、bytes、sha256 或 sha512，锁定精确版本，原样使用其 software_id。' +
         'regions 仅表示该文件已同步的内网热门缓存地域，未命中不能擅自联网。仅机器已联网且用户允许才用公网。' +
-        '取包不自动安装或解析依赖；一般依赖树优先用受信包管理器和锁文件，校验签名和哈希，按系统和任务自主选择 apt、conda、PyTorch 官方源等。'
+        '动态包取包不自动安装或解析依赖；一般依赖树优先用受信包管理器和锁文件，校验签名和哈希，按系统和任务自主选择 apt、conda、PyTorch 官方源等。'
       : '';
     const guidance = parameters.properties.mode?.enum?.includes('ecs')
       ? '评估计算耗时、成本或赶工方案，本轮先调用 local_compute_resources 核实本机；能可靠完成的小任务无需询价。' +
@@ -476,9 +481,13 @@ export class CatsCoMcpToolBridge {
         '按剩余时间算理论最少并发（立即 ready）和保守并发（扣 startup.max_wait_seconds），均扣准备、回传和余量，按可并行度整批向上取整。截止时间减去准备、计算、回传和余量即最迟 ready；完整窗口超时不代表必然失败，不承诺按时。' +
         '试跑反复失败或时间不足及时重估，区分算法错误与资源瓶颈。' +
         '租前清点自有已安装环境及获准迁移的无秘密软件包，核对版本、架构、系统依赖和许可；用户文件经同意才可预传。' +
+        '租前先核对工程字节数和 SHA-256，确认传输可行再下单。' +
+        (parameters.properties.content_base64?.type === 'string'
+          ? 'put_file 需要 content_base64，不接受本地路径，不要手抄大段 Base64。' : '') +
+        '优先私有任务输入。仅用户明确授权的非敏感原会话附件可从平台 HTTPS 取回，不带凭据、不跟随跳转，限时并校验大小及摘要；不可擅自公开文件。' +
         '按实测带宽、磁盘、安装权限等限制估算准备、计算、归档和回传的总耗时与成本；未实测须标明假设。' +
-        '支持时先查 action=software_catalog 的兼容版本；regions 仅指私有内网覆盖，优先同地域，不据此限定选机。' +
-        resolveGuidance +
+        '先核对工程，支持时再查 action=software_catalog 的兼容版本并立即用结果回答或选包；regions 仅指私有内网覆盖，优先同地域，不据此限定选机。' +
+        SOFTWARE_RUNTIME_GUIDANCE + resolveGuidance +
         '机器就绪后 action=software_fetch 显式传原 quote_id、machine_index、software_id，不传 URL、命令或附件。' +
         (source && (!source.enum || source.enum.includes('mirrors'))
           ? '不传 software_source 或传 internal 只走内网，不自动转公网。缺包且 mirror_count>0、已获联网授权并确认无离线限制，仅原机 ready 回执可显式 software_source=mirrors 用平台受信公网镜像。单次 timeout_seconds 为 10–120 的整数；超时仅确认有新增进展且总准备预算允许才续传，给计算、归档、回传和退机留足预算。'
@@ -735,6 +744,19 @@ export class CatsCoMcpToolBridge {
         }
         return { ok: false, errorCode: code, message: mapToolErrorMessage(code, detail) };
       }
+      if (isEcs && args.action === 'software_fetch' && isRecord(first.structured)) {
+        const data = first.structured;
+        // Plain packages on older servers have no runtime. Do not upgrade a partial
+        // readiness reply to success or trust a conflicting free-form launch hint.
+        if ('runtime_ready' in data || 'runtime' in data || 'executable' in data) {
+          if (!validRuntimeReceipt(args, data)) {
+            return { ok: false, sensitiveContent: true, errorCode: 'compute_software_runtime_invalid',
+              message: TOOL_ERROR_MESSAGES.compute_software_runtime_invalid };
+          }
+          return { ok: true, sensitiveContent: true,
+            content: `运行时已自检，下一步直接用 executable，不要重新解包。自检不代表目标任务已完成。\n${JSON.stringify(data)}` };
+        }
+      }
       const isEcsConfirm = isEcs && args.action === 'confirm';
       const confirmedQuoteId = isEcsConfirm && typeof args.quote_id === 'string' && isEcsComputeQuoteId(args.quote_id)
         ? args.quote_id : null;
@@ -945,6 +967,17 @@ function sanitizeParameter(raw: unknown): ToolParameter | null {
     if (mapped) out.items = mapped;
   }
   return out;
+}
+
+function validRuntimeReceipt(args: Record<string, unknown>, data: Record<string, unknown>): boolean {
+  const runtime = data.runtime;
+  const digest = (value: unknown) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  return data.mode === 'ecs' && data.runtime_ready === true && isRecord(runtime)
+    && runtime.profile === 'blender-cycles-v1' && /^blender@\d+\.\d+\.\d+\/linux-x64$/.test(String(args.software_id))
+    && data.software_id === args.software_id && data.machine_index === (args.machine_index ?? 0)
+    && data.software_source === 'internal' && args.software_source !== 'mirrors'
+    && digest(data.sha256) && digest(runtime.sha256) && data.sha256 !== runtime.sha256
+    && data.executable === `/root/.cats-software/${data.sha256}/env-${runtime.sha256}/run`;
 }
 
 function isRecord(value: unknown): value is Record<string, any> {
