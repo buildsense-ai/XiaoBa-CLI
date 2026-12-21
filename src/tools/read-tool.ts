@@ -39,6 +39,26 @@ export const URL_FETCH_TIMEOUT_MS = 30_000;
 // what keeps a mislabelled or hostile response from exhausting the runtime.
 export const MAX_URL_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 
+// 音视频不是 read_file 的阅读对象，但它常常是下一道工序的输入（剪辑、转码、抽帧）。
+// 这类文件必须落盘而不是读进内存，所以单独给一个按流下载的上限；文档类仍然受上面
+// 的 20MB 内存上限约束。这个上限比平台单次上传限制（300MB）留了余量。
+export const MAX_URL_MEDIA_DOWNLOAD_BYTES = 512 * 1024 * 1024;
+const MEDIA_URL_EXTENSIONS = new Set([
+  '.mp4', '.mov', '.m4v', '.webm', '.ogv', '.mkv',
+  '.mp3', '.wav', '.m4a', '.aac', '.opus', '.ogg', '.amr', '.silk', '.flac',
+]);
+
+/** 按扩展名判断这份远程文件是不是音视频（决定落盘还是读进内存）。 */
+export function isMediaUrlPath(fileName: string): boolean {
+  return MEDIA_URL_EXTENSIONS.has(path.extname(String(fileName || '')).toLowerCase());
+}
+
+function formatMediaBytes(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(1)} MB`;
+}
+
 /**
  * Whether the input is an http(s) URL rather than a filesystem path.
  *
@@ -89,6 +109,11 @@ interface PdfParseResult {
 }
 
 type PdfParse = (dataBuffer: Uint8Array, options?: PdfParseOptions) => Promise<PdfParseResult>;
+
+/** URL 取回结果：文档读进内存，音视频流式落盘并把大小带回去。 */
+type UrlFetchResult =
+  | { ok: true; localPath: string; media?: { bytes: number } }
+  | { ok: false; errorCode: string; message: string };
 const pdfParse: PdfParse = require('pdf-parse');
 
 interface TextReadOptions {
@@ -162,6 +187,7 @@ export class ReadTool implements Tool {
       '读取一个本地文件。CatsCo 附件请优先使用消息中显示的本地缓存路径。',
       '通常先用 glob 定位候选路径，或用 grep 找到包含目标内容的文件，再读取具体文件。',
       '支持文本/代码、PDF、图片和 Jupyter notebook。文本默认只读前若干行，可用 offset/limit 分页。',
+      'file_path 也可以是 http(s) 地址：文档类会先下载再按类型读取；音视频会流式下载到本地缓存并返回路径，用 execute_shell 的 ffmpeg / ffprobe 处理。',
       'PDF 会先提取文本层；如果文本层为空、解析失败，或用户明显关心图片/签章/手写/版式等视觉内容，会自动把少量页面转成图片并走读图链路。',
       '读取聊天参与者电脑上的图片或 PDF 时，工具会先将原文件导入 XiaoBa 本机，再由当前 agent 在本机处理。',
         'catsco_attachment:<id> 仅用于兼容当前轮旧附件引用；后续追问应使用历史消息里的本地缓存路径。',
@@ -216,6 +242,21 @@ export class ReadTool implements Tool {
       }
       inputPath = fetched.localPath;
       downloadedFromUrl = true;
+      if (fetched.media) {
+        // 音视频没有「读成文本」这回事：把落盘路径交还给模型，让它用 shell 里的
+        // ffmpeg / ffprobe 去剪、转、抽帧；以前这里会直接撞 20MB 上限，模型只能
+        // 回答「我读不到这份附件」。
+        const mediaPath = formatCatsCoVisiblePath(context, fetched.localPath);
+        return {
+          ok: true,
+          content: [
+            `已把音视频下载到本地：${mediaPath}`,
+            `大小：${formatMediaBytes(fetched.media.bytes)}`,
+            'read_file 不解析音视频内容。需要剪辑 / 转码 / 抽帧时用 execute_shell 调 ffmpeg，',
+            `例如先看时长：ffprobe -v error -show_entries format=duration -of default=nw=1 "${mediaPath}"`,
+          ].join('\n'),
+        };
+      }
     }
 
     let absolutePath: string;
@@ -371,7 +412,7 @@ export class ReadTool implements Tool {
   private async fetchUrlToCache(
     url: string,
     context: ToolExecutionContext,
-  ): Promise<{ ok: true; localPath: string } | { ok: false; errorCode: string; message: string }> {
+  ): Promise<UrlFetchResult> {
     let parsed: URL;
     try {
       parsed = new URL(url);
@@ -403,6 +444,13 @@ export class ReadTool implements Tool {
       }
 
       const declared = Number(res.headers.get('content-length') || 0);
+      // 音视频走流式落盘：它们的体积天然超过文档的 20MB 内存上限，而模型真正
+      // 需要的是一个本地路径去调 ffmpeg，不是把整段视频读成文本。CDN 直链有时
+      // 没有扩展名，所以 Content-Type 也参与判断。
+      const contentType = String(res.headers.get('content-type') || '');
+      if (isMediaUrlPath(fileName) || /^(video|audio)\//i.test(contentType)) {
+        return await this.streamUrlMediaToCache(res, { url, targetPath, partPath, declared });
+      }
       if (Number.isFinite(declared) && declared > MAX_URL_DOWNLOAD_BYTES) {
         return {
           ok: false,
@@ -436,6 +484,61 @@ export class ReadTool implements Tool {
         : `下载失败: ${err?.message || err}`;
       Logger.warning(`[read_file] url_download failed url=${formatPathForLog(url)} reason=${reason}`);
       return { ok: false, errorCode: 'TOOL_EXECUTION_ERROR', message: `${reason} - ${url}` };
+    }
+  }
+
+  /** 音视频按流落盘：不占内存，上限也和文档的 20MB 分开算。
+   *
+   * 取回失败时自己清理 .part，并把「过大」和其它失败区分开——模型需要知道是
+   * 文件太大（换个来源/先转码）还是网络问题（重试）。 */
+  private async streamUrlMediaToCache(
+    res: Response,
+    { url, targetPath, partPath, declared }: { url: string; targetPath: string; partPath: string; declared: number },
+  ): Promise<UrlFetchResult> {
+    if (Number.isFinite(declared) && declared > MAX_URL_MEDIA_DOWNLOAD_BYTES) {
+      return {
+        ok: false,
+        errorCode: 'TOOL_EXECUTION_ERROR',
+        message: `远程媒体文件过大（${declared} 字节，上限 ${MAX_URL_MEDIA_DOWNLOAD_BYTES}）：${url}`,
+      };
+    }
+    const body = res.body;
+    if (!body) {
+      return { ok: false, errorCode: 'TOOL_EXECUTION_ERROR', message: `下载失败: 响应没有内容 - ${url}` };
+    }
+
+    const out = fs.createWriteStream(partPath);
+    const reader = body.getReader();
+    let bytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > MAX_URL_MEDIA_DOWNLOAD_BYTES) {
+          try { await reader.cancel(); } catch { /* already aborted */ }
+          out.destroy();
+          try { fs.unlinkSync(partPath); } catch { /* nothing written */ }
+          return {
+            ok: false,
+            errorCode: 'TOOL_EXECUTION_ERROR',
+            message: `远程媒体文件过大（超过 ${MAX_URL_MEDIA_DOWNLOAD_BYTES} 字节）：${url}`,
+          };
+        }
+        if (!out.write(Buffer.from(value))) {
+          await new Promise<void>((resolve) => out.once('drain', resolve));
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        out.end((err?: Error | null) => (err ? reject(err) : resolve()));
+      });
+      fs.renameSync(partPath, targetPath);
+      Logger.info(`[read_file] url_media_download ok url=${formatPathForLog(url)} bytes=${bytes}`);
+      return { ok: true, localPath: targetPath, media: { bytes } };
+    } catch (err) {
+      out.destroy();
+      try { fs.unlinkSync(partPath); } catch { /* nothing written */ }
+      throw err;
     }
   }
 

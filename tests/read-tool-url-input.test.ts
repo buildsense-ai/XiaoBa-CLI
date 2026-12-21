@@ -11,7 +11,7 @@ import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
 import * as http from 'http';
-import { MAX_URL_DOWNLOAD_BYTES, ReadTool, isHttpUrl } from '../src/tools/read-tool';
+import { MAX_URL_DOWNLOAD_BYTES, MAX_URL_MEDIA_DOWNLOAD_BYTES, ReadTool, isHttpUrl, isMediaUrlPath } from '../src/tools/read-tool';
 import { ToolExecutionContext } from '../src/types/tool';
 
 describe('ReadTool - URL input', () => {
@@ -155,5 +155,44 @@ describe('ReadTool - URL input', () => {
 
     assert.strictEqual(result.ok, false);
     assert.strictEqual(result.errorCode, 'FILE_NOT_FOUND');
+  });
+
+  test('音视频 URL 走流式落盘：超过文档 20MB 上限也能拿到本地文件', async () => {
+    const bytes = MAX_URL_DOWNLOAD_BYTES + 1024;
+    const root = await startServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': String(bytes) });
+      res.end(Buffer.alloc(bytes, 7));
+    });
+
+    const result = await tool.execute({ file_path: `${root}/clip.mp4` }, context);
+
+    assert.strictEqual(result.ok, true, JSON.stringify(result));
+    const content = result.content as string;
+    assert.ok(content.includes('已把音视频下载到本地'), content);
+    assert.ok(content.includes('ffprobe'), content);
+    // 落盘的是完整文件，不是半个 .part：按大小核对缓存目录里的 mp4。
+    const cached = fs.readdirSync(testRoot, { recursive: true } as any)
+      .map((entry: any) => String(entry))
+      .filter(name => name.endsWith('.mp4'));
+    assert.strictEqual(cached.length, 1, JSON.stringify(cached));
+    const cachedPath = cached[0].startsWith(testRoot) ? cached[0] : path.join(testRoot, cached[0]);
+    assert.strictEqual(fs.statSync(cachedPath).size, bytes);
+    assert.strictEqual(fs.existsSync(`${cachedPath}.part`), false);
+  });
+
+  test('音视频超过媒体上限时给明确提示', async () => {
+    const root = await startServer((_req, res) => {
+      res.writeHead(200, {
+        'content-type': 'video/mp4',
+        'content-length': String(MAX_URL_MEDIA_DOWNLOAD_BYTES + 1),
+      });
+      res.end('');
+    });
+
+    const result = await tool.execute({ file_path: `${root}/too-big.mp4` }, context);
+
+    assert.strictEqual(result.ok, false);
+    assert.strictEqual(result.errorCode, 'TOOL_EXECUTION_ERROR');
+    assert.ok(String(result.message || '').includes('过大'), String(result.message));
   });
 });
