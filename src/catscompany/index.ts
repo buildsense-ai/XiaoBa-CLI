@@ -13,7 +13,7 @@ import { CatsSessionForkController } from './session-fork';
 import { SessionStore } from '../utils/session-store';
 import { CatsCompanyConfig, ParsedCatsMessage, CatsFileInfo, type CatsCompanyRuntimeRole, type CatsGroupRosterMember } from './types';
 import { MessageSender, type ConversationTaskStatusInput } from './message-sender';
-import { extractContentBlocks } from './content-blocks';
+import { extractContentBlocks, SoftwareToolDisplay } from './content-blocks';
 import { createCatsCoMessageEnvelope, createExecutionScope, buildCatsCoSessionKey } from './message-envelope';
 import { logCatsCoExecutionContextDiagnostics } from './execution-context-diagnostics';
 import { defaultBotCallWindow, isSelfAuthoredBotCallPrompt } from '../mcp/bot-call-window';
@@ -2162,6 +2162,7 @@ export class CatsCompanyBot {
     },
   ): SessionCallbacks {
     const suppressToolProgress = shouldSuppressStructuredToolProgress(opts?.channelSource);
+    const software = new SoftwareToolDisplay();
     // 平台派活的回复要指回它那条 prompt（一个 topic 上可能同时有几单在等）。
     // 按 sessionKey 取而不是「topic 上最近一条」：现在一次调用一个会话，
     // 同一个 topic 上的多单是真的并发的，「最近一条」会张冠李戴。
@@ -2226,7 +2227,7 @@ export class CatsCompanyBot {
           return;
         }
         try {
-          await this.sender.sendToolUse(topic, toolUseId, toolName, input);
+          await this.sender.sendToolUse(topic, toolUseId, toolName, software.input(toolName, toolUseId, input));
         } catch (err: any) {
           Logger.warning(`前端通知发送失败 (tool_use): ${err.message}`);
         }
@@ -2237,7 +2238,7 @@ export class CatsCompanyBot {
           return;
         }
         try {
-          let content = stripToolTargetContextForDisplay(result);
+          let content = software.result(toolUseId) ?? stripToolTargetContextForDisplay(result);
 
           // 清理 execute_shell 的格式化前缀
           if (content.startsWith('命令执行成功:') || content.startsWith('命令执行失败:')) {
@@ -5641,6 +5642,7 @@ export class CatsCompanyBot {
             ? await withEcsReceipt({
               quoteId: msg.computeQuoteId, sessionKey, topic: msg.topic, channel,
               jobId: msg.ecsReceipt.job_id, machineIndex: msg.ecsReceipt.machine_index,
+              canFetchSoftware: () => computeTaskReceiptRouter.canFetchEcsSoftware(msg.ecsReceipt!, sessionKey, msg.topic),
               isCurrent: () => !this.shuttingDown && clearGeneration === this.getSessionClearGeneration(sessionKey)
                 && stopGeneration === this.getSessionStopGeneration(sessionKey),
             }, observe)

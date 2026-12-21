@@ -16,6 +16,7 @@ interface EcsReceiptTurn {
   topic: string;
   channel: ChannelCallbacks;
   isCurrent: () => boolean;
+  canFetchSoftware?: () => boolean;
   active: boolean;
 }
 
@@ -42,8 +43,23 @@ export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>,
   const turn = turns.getStore();
   if (!turn) return tool !== 'catsco_compute' || !args.deliver_to_chat;
   if (!turn.active || !turn.isCurrent() || tool !== 'catsco_compute' || args.mode !== 'ecs'
-    || args.quote_id !== turn.quoteId || sessionKey !== turn.sessionKey || topic !== turn.topic
+    || sessionKey !== turn.sessionKey || topic !== turn.topic
     || (turn.machineIndex !== undefined && args.machine_index !== undefined && args.machine_index !== turn.machineIndex)) return false;
+  // Only the read-only catalog can omit a quote. Keep both software calls closed to
+  // command, path, attachment and alternate-casing fields accepted by other actions.
+  if (args.action === 'software_catalog') {
+    return (args.quote_id === undefined || args.quote_id === turn.quoteId)
+      && Object.keys(args).every(key => ['mode', 'action', 'quote_id'].includes(key));
+  }
+  if (args.quote_id !== turn.quoteId) return false;
+  if (args.action === 'software_fetch') {
+    return typeof args.machine_index === 'number' && Number.isSafeInteger(args.machine_index)
+      && args.machine_index >= 0 && turn.machineIndex !== undefined
+      && typeof args.software_id === 'string'
+      && /^[a-z0-9][a-z0-9._-]{0,47}@[a-z0-9][a-z0-9._-]{0,47}\/linux-(x64|arm64)$/.test(args.software_id)
+      && Object.keys(args).every(key => ['mode', 'action', 'quote_id', 'machine_index', 'software_id'].includes(key))
+      && turn.canFetchSoftware?.() === true;
+  }
   if (args.deliver_to_chat && (args.action !== 'get_artifact' || !turn.jobId || turn.jobId !== args.job_id)) return false;
   switch (args.action) {
     case 'status': case 'exec': case 'put_file': case 'get_file': case 'release': case 'bill_evidence': return true;

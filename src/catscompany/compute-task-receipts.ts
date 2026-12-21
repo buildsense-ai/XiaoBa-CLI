@@ -271,6 +271,17 @@ export class ComputeTaskReceiptRouter {
   }
 
 
+  // Recheck the live claim at dispatch: settlement can arrive while the model is working.
+  canFetchEcsSoftware(receipt: EcsComputeTaskReceipt, sessionKey: string, topic: string): boolean {
+    const task = this.pending.get(receipt.quote_id);
+    if (receipt.event !== 'ready' || !task?.ecs?.confirmed || task.conversationSessionKey !== sessionKey
+      || task.conversationTopic !== topic || !this.deliveringEcsReceiptIds.has(receipt.receipt_id)) return false;
+    const { claims, terminalAcknowledgedAt } = task.ecs;
+    return terminalAcknowledgedAt === undefined && !claims.some(c => isTerminalEcsEvent(c.receipt.event))
+      && claims.some(c => c.receipt.receipt_id === receipt.receipt_id && c.receipt.event === 'ready'
+        && c.receipt.machine_index === receipt.machine_index);
+  }
+
   /** 在实际出队时查最新认领，忙碌、暂停及重启重放走同一规则。 */
   prepareEcsTurn(receipt: EcsComputeTaskReceipt): string | null {
     const task = this.pending.get(receipt.quote_id);

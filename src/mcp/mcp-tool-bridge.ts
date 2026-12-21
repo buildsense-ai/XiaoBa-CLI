@@ -629,6 +629,7 @@ export class CatsCoMcpToolBridge {
       delete args.deliver_to_chat;
     }
     const isCredentials = toolName === 'catsco_compute' && args.action === 'credentials';
+    const isSoftware = isEcs && (args.action === 'software_catalog' || args.action === 'software_fetch');
     const isEcsBill = isEcs && args.action === 'bill_evidence';
     const endpoint = this.resolveEndpointSafely();
     if (!endpoint) {
@@ -663,11 +664,14 @@ export class CatsCoMcpToolBridge {
         const parsed = splitToolErrorText(first.contentText);
         // 查账失败的原文可能包含供应商接口限制；只回传已知的公开错误，未知原因不猜。
         const knownCode = Object.prototype.hasOwnProperty.call(TOOL_ERROR_MESSAGES, parsed.code);
+        if (isSoftware && !knownCode) {
+          return { ok: false, errorCode: 'ecs_software_unavailable', message: '软件库请求失败，请核对软件版本、地域及剩余租期。' };
+        }
         if (isEcsBill && !knownCode) {
           return { ok: false, errorCode: 'ecs_bill_evidence_unavailable', message: '未取得账单明细，结算请核对订单 status。' };
         }
         const code = !isCredentials || knownCode ? parsed.code : 'catsco_mcp_tool_error';
-        const detail = isCredentials || isEcsBill ? '' : parsed.detail;
+        const detail = isCredentials || isEcsBill || isSoftware ? '' : parsed.detail;
         // 「工具还在本地清单里，但应用被收回 / 被别人改成私有 / 被移出清单」：
         // 本地工具面已经过期了，立刻后台重拉一次 —— 否则用户得再点第二下才看到它消失。
         if (code === 'agent_not_found' || code === 'agent_not_subscribed' || code === 'agent_not_enabled_for_bot') {
@@ -678,7 +682,7 @@ export class CatsCoMcpToolBridge {
       const isEcsConfirm = isEcs && args.action === 'confirm';
       const confirmedQuoteId = isEcsConfirm && typeof args.quote_id === 'string' && isEcsComputeQuoteId(args.quote_id)
         ? args.quote_id : null;
-      const computeQuoteId = COMPUTE_TOOLS.has(toolName) && !isCredentials
+      const computeQuoteId = COMPUTE_TOOLS.has(toolName) && !isCredentials && !isSoftware
         ? confirmedQuoteId ?? parseComputeTaskQuoteId(first.structured)
         : null;
       if (computeQuoteId && (!isEcsComputeQuoteId(computeQuoteId) || args.action === 'quote' || isEcsConfirm)) {
@@ -704,7 +708,7 @@ export class CatsCoMcpToolBridge {
         // computeTaskResult 的第二个文本块可能已经是同一份 JSON。
         const appendStructured = text && structured && text !== structured && !(hint && text.endsWith(`\n${structured}`));
         const content = hint + (appendStructured ? `${text}\n\n${structured}` : text || structured);
-        if (content) return { ok: true, content, ...(isCredentials ? { sensitiveContent: true } : {}) };
+        if (content) return { ok: true, content, ...(isCredentials || isSoftware ? { sensitiveContent: true } : {}) };
         return { ok: false, errorCode: 'catsco_empty_result', message: '平台未返回云主机租用结果。' };
       }
       let envelope = parseServiceRunEnvelope(first.structured);
@@ -738,6 +742,9 @@ export class CatsCoMcpToolBridge {
       this.trackResume(resumeKey, envelope, toolName);
       return result;
     } catch (error: any) {
+      if (isSoftware) {
+        return { ok: false, errorCode: 'catsco_mcp_unreachable', message: '软件库请求失败，请稍后再试。', retryable: true };
+      }
       if (isEcsBill) {
         return { ok: false, errorCode: 'catsco_mcp_unreachable', message: '账单明细请求失败，请稍后再试。', retryable: true };
       }
