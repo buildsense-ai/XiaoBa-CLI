@@ -15,6 +15,7 @@ import { isEcsComputeQuoteId } from '../catscompany/compute-task-receipts';
 import { getMachineResourceSnapshot, isMachineResourcesDisabled } from '../utils/machine-resources';
 import { Logger } from '../utils/logger';
 import { checkEcsReceiptCall, deliverEcsArtifact } from '../catscompany/ecs-receipt-turn';
+import { isEcsSoftwareAction, RESOLVE_FIELDS } from '../catscompany/ecs-software';
 import type { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolParameter } from '../types/tool';
 
 export interface McpBridgeToolInfo {
@@ -174,6 +175,10 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   invalid_compute_rental: '云主机租用参数不合法。先用 mode=ecs、action=catalog 查询选项，再按任务需求填写配置。',
   compute_rental_not_ready: '云主机尚未就绪，请查询租用状态或等待就绪通知。',
   compute_rental_credentials_unavailable: '当前无法获取云主机登录凭据，请查询租用状态。',
+  compute_software_resolve_invalid: '解析参数无效。请按目录核对受信仓库、公开包名、精确版本、平台和可选文件名，不传 URL、路径或命令。',
+  compute_software_resolve_unavailable: '公开仓库暂无法解析此包，请核对版本和平台，勿擅自联网。',
+  compute_software_resolve_busy: '仓库解析繁忙，按剩余预算稍后再试，不要连续重试。',
+  compute_software_lock_expired: '软件包锁定已过期，请按原精确版本和文件重新解析，核对哈希后用新 software_id 取包。',
   compute_software_region_unavailable: '该地域内网库未覆盖此包，不自动转公网。请按授权核对其他来源。',
   compute_software_not_found: '软件库未收录此包，请核对目录版本和架构，或按授权改用受信包管理器。',
   compute_software_unavailable: '软件库暂不可用，请评估其他已授权来源及剩余租期。',
@@ -445,8 +450,25 @@ export class CatsCoMcpToolBridge {
     }
   }
 
+  private supportsResolve(parameters?: ToolDefinition['parameters']): boolean {
+    const fields = parameters?.properties;
+    return !!fields?.mode?.enum?.includes('ecs') && fields.action?.type === 'string'
+      && (!fields.action.enum || fields.action.enum.includes('software_resolve'))
+      && RESOLVE_FIELDS.every(key => fields[key]?.type === 'string');
+  }
+
   private computeDescription(raw: string | undefined, parameters: ToolDefinition['parameters']): string {
-    const source = parameters.properties.software_source;
+    const { software_source: source, software_filename } = parameters.properties;
+    const canResolve = this.supportsResolve(parameters);
+    const resolveGuidance = canResolve
+      ? '已有环境和内网包都不满足时，租前或已确认订单原机、同会话的有效 ready 回执中，可用 action=software_resolve 查受信公开仓库，不是新增付费授权。' +
+        '仅传 mode=ecs、action 和必填 software_repo（以 software_catalog 的 repositories 字符串数组为准，如 pypi/npm/blender/node/conda）、software_name、software_version（尽量精确，部分源支持 latest）、software_platform（linux-x64 或 linux-arm64）' +
+        (software_filename?.type === 'string' ? '，可选 software_filename 精确选文件' : '') +
+        '；不传 quote_id、机器参数、URL、路径、命令或其他字段。只查公开包名，不上传私有依赖或秘密。' +
+        '核对来源和包名防混淆，按实际平台、ABI 从 packages 选单个文件，核对 name、version、platform、filename、bytes、sha256 或 sha512，锁定精确版本，原样使用其 software_id。' +
+        'regions 仅表示该文件已同步的内网热门缓存地域，未命中不能擅自联网。仅机器已联网且用户允许才用公网。' +
+        '取包不自动安装或解析依赖；一般依赖树优先用受信包管理器和锁文件，校验签名和哈希，按系统和任务自主选择 apt、conda、PyTorch 官方源等。'
+      : '';
     const guidance = parameters.properties.mode?.enum?.includes('ecs')
       ? '评估计算耗时、成本或赶工方案，本轮先调用 local_compute_resources 核实本机；能可靠完成的小任务无需询价。' +
         '批量加速、规模不明、缺资源/依赖/安装权限或预计超期时，无需用户先提租机：在允许范围内同轮用 mode=ecs action=catalog 选型，按需查 stock，逐个可行方案独立调用 action=preview 免费试算，与本机比较。' +
@@ -456,6 +478,7 @@ export class CatsCoMcpToolBridge {
         '租前清点自有已安装环境及获准迁移的无秘密软件包，核对版本、架构、系统依赖和许可；用户文件经同意才可预传。' +
         '按实测带宽、磁盘、安装权限等限制估算准备、计算、归档和回传的总耗时与成本；未实测须标明假设。' +
         '支持时先查 action=software_catalog 的兼容版本；regions 仅指私有内网覆盖，优先同地域，不据此限定选机。' +
+        resolveGuidance +
         '机器就绪后 action=software_fetch 显式传原 quote_id、machine_index、software_id，不传 URL、命令或附件。' +
         (source && (!source.enum || source.enum.includes('mirrors'))
           ? '不传 software_source 或传 internal 只走内网，不自动转公网。缺包且 mirror_count>0、已获联网授权并确认无离线限制，仅原机 ready 回执可显式 software_source=mirrors 用平台受信公网镜像。单次 timeout_seconds 为 10–120 的整数；超时仅确认有新增进展且总准备预算允许才续传，给计算、归档、回传和退机留足预算。'
@@ -639,6 +662,16 @@ export class CatsCoMcpToolBridge {
         : '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
     }
     if (isEcs) {
+      if (args.action === 'software_resolve') {
+        const parameters = this.bridged.get(toolName)?.definition.parameters;
+        const fields = parameters?.properties;
+        if (!this.supportsResolve(parameters)
+          || ('software_filename' in args && fields?.software_filename?.type !== 'string')
+          || RESOLVE_FIELDS.some(key => fields?.[key]?.enum && !fields[key].enum!.includes(String(args[key])))) {
+          return { ok: false, sensitiveContent: true, errorCode: 'compute_software_resolve_invalid',
+            message: TOOL_ERROR_MESSAGES.compute_software_resolve_invalid };
+        }
+      }
       const invalid = validateEcsEstimate(args);
       if (invalid) return invalid;
     }
@@ -647,7 +680,7 @@ export class CatsCoMcpToolBridge {
       delete args.deliver_to_chat;
     }
     const isCredentials = toolName === 'catsco_compute' && args.action === 'credentials';
-    const isSoftware = isEcs && (args.action === 'software_catalog' || args.action === 'software_fetch');
+    const isSoftware = isEcs && isEcsSoftwareAction(args.action);
     const isEcsBill = isEcs && args.action === 'bill_evidence';
     const endpoint = this.resolveEndpointSafely();
     if (!endpoint) {

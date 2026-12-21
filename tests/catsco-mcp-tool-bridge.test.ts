@@ -1437,6 +1437,76 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
   }
 });
 
+test('ECS 仅在 schema 支持时引导按目录解析公开包、检查缓存并复用原取包权限', async () => {
+  const name = 'catsco_compute';
+  const field = { type: 'string' };
+  const properties = {
+    mode: { ...field, enum: ['ecs'] }, action: { ...field, enum: ['software_catalog', 'software_resolve', 'software_fetch'] },
+    software_repo: field, software_name: field, software_version: field, software_platform: { ...field, enum: ['linux-x64', 'linux-arm64'] },
+    software_filename: field, software_source: { ...field, enum: ['internal', 'mirrors'] }, software_id: field,
+  };
+  const define = async (overrides = {}) => {
+    const { manager, bridge } = createHarness({ listTools: () => [{ name, description: '原始规则',
+      inputSchema: { properties: { ...properties, ...overrides } } }] });
+    await bridge.refresh();
+    return manager.getTool(name)!.definition;
+  };
+  for (const overrides of [{ mode: { ...field, enum: ['slurm'] } }, { action: { ...field, enum: ['software_catalog', 'software_fetch'] } },
+    { software_platform: undefined }, { software_name: { type: 'object' } }]) {
+    assert.doesNotMatch((await define(overrides)).description, /software_resolve|repositories|software_filename|热门缓存/);
+  }
+  const partial = await define({ software_filename: undefined, software_source: undefined });
+  assert.match(partial.description, /software_resolve/);
+  assert.doesNotMatch(partial.description, /software_filename|software_source|mirror_count/);
+  const { description, parameters } = await define();
+  for (const [key, schema] of Object.entries(properties)) assert.deepEqual(parameters.properties[key], schema);
+  assert.match(description, /租前清点.*software_catalog.*内网包.*同会话.*ready.*software_resolve.*不是新增付费授权/);
+  assert.match(description, /software_repo.*repositories.*pypi.*npm.*blender.*node.*conda.*software_name.*software_version.*latest.*software_platform.*linux-x64.*linux-arm64.*software_filename/);
+  assert.match(description, /不传 quote_id.*URL.*路径.*命令.*公开包名.*私有依赖.*秘密.*混淆.*ABI.*packages.*sha256.*sha512.*锁定精确版本.*software_id/);
+  assert.match(description, /regions.*内网热门缓存.*未命中不能擅自联网.*机器已联网.*用户允许.*不自动安装或解析依赖.*包管理器.*锁文件.*签名.*哈希.*apt.*conda.*PyTorch/);
+  assert.match(description, /software_fetch.*只走内网.*不自动转公网.*mirror_count>0.*原机 ready.*software_source=mirrors/);
+  assert.match(description, /原始规则/);
+});
+
+test('公开仓库解析透传平台目录和多个精确候选，不登记付费回执或自动取包', async () => {
+  const name = 'catsco_compute';
+  const repositories = ['pypi', 'npm', 'blender', 'node', 'conda', 'future-index'];
+  const software_id = `hub-${'0a'.repeat(20)}@1/linux-arm64`;
+  const pkg = { name: '@scope/tool', version: '1.2.3', platform: 'linux-arm64', filename: 'tool-1.2.3.tgz',
+    bytes: 123, software_id, regions: ['cached'], mirror_count: 2 };
+  const packages = [{ ...pkg, sha512: 'a'.repeat(128) }, { ...pkg, filename: 'tool-1.2.3.tar.gz',
+    software_id: `hub-${'b'.repeat(40)}@1/linux-arm64`, regions: [], sha256: 'c'.repeat(64) }];
+  const pending: unknown[] = [];
+  const sent: unknown[] = [];
+  const { bridge } = createHarness({ resolveBotUid: () => 42, onComputeTaskPending: info => pending.push(info),
+    listTools: () => [{ name, inputSchema: { properties: {
+      mode: { type: 'string', enum: ['ecs'] }, action: { type: 'string' }, software_repo: { type: 'string', enum: repositories },
+      software_name: { type: 'string' }, software_version: { type: 'string' }, software_platform: { type: 'string' },
+    } } }],
+    callTool: (_, args) => {
+      sent.push(args);
+      return { isError: false, contentText: '', structured: args.action === 'software_catalog' ? { repositories } : { packages } };
+    } });
+  const catalog = { mode: 'ecs', action: 'software_catalog' };
+  const lookup = { mode: 'ecs', action: 'software_resolve', software_repo: 'npm', software_name: pkg.name,
+    software_version: 'latest', software_platform: pkg.platform };
+  const future = { ...lookup, software_repo: 'future-index', software_name: 'tool', software_version: '1.2.3+cpu' };
+  const denied = async (args: object) => assert.equal((await bridge.executeRemoteTool(name, { ...args })).errorCode,
+    'compute_software_resolve_invalid');
+  await denied(lookup);
+  await bridge.refresh();
+  await denied({ ...lookup, software_filename: pkg.filename });
+  await denied({ ...lookup, software_repo: 'unsupported', software_name: 'demo' });
+  assert.deepEqual(sent, []);
+  for (const args of [catalog, lookup, future]) {
+    const result = await bridge.executeRemoteTool(name, args);
+    assert.ok(result.ok && result.sensitiveContent);
+    assert.deepEqual(JSON.parse(result.content as string), args === catalog ? { repositories } : { packages });
+  }
+  assert.deepEqual(sent, [catalog, lookup, future]);
+  assert.deepEqual(pending, []);
+});
+
 test('ECS 软件目录和取包结果只进入紧接的模型请求，历史与进度不含私有结果', async () => {
   const name = 'catsco_compute';
   const quote_id = `ecs_${'b'.repeat(32)}`;
@@ -1476,6 +1546,7 @@ test('ECS 软件目录和取包结果只进入紧接的模型请求，历史与�
   assert.doesNotMatch(inputs[2], /private-region/);
   assert.match(inputs[2], /private\/package/);
   assert.doesNotMatch(JSON.stringify({ progress, messages: result.newMessages }), /private-region|private\/package/);
+  assert.doesNotMatch(JSON.stringify(result.newMessages), /solver@2/);
 });
 
 test('软件库错误只发送本地文案，不拼接服务端错误和原始结构', async () => {
@@ -1485,6 +1556,8 @@ test('软件库错误只发送本地文案，不拼接服务端错误和原始�
     budget_exhausted: /未确认.*停止.*总准备预算/, partial_progress: /新增分段.*尚未校验.*总准备预算.*续传/,
     invalid_request: /timeout_seconds/, region_unavailable: /内网.*不自动/,
     not_found: /未收录/, unavailable: /暂不可用/, fetch_failed: /取包失败/,
+    resolve_invalid: /公开包名.*精确版本/, resolve_unavailable: /公开仓库.*勿擅自联网/,
+    resolve_busy: /繁忙.*稍后再试/, lock_expired: /已过期.*重新解析.*哈希.*software_id/,
   })) {
     const code = `compute_software_${suffix}`;
     const { bridge } = createHarness({ callTool: () => ({ isError: true, contentText: `${code}: ${detail}`, structured: { detail } }) });
@@ -1507,12 +1580,12 @@ test('SDK 只为 ECS 取包在 120 秒服务端预算外留出传输余量', asy
     timeouts.push(options.timeout);
     return { content: [] };
   });
-  for (const action of ['software_fetch', 'software_catalog', 'exec']) {
+  for (const action of ['software_fetch', 'software_catalog', 'exec', 'software_resolve']) {
     await client.callTool('catsco_compute', { mode: 'ecs', action });
   }
   await client.close();
   assert.ok(timeouts[0] > 120_000 && timeouts[0] <= 150_000);
-  assert.deepEqual(timeouts.slice(1), [MCP_BRIDGE_CALL_TIMEOUT_MS, MCP_BRIDGE_CALL_TIMEOUT_MS]);
+  assert.deepEqual(timeouts.slice(1), [MCP_BRIDGE_CALL_TIMEOUT_MS, MCP_BRIDGE_CALL_TIMEOUT_MS, MCP_BRIDGE_CALL_TIMEOUT_MS]);
 });
 
 test('ECS 只对完整逐机 schema 标明通用必填项，保留平台参数和混配语义', async () => {

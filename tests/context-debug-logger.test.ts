@@ -19,6 +19,8 @@ test('SDK debug dumps redact provider hidden thinking blocks', () => {
             { type: 'thinking', thinking: 'hidden chain text', signature: 'sig_secret' },
             { type: 'redacted_thinking', data: 'opaque_secret' },
             { type: 'openai_reasoning', reasoning_content: 'hidden OpenAI reasoning text' },
+            { type: 'tool_use', name: 'catsco_compute', input: { mode: 'ecs', action: 'software_resolve', software_name: 'private-package' } },
+            { type: 'function_call', name: 'catsco_compute', arguments: JSON.stringify({ mode: 'ecs', action: 'software_fetch', software_id: 'private-id' }) },
           ],
         }],
         apiKey: 'sk-secret-debug-value',
@@ -49,6 +51,9 @@ test('SDK debug dumps redact provider hidden thinking blocks', () => {
     assert.doesNotMatch(content, /plain-password-should-not-leak/);
     assert.doesNotMatch(content, /tool-secret-token/);
     assert.doesNotMatch(content, /debug-pass/);
+    assert.match(content, /software_resolve/);
+    assert.match(content, /software_fetch/);
+    assert.doesNotMatch(content, /private-package|private-id/);
 
     fs.unlinkSync(path.join(debugDir, file));
   } finally {

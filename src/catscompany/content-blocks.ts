@@ -9,6 +9,7 @@
  */
 
 import { Message } from '../types';
+import { softwareDisplayInput } from './ecs-software';
 
 /** 与后端 types.ContentBlock 对齐 */
 export interface CatsContentBlock {
@@ -36,10 +37,10 @@ export class SoftwareToolDisplay {
   private readonly calls = new Set<string>();
 
   input(name: string, id: string, input: Record<string, unknown>): Record<string, unknown> {
-    if (name !== 'catsco_compute' || input?.mode !== 'ecs'
-      || (input.action !== 'software_catalog' && input.action !== 'software_fetch')) return input;
+    const display = softwareDisplayInput(name, input);
+    if (!display) return input;
     this.calls.add(id);
-    return { mode: 'ecs', action: input.action };
+    return display;
   }
 
   result(id?: string): string | undefined {
@@ -64,7 +65,7 @@ export function extractContentBlocks(newMessages: Message[]): CatsContentBlock[]
           try {
             input = JSON.parse(tc.function.arguments);
           } catch {
-            input = { raw: tc.function.arguments };
+            input = softwareDisplayInput(name, tc.function.arguments) ?? { raw: tc.function.arguments };
           }
           blocks.push({ type: 'tool_use', id: tc.id, name, input: software.input(name, tc.id, input) });
         }

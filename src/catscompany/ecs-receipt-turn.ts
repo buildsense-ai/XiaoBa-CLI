@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import type { McpBridgeClient } from '../mcp/mcp-tool-bridge';
 import type { ChannelCallbacks, ToolExecutionResult } from '../types/tool';
 import { ecsZipSize, packEcsArtifact } from './ecs-artifact-zip';
+import { validSoftwareResolve } from './ecs-software';
 import { catsUploadRejection, CHAT_ATTACHMENT_MAX, DELIVERY_MAX, downloadMessage } from './upload';
 
 interface EcsReceiptTurn {
@@ -42,6 +43,7 @@ export function ecsReceiptSendFileBlock(): string | undefined {
 export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>, sessionKey?: string, topic?: string): boolean {
   const turn = turns.getStore();
   if (tool === 'catsco_compute') {
+    if (args.action === 'software_resolve' && !validSoftwareResolve(args)) return false;
     // Ordinary turns retain same-region fetches; only a bound ready receipt
     // may opt into public mirrors. Validate the same closed shape in both.
     if (args.action === 'software_fetch') {
@@ -64,8 +66,12 @@ export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>,
   if (!turn.active || !turn.isCurrent() || tool !== 'catsco_compute' || args.mode !== 'ecs'
     || sessionKey !== turn.sessionKey || topic !== turn.topic
     || (turn.machineIndex !== undefined && args.machine_index !== undefined && args.machine_index !== turn.machineIndex)) return false;
-  // Only the read-only catalog can omit a quote. Keep both software calls closed to
-  // command, path, attachment and alternate-casing fields accepted by other actions.
+  // Resolve takes no quote or machine fields, but still requires the live ready
+  // claim for this machine. A catalog lookup retains its old read-only scope.
+  if (args.action === 'software_resolve') {
+    return turn.machineIndex !== undefined && Number.isSafeInteger(turn.machineIndex)
+      && turn.machineIndex >= 0 && turn.canFetchSoftware?.() === true;
+  }
   if (args.action === 'software_catalog') {
     return args.quote_id === undefined || args.quote_id === turn.quoteId;
   }

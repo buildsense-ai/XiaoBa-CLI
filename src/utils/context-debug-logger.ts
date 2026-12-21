@@ -6,6 +6,7 @@ import { ToolDefinition } from '../types/tool';
 import { estimateMessageTokens, estimateToolsTokens } from '../core/token-estimator';
 import { TRANSIENT_RUNTIME_CONTEXT_PREFIX } from '../core/runtime-context-builder';
 import { PathResolver } from './path-resolver';
+import { softwareDisplayInput } from '../catscompany/ecs-software';
 
 const DEBUG_DIR = PathResolver.getLogsPath('context-debug');
 
@@ -185,6 +186,14 @@ export class ContextDebugLogger {
     const output: Record<string, unknown> = {};
 
     for (const [key, item] of Object.entries(source)) {
+      if ((key === 'arguments' || key === 'input') && source.name === 'catsco_compute') {
+        const display = softwareDisplayInput(source.name, item);
+        if (display) {
+          output[key] = typeof item === 'string' ? JSON.stringify(display) : display;
+          continue;
+        }
+      }
+
       if (ContextDebugLogger.isSensitiveKey(key)) {
         output[key] = typeof item === 'string'
           ? `[redacted sensitive value: ${item.length} chars]`
