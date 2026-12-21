@@ -15,6 +15,7 @@ import { isEcsComputeQuoteId } from '../catscompany/compute-task-receipts';
 import { getMachineResourceSnapshot, isMachineResourcesDisabled } from '../utils/machine-resources';
 import { Logger } from '../utils/logger';
 import { checkEcsReceiptCall, deliverEcsArtifact } from '../catscompany/ecs-receipt-turn';
+import { isEcsSoftwareAction, RESOLVE_FIELDS } from '../catscompany/ecs-software';
 import type { Tool, ToolDefinition, ToolExecutionContext, ToolExecutionResult, ToolParameter } from '../types/tool';
 
 export interface McpBridgeToolInfo {
@@ -162,11 +163,11 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   compute_quote_mismatch: '确认参数与报价不一致：confirm 必须回传 quote 结果里的 max_units，同一笔报价只能确认一次。',
   no_priced_compute_shape: '当前 catalog 里没有能满足这个需求的规格：先 action=catalog 看可用规格的 CPU/内存上限，再按规格重新报价。',
   compute_quote_unavailable: '暂时无法生成报价（平台侧写入失败）。稍等重试；连续失败就告诉用户暂不可用。',
-  compute_quote_expired: '报价已过期（有效期约 5 分钟）：重新 action=quote 生成新报价，不要拿旧 quote_id 去 confirm。',
+  compute_quote_expired: '报价已过期，未下单，不代表资源不可用。仍有需求时按原配置重新 action=quote，展示新费用上限和到期时间，须由用户重新确认，不要用旧 quote_id 重试 confirm。',
   // 平台对 preview 的参数校验只回裸码，说不出是哪一项；所以这里给的是**清单**，
   // 不假装知道具体原因（早先写成「logical_cpus 必须大于 0」时，真正的原因是漏了 topology）。
   invalid_compute_requirements: 'preview 的资源需求写法不合法：topology 只能是 independent_shards 或 distributed（independent_shards 用 shards，distributed 用 nodes），logical_cpus / memory_mib 必须大于 0。',
-  compute_task_not_found: '找不到这个报价或任务：确认 quote_id 是否正确、是否属于当前账号；过期报价请重新报价。',
+  compute_task_not_found: '找不到这个报价或任务：请核对账号和 quote_id。过期报价可能已清理，不代表资源不可用。仅在确定未下单且仍有需求时重新报价并请用户确认；受理不明只核对原单，勿重复下单。',
   compute_task_unavailable: '算力服务当前不可用（平台侧未就绪或未配置）。告诉用户稍后再试，不要反复重试。',
   compute_credit_insufficient: '积分不足，无法按报价上限预占。可缩短使用时长，按任务需求减少机器台数或作业节点数，再重新报价。',
   compute_action_required: '请指定 action。算力任务和按量云主机支持 catalog、preview、quote、confirm、status，按量云主机还支持 release 和 credentials。',
@@ -174,6 +175,10 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   invalid_compute_rental: '云主机租用参数不合法。先用 mode=ecs、action=catalog 查询选项，再按任务需求填写配置。',
   compute_rental_not_ready: '云主机尚未就绪，请查询租用状态或等待就绪通知。',
   compute_rental_credentials_unavailable: '当前无法获取云主机登录凭据，请查询租用状态。',
+  compute_software_resolve_invalid: '解析参数无效。请按目录核对受信仓库、公开包名、精确版本、平台和可选文件名，不传 URL、路径或命令。',
+  compute_software_resolve_unavailable: '公开仓库暂无法解析此包，请核对版本和平台，勿擅自联网。',
+  compute_software_resolve_busy: '仓库解析繁忙，按剩余预算稍后再试，不要连续重试。',
+  compute_software_lock_expired: '软件包锁定已过期，请按原精确版本和文件重新解析，核对哈希后用新 software_id 取包。',
   compute_software_region_unavailable: '该地域内网库未覆盖此包，不自动转公网。请按授权核对其他来源。',
   compute_software_not_found: '软件库未收录此包，请核对目录版本和架构，或按授权改用受信包管理器。',
   compute_software_unavailable: '软件库暂不可用，请评估其他已授权来源及剩余租期。',
@@ -445,8 +450,25 @@ export class CatsCoMcpToolBridge {
     }
   }
 
+  private supportsResolve(parameters?: ToolDefinition['parameters']): boolean {
+    const fields = parameters?.properties;
+    return !!fields?.mode?.enum?.includes('ecs') && fields.action?.type === 'string'
+      && (!fields.action.enum || fields.action.enum.includes('software_resolve'))
+      && RESOLVE_FIELDS.every(key => fields[key]?.type === 'string');
+  }
+
   private computeDescription(raw: string | undefined, parameters: ToolDefinition['parameters']): string {
-    const source = parameters.properties.software_source;
+    const { software_source: source, software_filename } = parameters.properties;
+    const canResolve = this.supportsResolve(parameters);
+    const resolveGuidance = canResolve
+      ? '已有环境和内网包都不满足时，租前或已确认订单原机、同会话的有效 ready 回执中，可用 action=software_resolve 查受信公开仓库，不是新增付费授权。' +
+        '仅传 mode=ecs、action 和必填 software_repo（以 software_catalog 的 repositories 字符串数组为准，如 pypi/npm/blender/node/conda）、software_name、software_version（尽量精确，部分源支持 latest）、software_platform（linux-x64 或 linux-arm64）' +
+        (software_filename?.type === 'string' ? '，可选 software_filename 精确选文件' : '') +
+        '；不传 quote_id、机器参数、URL、路径、命令或其他字段。只查公开包名，不上传私有依赖或秘密。' +
+        '核对来源和包名防混淆，按实际平台、ABI 从 packages 选单个文件，核对 name、version、platform、filename、bytes、sha256 或 sha512，锁定精确版本，原样使用其 software_id。' +
+        'regions 仅表示该文件已同步的内网热门缓存地域，未命中不能擅自联网。仅机器已联网且用户允许才用公网。' +
+        '取包不自动安装或解析依赖；一般依赖树优先用受信包管理器和锁文件，校验签名和哈希，按系统和任务自主选择 apt、conda、PyTorch 官方源等。'
+      : '';
     const guidance = parameters.properties.mode?.enum?.includes('ecs')
       ? '评估计算耗时、成本或赶工方案，本轮先调用 local_compute_resources 核实本机；能可靠完成的小任务无需询价。' +
         '批量加速、规模不明、缺资源/依赖/安装权限或预计超期时，无需用户先提租机：在允许范围内同轮用 mode=ecs action=catalog 选型，按需查 stock，逐个可行方案独立调用 action=preview 免费试算，与本机比较。' +
@@ -456,12 +478,14 @@ export class CatsCoMcpToolBridge {
         '租前清点自有已安装环境及获准迁移的无秘密软件包，核对版本、架构、系统依赖和许可；用户文件经同意才可预传。' +
         '按实测带宽、磁盘、安装权限等限制估算准备、计算、归档和回传的总耗时与成本；未实测须标明假设。' +
         '支持时先查 action=software_catalog 的兼容版本；regions 仅指私有内网覆盖，优先同地域，不据此限定选机。' +
+        resolveGuidance +
         '机器就绪后 action=software_fetch 显式传原 quote_id、machine_index、software_id，不传 URL、命令或附件。' +
         (source && (!source.enum || source.enum.includes('mirrors'))
           ? '不传 software_source 或传 internal 只走内网，不自动转公网。缺包且 mirror_count>0、已获联网授权并确认无离线限制，仅原机 ready 回执可显式 software_source=mirrors 用平台受信公网镜像。单次 timeout_seconds 为 10–120 的整数；超时仅确认有新增进展且总准备预算允许才续传，给计算、归档、回传和退机留足预算。'
           : '仅用同地域内网库，不自动转公网，不传新版取包参数。') +
         '目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
         '仅 mode=ecs：对用户按平台方案说明硬件、租期和进度，不透露供应商、专属型号、地域 ID 或接口限制。结算用订单 action=status 核对预占、实扣和退回，未知不猜；仅用户明确要求查账时按可用能力调用 bill_evidence。' +
+        '确认有延迟先查 status，以服务端 quote_expired 为准。未确认报价过期不代表云机不可用，仍需租用则按原配置重新 quote 并请用户重新确认。已确认看租单状态和 due_at，不按 quote_expires_at 重开；受理不明只核对原单。' +
         '租期从 ready 起至少覆盖准备、计算和回传。只评估时有可比的 preview 即止，预占不是实扣。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
     return `${guidance}${raw ?? ''}\n仅 mode=ecs：正式报价时展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
@@ -639,6 +663,16 @@ export class CatsCoMcpToolBridge {
         : '回执只能继续原会话已确认的 ECS 任务，不能新增付费或跨任务交付。' };
     }
     if (isEcs) {
+      if (args.action === 'software_resolve') {
+        const parameters = this.bridged.get(toolName)?.definition.parameters;
+        const fields = parameters?.properties;
+        if (!this.supportsResolve(parameters)
+          || ('software_filename' in args && fields?.software_filename?.type !== 'string')
+          || RESOLVE_FIELDS.some(key => fields?.[key]?.enum && !fields[key].enum!.includes(String(args[key])))) {
+          return { ok: false, sensitiveContent: true, errorCode: 'compute_software_resolve_invalid',
+            message: TOOL_ERROR_MESSAGES.compute_software_resolve_invalid };
+        }
+      }
       const invalid = validateEcsEstimate(args);
       if (invalid) return invalid;
     }
@@ -647,7 +681,7 @@ export class CatsCoMcpToolBridge {
       delete args.deliver_to_chat;
     }
     const isCredentials = toolName === 'catsco_compute' && args.action === 'credentials';
-    const isSoftware = isEcs && (args.action === 'software_catalog' || args.action === 'software_fetch');
+    const isSoftware = isEcs && isEcsSoftwareAction(args.action);
     const isEcsBill = isEcs && args.action === 'bill_evidence';
     const endpoint = this.resolveEndpointSafely();
     if (!endpoint) {
@@ -690,7 +724,10 @@ export class CatsCoMcpToolBridge {
           return { ok: false, errorCode: 'ecs_bill_evidence_unavailable', message: '未取得账单明细，结算请核对订单 status。' };
         }
         const code = !isCredentials || knownCode ? parsed.code : 'catsco_mcp_tool_error';
-        const detail = isCredentials || isEcsBill || isSoftware ? '' : parsed.detail;
+        // These ECS errors carry the same recovery guidance on newer servers.
+        const quoteError = isEcs && (code === 'compute_quote_expired'
+          || (code === 'compute_task_not_found' && (args.action === 'status' || args.action === 'confirm')));
+        const detail = isCredentials || isEcsBill || isSoftware || quoteError ? '' : parsed.detail;
         // 「工具还在本地清单里，但应用被收回 / 被别人改成私有 / 被移出清单」：
         // 本地工具面已经过期了，立刻后台重拉一次 —— 否则用户得再点第二下才看到它消失。
         if (code === 'agent_not_found' || code === 'agent_not_subscribed' || code === 'agent_not_enabled_for_bot') {

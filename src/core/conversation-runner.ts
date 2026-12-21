@@ -1,4 +1,5 @@
 import { ecsReceiptSendFileBlock } from '../catscompany/ecs-receipt-turn';
+import { softwareDisplayInput } from '../catscompany/ecs-software';
 import { checkCreditTask, currentCreditTask, isManualCreditResume } from './credit-task-runtime';
 import { randomUUID } from 'crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -501,6 +502,8 @@ export class ConversationRunner {
     const toolDefinitions = new Map(allTools.map(tool => [tool.name, tool]));
     const newMessages: Message[] = [];
     const sensitiveToolResults = new Map<string, Message['content']>();
+    const privateSoftwareCalls = new Map<ToolCall, ToolCall>();
+    let privateSoftwareReplay: Pick<Message, 'providerContent' | 'providerState'> | undefined;
     const pendingWiki = new Map<string, WikiInjectionDisplay>();
     let nextTurnTransientHints: Message[] = [];
     let hasDeliveredMessageOutThisRun = false;
@@ -674,7 +677,8 @@ export class ConversationRunner {
       Logger.info(`[${this.sessionLabel}Turn ${turns}] 调用AI推理 (可用工具: ${requestTools.length}个)`);
 
       let response: ChatResponse;
-      const hasSensitiveToolResults = sensitiveToolResults.size > 0;
+      const hasSoftwareCalls = privateSoftwareCalls.size > 0;
+      const hasSensitiveToolResults = sensitiveToolResults.size > 0 || hasSoftwareCalls;
       try {
         for (const message of requestMessages) {
           if (message.role !== 'tool' || !message.syntheticObservationId) continue;
@@ -685,11 +689,18 @@ export class ConversationRunner {
         }
         // Restore private results only at the live provider boundary, after logging and checkpointing.
         const modelMessages = hasSensitiveToolResults ? requestMessages.map(message => {
+          if (hasSoftwareCalls && message.tool_calls?.some(call => privateSoftwareCalls.has(call))) {
+            const calls = message.tool_calls.map(call => privateSoftwareCalls.get(call) ?? call);
+            const replay = this.filterProviderContentForTranscript({ ...message, ...privateSoftwareReplay }, calls);
+            return { ...message, tool_calls: calls, providerContent: replay, providerState: privateSoftwareReplay?.providerState };
+          }
           const content = message.role === 'tool' && message.tool_call_id
             ? sensitiveToolResults.get(message.tool_call_id) : undefined;
           return content === undefined ? message : { ...message, content };
         }) : requestMessages;
         sensitiveToolResults.clear();
+        privateSoftwareCalls.clear();
+        privateSoftwareReplay = undefined;
         const request = () => this.requestModelResponse(modelMessages, requestTools, turns, callbacks);
         response = await (hasSensitiveToolResults || this.sidebarArtifactMessage
           ? ContextDebugLogger.withoutSdkDumps(request) : request());
@@ -763,6 +774,22 @@ export class ConversationRunner {
       // Never turn a late response into another tool execution or final reply.
       this.toolExecutionContext?.abortSignal?.throwIfAborted();
       const aiDuration = Date.now() - aiStartTime;
+      // Keep raw software arguments only for dispatch and the next live model request.
+      // Native provider replay blocks may duplicate them, even in a mixed tool batch.
+      const displayCalls = response.toolCalls?.map(call => {
+        const input = softwareDisplayInput(call.function.name, call.function.arguments);
+        if (!input) return call;
+        const display = { ...call, function: { ...call.function, arguments: JSON.stringify(input) } };
+        privateSoftwareCalls.set(display, call);
+        return display;
+      });
+      if (privateSoftwareCalls.size) {
+        privateSoftwareReplay = { providerContent: response.providerContent, providerState: response.providerState };
+      }
+      // The follow-up's hidden replay can also quote the package metadata.
+      if (privateSoftwareCalls.size || hasSoftwareCalls) {
+        response = { ...response, toolCalls: displayCalls, providerContent: undefined, providerState: undefined };
+      }
       this.runObservation(() => this.promptTraceLogger.recordResponse(turns, response, aiDuration, hasSensitiveToolResults));
       Logger.info(`[${this.sessionLabel}Turn ${turns}] AI推理完成，耗时: ${aiDuration}ms`);
 
@@ -946,6 +973,7 @@ export class ConversationRunner {
         if (this.stageTaskFollowup()) return;
         return this.executeAndRecordToolCall({
           toolCall,
+          privateCall: privateSoftwareCalls.get(toolCall),
           messages,
           turns,
           callbacks,
@@ -2319,6 +2347,7 @@ export class ConversationRunner {
    */
   private async executeAndRecordToolCall(args: {
     toolCall: ToolCall;
+    privateCall?: ToolCall;
     messages: Message[];
     turns: number;
     callbacks?: RunnerCallbacks;
@@ -2351,9 +2380,10 @@ export class ConversationRunner {
     let abortedByStop = false;
     try {
       const execOutcome = await this.executeToolWithRetry(
-        toolCall, messages, this.toolExecutionContext || {}, turns,
+        args.privateCall ?? toolCall, messages, this.toolExecutionContext || {}, turns,
       );
-      result = execOutcome.result;
+      // A rejected call (including malformed JSON) can echo part of the input.
+      result = args.privateCall ? { ...execOutcome.result, sensitiveContent: true } : execOutcome.result;
       abortedByStop = execOutcome.abortedByStop === true;
     } catch (error) {
       if (this.activityObserver && activityCallId) {

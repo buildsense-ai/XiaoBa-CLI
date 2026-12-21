@@ -213,6 +213,62 @@ test('sensitive tool output reaches only the live model input, with redacted sum
   assert.ok(!JSON.stringify({ logs, messages: run.newMessages, trace: readTraceEntries(traceDir) }).includes(password));
 });
 
+test('software arguments and provider replay are private outside dispatch and the immediate next model input', async t => {
+  const traceDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiaoba-software-trace-'));
+  t.after(() => fs.rmSync(traceDir, { recursive: true, force: true }));
+  for (const [key, value] of Object.entries({ XIAOBA_PROMPT_TRACE: 'true', XIAOBA_PROMPT_TRACE_CONTENT: 'true', XIAOBA_PROMPT_TRACE_DIR: traceDir })) {
+    const original = process.env[key];
+    t.after(() => restoreEnv(key, original));
+    process.env[key] = value;
+  }
+  const name = 'catsco_compute';
+  const args = { mode: 'ecs', action: 'software_resolve', software_repo: 'pypi', software_name: 'private-pkg',
+    software_version: '2.0.1', software_platform: 'linux-x64', software_filename: 'private-wheel.whl' };
+  const lookup: ToolCall = { id: 'lookup', type: 'function', function: { name, arguments: JSON.stringify(args) } };
+  const other: ToolCall = { id: 'status', type: 'function', function: { name, arguments: '{"mode":"ecs","action":"status","quote_id":"keep-this"}' } };
+  const observed: unknown[] = [];
+  const modelInputs: string[] = [];
+  const dispatched: ToolCall[] = [];
+  t.mock.method(Logger, 'info', (message: string) => { observed.push(message); });
+  const runner = new ConversationRunner({
+    ...createTraceAI(),
+    async chat(messages: Message[]) {
+      modelInputs.push(JSON.stringify(messages));
+      if (modelInputs.length === 1) return { content: '', toolCalls: [lookup, other], providerContent: [
+        { type: 'tool_use', id: lookup.id, name, input: args },
+        { type: 'function_call', call_id: lookup.id, name, arguments: lookup.function.arguments },
+      ] };
+      if (modelInputs.length === 2) return { content: '', toolCalls: [{ ...other, id: 'next' }], providerContent: [
+        { type: 'openai_reasoning', reasoning_content: 'private-result' },
+        { type: 'function_call', call_id: 'next', name, arguments: other.function.arguments },
+      ] };
+      return { content: 'done' };
+    },
+  } as any, {
+    getToolDefinitions: () => [tool(name)],
+    async executeTool(call) {
+      dispatched.push(call);
+      return { tool_call_id: call.id, role: 'tool', name, ok: true, sensitiveContent: call.id === lookup.id,
+        content: call.id === lookup.id ? 'private-result' : 'public-result' };
+    },
+  }, { stream: false, parallelToolExecution: true, onTranscript: event => { observed.push(event); },
+    beforeModelRequest: async messages => { observed.push(JSON.stringify(messages)); } });
+  const result = await runner.run([{ role: 'user', content: 'check' }], {
+    onToolStart: (_name, _id, input) => { observed.push(input); },
+    onToolEnd: (_name, _id, content) => { observed.push(content); },
+  });
+  assert.deepEqual(JSON.parse(dispatched.find(call => call.id === lookup.id)!.function.arguments), args);
+  assert.match(modelInputs[1], /private-pkg.*private-wheel.*private-result/);
+  assert.match(modelInputs[1], /providerContent/);
+  assert.doesNotMatch(modelInputs[2], /private-/);
+  const trace = readTraceEntries(traceDir);
+  assert.ok(trace.length > 0);
+  const saved = JSON.stringify({ observed, trace, messages: result.newMessages });
+  assert.match(saved, /software_resolve/);
+  assert.match(saved, /keep-this/);
+  assert.doesNotMatch(saved, /private-/);
+});
+
 function readTraceEntries(root: string): any[] {
   return listFiles(root)
     .flatMap(file => fs.readFileSync(file, 'utf-8').split(/\r?\n/).filter(Boolean))
