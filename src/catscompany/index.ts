@@ -158,6 +158,7 @@ import {
   type ServiceRunReceipt,
 } from './service-run-receipts';
 import {
+  ECS_READY_NO_TOOL_CORRECTION,
   buildComputeTaskReceiptBusySummary,
   buildComputeTaskReceiptPrompt,
   buildComputeTaskReceiptSummary,
@@ -236,6 +237,11 @@ interface QueuedMessage {
   ecsReceipt?: Extract<CatsComputeTaskReceipt, { kind: 'ecs' }>;
   /** 服务 run 回执对应的 run；回合真正跑完后据此删除磁盘登记。 */
   serviceRunId?: string;
+}
+
+function hasEcsToolActivity(messages: import('../types').Message[] | undefined): boolean {
+  return Boolean(messages?.some(message => message.role === 'tool'
+    || (message.role === 'assistant' && (message.tool_calls?.length ?? 0) > 0)));
 }
 
 /**
@@ -5612,7 +5618,8 @@ export class CatsCompanyBot {
         const queuedWatchGrantKey = msg.source === 'user'
           ? this.getTrustedWatchDeviceGrantSessionKey(msg.executionScope)
           : undefined;
-        const observe = () => session.handleRuntimeObservation(msg.userMessage as string, {
+        const observe = (text: string = msg.userMessage as string) =>
+          session.handleRuntimeObservation(text, {
             channel,
             callbacks: suppressSubAgentFinalResponse ? undefined : this.buildSessionCallbacks(msg.topic, {
               sessionKey,
@@ -5637,15 +5644,28 @@ export class CatsCompanyBot {
             deviceRpc: this.buildDeviceRpcTransport(),
             thinToolRpc: this.maybeBuildThinToolRpcTransport(),
           });
+        const receiptStillCurrent = () => !this.shuttingDown
+          && clearGeneration === this.getSessionClearGeneration(sessionKey)
+          && stopGeneration === this.getSessionStopGeneration(sessionKey);
+        const canFetchSoftware = () => msg.ecsReceipt
+          ? computeTaskReceiptRouter.canFetchEcsSoftware(msg.ecsReceipt, sessionKey, msg.topic) : false;
+        const observeEcsReceipt = async () => {
+          let result = await observe();
+          if (msg.ecsReceipt?.event !== 'ready' || !receiptStillCurrent() || !canFetchSoftware()
+            || result.text === BUSY_MESSAGE || result.text.startsWith('处理消息时出错:')
+            || !Array.isArray(result.newMessages) || hasEcsToolActivity(result.newMessages)) return result;
+          Logger.warning(`[${sessionKey}] ECS ready 回执只产生文字、未执行工具，纠偏一次并继续原回合`);
+          result = await observe(ECS_READY_NO_TOOL_CORRECTION);
+          return result;
+        };
         const result = msg.source !== 'user'
           ? msg.ecsReceipt && msg.computeQuoteId
             ? await withEcsReceipt({
               quoteId: msg.computeQuoteId, sessionKey, topic: msg.topic, channel,
               jobId: msg.ecsReceipt.job_id, machineIndex: msg.ecsReceipt.machine_index,
-              canFetchSoftware: () => computeTaskReceiptRouter.canFetchEcsSoftware(msg.ecsReceipt!, sessionKey, msg.topic),
-              isCurrent: () => !this.shuttingDown && clearGeneration === this.getSessionClearGeneration(sessionKey)
-                && stopGeneration === this.getSessionStopGeneration(sessionKey),
-            }, observe)
+              canFetchSoftware,
+              isCurrent: receiptStillCurrent,
+            }, observeEcsReceipt)
             : await observe()
           : await session.handleMessage(msg.userMessage, {
             transcriptInputIds: msg.transcriptInputIds,

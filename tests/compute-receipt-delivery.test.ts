@@ -572,6 +572,57 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
   }
 });
 
+test('ECS ready 回执只有文字没有工具时，自动纠偏一次并交付执行后的结果', async t => {
+  const { bot, replies } = harness(t);
+  const quoteId = `ecs_${'5a6b7c8d'.repeat(4)}`;
+  trackQuote(quoteId);
+  computeTaskReceiptRouter.track({ quoteId, ecsConfirmed: true });
+  const calls: Array<{ text: string; options: any }> = [];
+  const session = bot.sessionManager.get(SESSION_KEY);
+  session.handleRuntimeObservation = async (text: string, options: any) => {
+    calls.push({ text, options });
+    if (calls.length === 1) return { text: '收到，我马上执行', visibleToUser: true, newMessages: [] };
+    return { text: '已核实并开始原任务', visibleToUser: true, newMessages: [
+      { role: 'assistant', content: null, tool_calls: [{ id: 'call-1', type: 'function',
+        function: { name: 'catsco_compute', arguments: JSON.stringify({ mode: 'ecs', action: 'status', quote_id: quoteId }) } }] },
+      { role: 'tool', tool_call_id: 'call-1', name: 'catsco_compute', content: 'ok' },
+    ] };
+  };
+  await bot.handleComputeTaskReceipt({ kind: 'ecs', event: 'ready', receipt_id: 'ready-nudge', quote_id: quoteId, machine_index: 0 });
+  assert.equal(calls.length, 2);
+  assert.match(calls[0].text, /按量云主机回执/);
+  assert.match(calls[0].text, /必须直接调用工具推进原任务.*不能只回复收到/);
+  assert.match(calls[1].text, /没有执行任何工具.*不要再次只说收到.*直接调用 catsco_compute/);
+  assert.equal(calls[1].options.source, 'compute_task_receipt');
+  assert.equal(calls[1].options.suppressFinalResponse, false);
+  assert.deepEqual(replies, ['已核实并开始原任务']);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().some(item => item.task.quoteId === quoteId), false);
+  computeTaskReceiptRouter.consume({ kind: 'ecs', quote_id: quoteId, receipt_id: 'ready-nudge-settle', event: 'settled' });
+  computeTaskReceiptRouter.complete(quoteId, 'ready-nudge-settle');
+});
+
+test('ECS ready 纠偏最多一次；已执行工具的回合不额外重试', async t => {
+  for (const mode of ['still-text', 'tool-used'] as const) {
+    const { bot, replies } = harness(t);
+    const quoteId = `ecs_${(mode === 'still-text' ? 'a1b2c3d4' : 'e5f60718').repeat(4)}`;
+    trackQuote(quoteId);
+    computeTaskReceiptRouter.track({ quoteId, ecsConfirmed: true });
+    let calls = 0;
+    const session = bot.sessionManager.get(SESSION_KEY);
+    session.handleRuntimeObservation = async () => {
+      calls++;
+      return { text: mode === 'tool-used' ? '已执行查询' : `只有文字${calls}`, visibleToUser: true,
+        newMessages: mode === 'tool-used' ? [{ role: 'tool', tool_call_id: 'call-1', name: 'catsco_compute', content: 'ok' }] : [] };
+    };
+    await bot.handleComputeTaskReceipt({ kind: 'ecs', event: 'ready', receipt_id: `ready-${mode}`, quote_id: quoteId, machine_index: 0 });
+    assert.equal(calls, mode === 'tool-used' ? 1 : 2);
+    assert.deepEqual(replies, [mode === 'tool-used' ? '已执行查询' : '只有文字2']);
+    assert.equal(computeTaskReceiptRouter.claimedTasks().some(item => item.task.quoteId === quoteId), false);
+    computeTaskReceiptRouter.consume({ kind: 'ecs', quote_id: quoteId, receipt_id: `ready-${mode}-settle`, event: 'settled' });
+    computeTaskReceiptRouter.complete(quoteId, `ready-${mode}-settle`);
+  }
+});
+
 test('ECS 软件库：实时事件和历史过程块只展示模式与动作，不转发参数及结果', async t => {
   const { extractContentBlocks } = await import('../src/catscompany/content-blocks');
   const { bot } = harness(t);

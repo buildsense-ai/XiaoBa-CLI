@@ -527,7 +527,7 @@ const ECS_RECEIPT_EVENT_TEXT: Record<EcsReceiptEvent, string> = {
 
 const EXPIRING_GUIDANCE = '检查未完成的原任务，及时保存进度、收集并交付已有产物，告知用户剩余风险，不自动续费。';
 const ECS_RECEIPT_GUIDANCE: Record<EcsReceiptEvent, string> = {
-  ready: '回看原对话。若仅租用或任务不明确，只报告就绪状态。若用户委托了计算任务，立即用 catsco_compute mode=ecs action=exec 在原机核实环境，按授权自行安装依赖、继续原任务，不再询问是否开始。' +
+  ready: '回看原对话。若仅租用或任务不明确，只报告就绪状态。若用户委托了计算任务，立即用 catsco_compute mode=ecs action=exec 在原机核实环境，按授权自行安装依赖、继续原任务，不再询问是否开始。本回执回合必须直接调用工具推进原任务，不能只回复收到、计划或等用户再说开始。' +
     '按租前核实的授权方式准备原工程，检查字节数和 SHA-256 后直接加载，不用重建或旧产物代替。' +
     '优先复用已装环境或授权可迁移的无秘密包。工具支持时查 software_catalog，选兼容版本；software_fetch 显式传本回执 quote_id、machine_index 和目录 software_id，默认只取同地域内网包，不自动转公网。' +
     '仅已获联网授权且确认无离线限制才用公网：内网缺包且工具支持、mirror_count>0 时可显式 software_source=mirrors；旧服务不传新参数。' +
@@ -543,6 +543,11 @@ const ECS_RECEIPT_GUIDANCE: Record<EcsReceiptEvent, string> = {
   settled: '用原 quote_id 查 action=status，按订单简报预占、实扣和退回，未给出的金额不猜，不主动查 bill_evidence。租用结算不代表作业成功。',
   failed: '简要告知用户租用失败及对原任务的影响。',
 };
+// Dispatcher-only follow-up after a ready turn returns text without executing any tool.
+export const ECS_READY_NO_TOOL_CORRECTION = '（平台回执执行检查）刚才只有文字，没有执行任何工具；原 ready 回执仍在原授权范围内。' +
+  '不要再次只说收到或复述计划，现在直接调用 catsco_compute 开始原任务，按剩余准备预算执行。' +
+  '若租用已结束、权限不允许或有明确阻塞，简洁说明原因，不重复尝试，不新增付费、续租或重开。';
+
 
 function buildEcsReceiptNotice(receipt: EcsComputeTaskReceipt): string {
   const machine = receipt.machine_index === undefined ? '' : `，第 ${receipt.machine_index + 1} 台`;
