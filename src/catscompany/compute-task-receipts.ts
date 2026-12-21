@@ -526,8 +526,12 @@ const ECS_RECEIPT_EVENT_TEXT: Record<EcsReceiptEvent, string> = {
 
 const EXPIRING_GUIDANCE = '检查未完成的原任务，及时保存进度、收集并交付已有产物，告知用户剩余风险，不自动续费。';
 const ECS_RECEIPT_GUIDANCE: Record<EcsReceiptEvent, string> = {
-  ready: '回看原对话。若用户委托了计算任务，立即用 catsco_compute mode=ecs action=exec 在云主机检查并自行安装依赖、配置环境，继续原任务，不再询问是否开始。' +
-    '长任务用 background=true 和稳定的 job_id，避免重复提交，等待回执。若仅租用或任务不明确，只报告就绪状态。',
+  ready: '回看原对话。若仅租用或任务不明确，只报告就绪状态。若用户委托了计算任务，立即用 catsco_compute mode=ecs action=exec 在原机核实环境，按授权自行安装依赖、继续原任务，不再询问是否开始。' +
+    '优先复用已装环境或授权可迁移的无秘密包。工具支持时查 software_catalog，选兼容版本；software_fetch 显式传本回执 quote_id、machine_index 和目录 software_id，默认只取同地域内网包，不自动转公网。' +
+    '仅已获联网授权且确认无离线限制才用公网：内网缺包且工具支持、mirror_count>0 时可显式 software_source=mirrors；旧服务不传新参数。' +
+    '按剩余准备预算设单次时限。超时仅在报告新增分段且总准备预算仍足、预计能完成时才在原机续传；无进展不重复等待。取包成功还要解包并核验运行环境。' +
+    '未收录且同样获准联网时，优先受信包管理器，或在原机对多个可信源小段测速排序，低并发自适应，5–10 秒无进度换源，核验 Range 的 206 和 Content-Range 再断点续传，安装前校验官方摘要。' +
+    '为计算、归档、回传、退机留足预算，不足及时止损，不擅自重开或续租。长任务用 background=true 和稳定的 job_id，避免重复提交，等待回执。',
   job_completed: '用 catsco_compute mode=ecs 和原 quote_id、job_id 核验 exec_status、list_artifacts，必要时 collect，按 artifact_id 用 get_artifact 取回产物，继续原任务并向原会话交付可验证结果。',
   job_failed: '用 catsco_compute mode=ecs 和原 quote_id、job_id 查 exec_status、exec_logs，保留已有产物。在原授权范围内排查修复，否则报告原因和阻塞，不重复提交。',
   job_reminder: '用 catsco_compute mode=ecs 和原 quote_id、job_id 查 exec_status，按需查 exec_logs，依原任务检查进展、处理异常。仍在运行则等待后续回执，勿重复提交。',

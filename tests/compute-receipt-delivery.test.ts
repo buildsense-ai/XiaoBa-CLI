@@ -439,7 +439,10 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
   const software_id = 'blender@4.5.18/linux-x64';
   const quote_id = `ecs_${'9'.repeat(32)}`;
   const fetch = { mode: 'ecs', action: 'software_fetch', quote_id, machine_index: 1, software_id };
-  let failure: 'remote' | 'transport' | undefined;
+  const internal = { ...fetch, software_source: 'internal', timeout_seconds: 10 };
+  const mirrors = { ...fetch, software_source: 'mirrors', timeout_seconds: 120 };
+  const allowed = [catalog, fetch, internal, mirrors, { ...fetch, timeout_seconds: 45 }];
+  let failure: 'remote' | 'transport' | 'region' | undefined;
   const calls: Record<string, unknown>[] = [];
   const bridge = new CatsCoMcpToolBridge({
     toolManager: manager, resolveEndpoint: () => ({ url: 'https://mock.invalid', token: 'mock' }),
@@ -450,6 +453,7 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
         if (failure === 'transport') throw new Error('https://private.invalid/secret');
         if (failure === 'remote') return { isError: true, contentText: 'failed: /private/secret' };
         calls.push(args);
+        if (failure === 'region') return { isError: true, contentText: 'compute_software_region_unavailable: /private/secret' };
         return { isError: false, contentText: '', structured: args.action === 'software_catalog'
           ? { packages: [{ software_id }] } : { quote_id, path: '/private/package' } };
       },
@@ -459,6 +463,15 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
   const tool = manager.getTool('catsco_compute')!;
   const run = (args: object, context = route) => tool.execute(args, context as any);
   assert.equal((await run(catalog)).sensitiveContent, true);
+  const single = { mode: 'ecs', action: 'software_fetch', quote_id, software_id };
+  assert.equal((await run(single)).sensitiveContent, true);
+  assert.equal((await run(fetch)).sensitiveContent, true);
+  assert.equal((await run(internal)).sensitiveContent, true);
+  for (const extra of [{ software_source: 'auto' }, { Software_Source: 'mirrors' }, { command: 'echo' }, { timeout_seconds: 9 }]) {
+    assert.equal((await run({ ...fetch, ...extra })).errorCode, 'ecs_receipt_scope');
+  }
+  assert.equal((await run(mirrors)).errorCode, 'ecs_receipt_scope');
+  assert.equal((await run({ ...catalog, timeout_seconds: 10 })).errorCode, 'ecs_receipt_scope');
   trackQuote(quote_id);
   assert.equal((await run({ mode: 'ecs', action: 'confirm', quote_id })).ok, true);
   const unconfirmed = `ecs_${'8'.repeat(32)}`;
@@ -469,44 +482,56 @@ test('ECS 软件库：真实回执队列和工具桥仅在已确认订单的原 
   const ready = { kind: 'ecs', event: 'ready', receipt_id: 'software-ready', quote_id, machine_index: 1 };
   const denied: any[] = [];
   session.handleRuntimeObservation = async () => {
-    denied.push(await run(fetch));
+    denied.push(await run(fetch), await run(mirrors));
     return { text: 'done', visibleToUser: true };
   };
   await bot.handleComputeTaskReceipt({ ...ready, receipt_id: 'no-machine', machine_index: undefined });
   await bot.handleComputeTaskReceipt({ ...ready, receipt_id: 'not-ready', event: 'expiring' });
-  assert.deepEqual(denied.map(result => result.errorCode), ['ecs_receipt_scope', 'ecs_receipt_scope']);
+  assert.deepEqual(denied.map(result => result.errorCode), Array(4).fill('ecs_receipt_scope'));
+  let regionError: any;
   session.handleRuntimeObservation = async () => {
-    results.push(await run(catalog), await run(fetch));
-    detached = new Promise(resolve => setImmediate(() => resolve(run(fetch))));
-    for (const bad of [{ quote_id: unconfirmed }, { machine_index: 0 }, { machine_index: undefined },
+    for (const args of allowed) results.push(await run(args));
+    failure = 'region';
+    regionError = await run(fetch);
+    failure = undefined;
+    detached = new Promise(resolve => setImmediate(() => resolve(run(mirrors))));
+    for (const bad of [{ quote_id: unconfirmed }, { quote_id: undefined }, { machine_index: 0 }, { machine_index: undefined },
+      { software_id: undefined }, { url: 'https://example.invalid' }, { artifact_id: 'result' }, { max_units: 1 },
+      { Software_Source: 'mirrors' }, { timeoutSeconds: 30 }, { software_source: 'https://example.invalid' },
+      ...[null, true, 'MIRRORS', ' mirrors', ['internal']].map(software_source => ({ software_source })),
+      ...[null, false, '10', 9, 121, 10.5, NaN, Infinity].map(timeout_seconds => ({ timeout_seconds })),
       { machine_index: '1' }, { software_id: '' }, { software_id: 'https://example.invalid/a' },
       { command: 'echo test' }, { path: '/private' }, { deliver_to_chat: true }, { Action: 'exec' }]) {
-      results.push(await run({ ...fetch, ...bad }));
+      results.push(await run({ ...mirrors, ...bad }));
     }
     for (const action of ['quote', 'confirm', 'extend', 'credentials', 'unknown']) {
       results.push(await run({ mode: 'ecs', action, quote_id }));
     }
-    results.push(await run(fetch, { ...route, sessionId: 'other' }),
-      await run(fetch, { ...route, channel: { chatId: 'other' } }),
+    results.push(await run(mirrors, { ...route, sessionId: 'other' }),
+      await run(mirrors, { ...route, channel: { chatId: 'other' } }),
+      await run({ ...catalog, software_source: 'mirrors' }), await run({ ...catalog, timeout_seconds: 120 }),
+      await run({ mode: 'ecs', action: 'exec', quote_id, software_source: 'internal' }),
       await run(catalog, { ...route, sessionId: 'other' }), await run({ ...catalog, quote_id: unconfirmed }),
       await run({ ...catalog, command: 'echo test' }), await run({ mode: 'ecs', action: 'exec' }));
     computeTaskReceiptRouter.consume({ kind: 'ecs', quote_id, receipt_id: 'closing', event: 'settled' });
-    results.push(await run(fetch));
+    results.push(await run(fetch), await run(mirrors));
     return { text: 'done', visibleToUser: true };
   };
   await bot.handleComputeTaskReceipt(ready);
   results.push(await detached);
   computeTaskReceiptRouter.complete(quote_id, 'closing');
   session.handleRuntimeObservation = async () => {
-    results.push(await run({ ...fetch, quote_id: unconfirmed }));
+    results.push(await run({ ...mirrors, quote_id: unconfirmed }));
     return { text: 'done', visibleToUser: true };
   };
   await bot.handleComputeTaskReceipt({ ...ready, quote_id: unconfirmed, receipt_id: 'unconfirmed' });
-  assert.equal(results[0].sensitiveContent, true);
-  assert.equal(results[1].sensitiveContent, true);
+  assert.equal(regionError.errorCode, 'compute_software_region_unavailable');
+  assert.doesNotMatch(JSON.stringify(regionError), /private|secret/);
+  for (const result of results.slice(0, allowed.length)) assert.equal(result.sensitiveContent, true);
   assert.match(results[1].content, /private\/package/);
-  for (const result of results.slice(2)) assert.equal(result.errorCode, 'ecs_receipt_scope');
-  assert.deepEqual(calls, [catalog, { mode: 'ecs', action: 'confirm', quote_id }, catalog, fetch]);
+  for (const result of results.slice(allowed.length)) assert.equal(result.errorCode, 'ecs_receipt_scope');
+  // An internal miss does not trigger a second call or an implicit switch to mirrors.
+  assert.deepEqual(calls, [catalog, single, fetch, internal, { mode: 'ecs', action: 'confirm', quote_id }, ...allowed, fetch]);
   for (const kind of ['transport', 'remote'] as const) {
     failure = kind;
     const error = await run(catalog);
@@ -525,7 +550,7 @@ test('ECS 软件库：实时事件和历史过程块只展示模式与动作，�
   const secret = 'https://mock.invalid/pkg?token=secret /private/package raw receipt password';
   const name = 'catsco_compute';
   for (const action of ['software_catalog', 'software_fetch']) {
-    const input = { mode: 'ecs', action, software_id: secret, progress: { output: secret } };
+    const input = { mode: 'ecs', action, software_id: secret, software_source: 'mirrors', timeout_seconds: 60, progress: { output: secret } };
     await callbacks.onToolStart(name, action, input);
     await callbacks.onToolEnd(name, action, secret);
     const blocks = extractContentBlocks([
@@ -623,6 +648,11 @@ test('ECS 两句用户输入：一次确认，ready 自动装环境，忙时保�
     }
     if (text.includes('action=exec')) {
       assert.match(text, /自行安装依赖/);
+      assert.match(text, /software_catalog.*software_fetch.*quote_id.*machine_index.*software_id.*不自动转公网/);
+      assert.match(text, /联网授权.*无离线限制.*mirror_count>0.*software_source=mirrors.*旧服务/);
+      assert.match(text, /超时.*新增分段.*总准备预算.*续传.*无进展不重复/);
+      assert.match(text, /未收录.*受信包管理器.*多个可信源.*测速排序.*低并发.*5–10 秒无进度换源.*Range.*断点续传.*官方摘要/);
+      assert.match(text, /计算、归档、回传、退机.*止损.*不擅自重开或续租/);
       await run('exec', { quote_id, command: 'python -m pip install numpy' });
       await run('exec', { quote_id, job_id, background: true, command: 'python sum.py > "$CATS_OUTPUT_DIR/sum.txt"',
         timeout_seconds: 600, wake_instruction: '核验并交付', remind_after_seconds: 60, remind_every_seconds: 120 });

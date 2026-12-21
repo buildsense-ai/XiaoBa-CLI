@@ -14,6 +14,8 @@ import type {
 
 /** 单次 tools/call 请求超时：平台同步等待窗口最长 45s，留足余量。 */
 export const MCP_BRIDGE_CALL_TIMEOUT_MS = 120_000;
+// ECS 取包在服务端最多等待 120 秒，另留连接往返和结果处理时间。
+const SOFTWARE_FETCH_TIMEOUT_MS = 150_000;
 /** tools/list 请求超时。 */
 export const MCP_BRIDGE_LIST_TIMEOUT_MS = 30_000;
 
@@ -63,7 +65,8 @@ class SdkMcpBridgeClient implements McpBridgeClient {
     const result = await this.client.callTool(
       { name, arguments: args },
       undefined,
-      { timeout: MCP_BRIDGE_CALL_TIMEOUT_MS },
+      { timeout: name === 'catsco_compute' && args.mode === 'ecs' && args.action === 'software_fetch'
+        ? SOFTWARE_FETCH_TIMEOUT_MS : MCP_BRIDGE_CALL_TIMEOUT_MS },
     );
     return {
       isError: result.isError === true,

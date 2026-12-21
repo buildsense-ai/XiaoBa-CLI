@@ -41,6 +41,25 @@ export function ecsReceiptSendFileBlock(): string | undefined {
 
 export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>, sessionKey?: string, topic?: string): boolean {
   const turn = turns.getStore();
+  if (tool === 'catsco_compute') {
+    // Ordinary turns retain same-region fetches; only a bound ready receipt
+    // may opt into public mirrors. Validate the same closed shape in both.
+    if (args.action === 'software_fetch') {
+      if (args.mode !== 'ecs' || typeof args.quote_id !== 'string' || !args.quote_id
+        || ((turn || 'machine_index' in args) && (typeof args.machine_index !== 'number'
+          || !Number.isSafeInteger(args.machine_index) || args.machine_index < 0))
+        || typeof args.software_id !== 'string'
+        || !/^[a-z0-9][a-z0-9._-]{0,47}@[a-z0-9][a-z0-9._-]{0,47}\/linux-(x64|arm64)$/.test(args.software_id)
+        || ('software_source' in args && args.software_source !== 'internal' && !(turn && args.software_source === 'mirrors'))
+        || ('timeout_seconds' in args && (typeof args.timeout_seconds !== 'number'
+          || !Number.isSafeInteger(args.timeout_seconds) || args.timeout_seconds < 10 || args.timeout_seconds > 120))
+        || !Object.keys(args).every(key => ['mode', 'action', 'quote_id', 'machine_index', 'software_id',
+          'software_source', 'timeout_seconds'].includes(key))) return false;
+    }
+    if (args.action !== 'software_fetch' && 'software_source' in args) return false;
+    if (args.action === 'software_catalog' && (args.mode !== 'ecs'
+      || !Object.keys(args).every(key => ['mode', 'action', 'quote_id'].includes(key)))) return false;
+  }
   if (!turn) return tool !== 'catsco_compute' || !args.deliver_to_chat;
   if (!turn.active || !turn.isCurrent() || tool !== 'catsco_compute' || args.mode !== 'ecs'
     || sessionKey !== turn.sessionKey || topic !== turn.topic
@@ -48,17 +67,11 @@ export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>,
   // Only the read-only catalog can omit a quote. Keep both software calls closed to
   // command, path, attachment and alternate-casing fields accepted by other actions.
   if (args.action === 'software_catalog') {
-    return (args.quote_id === undefined || args.quote_id === turn.quoteId)
-      && Object.keys(args).every(key => ['mode', 'action', 'quote_id'].includes(key));
+    return args.quote_id === undefined || args.quote_id === turn.quoteId;
   }
   if (args.quote_id !== turn.quoteId) return false;
   if (args.action === 'software_fetch') {
-    return typeof args.machine_index === 'number' && Number.isSafeInteger(args.machine_index)
-      && args.machine_index >= 0 && turn.machineIndex !== undefined
-      && typeof args.software_id === 'string'
-      && /^[a-z0-9][a-z0-9._-]{0,47}@[a-z0-9][a-z0-9._-]{0,47}\/linux-(x64|arm64)$/.test(args.software_id)
-      && Object.keys(args).every(key => ['mode', 'action', 'quote_id', 'machine_index', 'software_id'].includes(key))
-      && turn.canFetchSoftware?.() === true;
+    return turn.machineIndex !== undefined && turn.canFetchSoftware?.() === true;
   }
   if (args.deliver_to_chat && (args.action !== 'get_artifact' || !turn.jobId || turn.jobId !== args.job_id)) return false;
   switch (args.action) {
