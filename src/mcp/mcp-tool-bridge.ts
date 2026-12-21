@@ -163,11 +163,11 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   compute_quote_mismatch: '确认参数与报价不一致：confirm 必须回传 quote 结果里的 max_units，同一笔报价只能确认一次。',
   no_priced_compute_shape: '当前 catalog 里没有能满足这个需求的规格：先 action=catalog 看可用规格的 CPU/内存上限，再按规格重新报价。',
   compute_quote_unavailable: '暂时无法生成报价（平台侧写入失败）。稍等重试；连续失败就告诉用户暂不可用。',
-  compute_quote_expired: '报价已过期（有效期约 5 分钟）：重新 action=quote 生成新报价，不要拿旧 quote_id 去 confirm。',
+  compute_quote_expired: '报价已过期，未下单，不代表资源不可用。仍有需求时按原配置重新 action=quote，展示新费用上限和到期时间，须由用户重新确认，不要用旧 quote_id 重试 confirm。',
   // 平台对 preview 的参数校验只回裸码，说不出是哪一项；所以这里给的是**清单**，
   // 不假装知道具体原因（早先写成「logical_cpus 必须大于 0」时，真正的原因是漏了 topology）。
   invalid_compute_requirements: 'preview 的资源需求写法不合法：topology 只能是 independent_shards 或 distributed（independent_shards 用 shards，distributed 用 nodes），logical_cpus / memory_mib 必须大于 0。',
-  compute_task_not_found: '找不到这个报价或任务：确认 quote_id 是否正确、是否属于当前账号；过期报价请重新报价。',
+  compute_task_not_found: '找不到这个报价或任务：请核对账号和 quote_id。过期报价可能已清理，不代表资源不可用。仅在确定未下单且仍有需求时重新报价并请用户确认；受理不明只核对原单，勿重复下单。',
   compute_task_unavailable: '算力服务当前不可用（平台侧未就绪或未配置）。告诉用户稍后再试，不要反复重试。',
   compute_credit_insufficient: '积分不足，无法按报价上限预占。可缩短使用时长，按任务需求减少机器台数或作业节点数，再重新报价。',
   compute_action_required: '请指定 action。算力任务和按量云主机支持 catalog、preview、quote、confirm、status，按量云主机还支持 release 和 credentials。',
@@ -485,6 +485,7 @@ export class CatsCoMcpToolBridge {
           : '仅用同地域内网库，不自动转公网，不传新版取包参数。') +
         '目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
         '仅 mode=ecs：对用户按平台方案说明硬件、租期和进度，不透露供应商、专属型号、地域 ID 或接口限制。结算用订单 action=status 核对预占、实扣和退回，未知不猜；仅用户明确要求查账时按可用能力调用 bill_evidence。' +
+        '确认有延迟先查 status，以服务端 quote_expired 为准。未确认报价过期不代表云机不可用，仍需租用则按原配置重新 quote 并请用户重新确认。已确认看租单状态和 due_at，不按 quote_expires_at 重开；受理不明只核对原单。' +
         '租期从 ready 起至少覆盖准备、计算和回传。只评估时有可比的 preview 即止，预占不是实扣。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
       : '';
     return `${guidance}${raw ?? ''}\n仅 mode=ecs：正式报价时展示配置和费用上限，获本次正式报价明确授权后只 confirm 一次。` +
@@ -723,7 +724,10 @@ export class CatsCoMcpToolBridge {
           return { ok: false, errorCode: 'ecs_bill_evidence_unavailable', message: '未取得账单明细，结算请核对订单 status。' };
         }
         const code = !isCredentials || knownCode ? parsed.code : 'catsco_mcp_tool_error';
-        const detail = isCredentials || isEcsBill || isSoftware ? '' : parsed.detail;
+        // These ECS errors carry the same recovery guidance on newer servers.
+        const quoteError = isEcs && (code === 'compute_quote_expired'
+          || (code === 'compute_task_not_found' && (args.action === 'status' || args.action === 'confirm')));
+        const detail = isCredentials || isEcsBill || isSoftware || quoteError ? '' : parsed.detail;
         // 「工具还在本地清单里，但应用被收回 / 被别人改成私有 / 被移出清单」：
         // 本地工具面已经过期了，立刻后台重拉一次 —— 否则用户得再点第二下才看到它消失。
         if (code === 'agent_not_found' || code === 'agent_not_subscribed' || code === 'agent_not_enabled_for_bot') {

@@ -1353,6 +1353,26 @@ test('算力错误码 + 服务端说明：两句都要，不能把字段级原�
   assert.match(mapToolErrorMessage('weird_code', '细节'), /weird_code.*细节/);
 });
 
+test('ECS 区分报价过期与受理不明，只提示重新报价，不代为下单', async () => {
+  const sent: unknown[] = [];
+  const pending: unknown[] = [];
+  const { bridge } = createHarness({ onComputeTaskPending: info => pending.push(info), callTool: (_, args) => {
+    sent.push(args);
+    return { isError: true, contentText: args.action === 'confirm'
+      ? 'compute_quote_expired: 旧说明' : 'compute_task_not_found' };
+  } });
+  const base = { mode: 'ecs', quote_id: 'ecs_' + 'a'.repeat(32) };
+  const expired = await bridge.executeRemoteTool('catsco_compute', { ...base, action: 'confirm', max_units: 1 });
+  assert.equal(expired.errorCode, 'compute_quote_expired');
+  assert.match(expired.message!, /未下单.*不代表资源不可用.*action=quote.*重新确认/);
+  assert.doesNotMatch(expired.message!, /5 分钟|旧说明/);
+  const missing = await bridge.executeRemoteTool('catsco_compute', { ...base, action: 'status' });
+  assert.equal(missing.errorCode, 'compute_task_not_found');
+  assert.match(missing.message!, /可能已清理.*确定未下单.*受理不明.*勿重复下单/);
+  assert.equal(sent.length, 2);
+  assert.deepEqual(pending, []);
+});
+
 test('算力错误码覆盖：确认/过期/积分不足都有可操作话术', () => {
   for (const code of [
     'compute_quote_expired',
