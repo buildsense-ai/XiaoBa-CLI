@@ -1416,16 +1416,100 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
       assert.match(prefix, /租期从 ready 起至少覆盖准备、计算和回传.*预占不是实扣.*不得正式报价.*不得 confirm/);
       assert.match(prefix, /平台方案.*硬件.*租期.*不透露供应商.*专属型号.*地域 ID.*接口限制/);
       assert.match(prefix, /订单 action=status.*预占、实扣和退回.*仅用户明确要求查账.*bill_evidence/);
+      assert.match(prefix, /租前清点.*迁移.*无秘密.*版本、架构、系统依赖和许可.*用户文件经同意.*实测.*总耗时与成本/);
+      assert.match(prefix, /software_catalog.*兼容版本.*regions.*内网覆盖.*不据此限定选机.*不自动转公网/);
+      assert.doesNotMatch(prefix, /software_source|mirror_count/);
+      assert.equal(parameters.properties.software_source, undefined);
       assert.doesNotMatch(prefix, /阿里云|天翼云/);
       assert.match(parameters.properties.catalog_query.description!, /limit.*50.*next_offset.*目录原文/);
       assert.match(parameters.properties.stock_query.description!, /顶层 provider=aliyun.*stock_query.flavor.*库存原文/);
     } else {
       assert.equal(prefix, '');
       assert.doesNotMatch(description, /bill_evidence/);
+      assert.doesNotMatch(description, /software_catalog|software_fetch/);
       assert.equal(parameters.properties.catalog_query.description, '目录原文');
       assert.equal(parameters.properties.stock_query.description, '库存原文');
     }
   }
+});
+
+test('ECS 软件目录和取包结果只进入紧接的模型请求，历史与进度不含私有结果', async () => {
+  const { ConversationRunner } = await import('../src/core/conversation-runner');
+  const { withEcsReceipt } = await import('../src/catscompany/ecs-receipt-turn');
+  const name = 'catsco_compute';
+  const quote_id = `ecs_${'b'.repeat(32)}`;
+  const software_id = 'solver@2/linux-arm64';
+  const source = { type: 'string', enum: ['internal', 'mirrors'] };
+  const { manager, bridge } = createHarness({
+    listTools: () => [{ name, inputSchema: { properties: {
+      mode: { type: 'string', enum: ['ecs'] }, action: { type: 'string', enum: ['software_catalog', 'software_fetch'] },
+      software_source: source, software_id: { type: 'string' }, quote_id: { type: 'string' },
+      machine_index: { type: 'integer' }, timeout_seconds: { type: 'integer' },
+    } } }],
+    callTool: (_, args) => ({ isError: false, contentText: '', structured: args.action === 'software_catalog'
+      ? { packages: [{ software_id, regions: ['private-region'], mirror_count: 2 }] } : { path: '/private/package' } }),
+  });
+  await bridge.refresh();
+  const definition = manager.getTool(name)!.definition;
+  assert.deepEqual(definition.parameters.properties.software_source, source);
+  assert.match(definition.description, /internal.*只走内网.*mirror_count>0.*联网授权.*无离线限制.*software_source=mirrors.*timeout_seconds.*10–120/);
+  const channel = { chatId: 'topic' } as any;
+  const calls = [{ mode: 'ecs', action: 'software_catalog' },
+    { mode: 'ecs', action: 'software_fetch', quote_id, machine_index: 0, software_id, software_source: 'mirrors' }];
+  const inputs: string[] = [];
+  const progress: string[] = [];
+  const runner = new ConversationRunner({
+    chat: async (messages: unknown) => {
+      const args = calls[inputs.length];
+      inputs.push(JSON.stringify(messages));
+      if (!args) return { content: 'done' };
+      return { content: '', toolCalls: [{ id: args.action, type: 'function', function: { name, arguments: JSON.stringify(args) } }] };
+    },
+  } as any, manager, { stream: false, toolExecutionContext: { sessionId: 'session', workingDirectory: process.cwd(), channel } });
+  const result = await withEcsReceipt({ quoteId: quote_id, machineIndex: 0, sessionKey: 'session', topic: 'topic',
+    channel, isCurrent: () => true, canFetchSoftware: () => true }, () => runner.run([{ role: 'user', content: 'test' }], {
+    onToolEnd: (_name, _id, text) => { progress.push(text); },
+  }));
+  assert.match(inputs[1], /private-region.*mirror_count.*2/);
+  assert.doesNotMatch(inputs[2], /private-region/);
+  assert.match(inputs[2], /private\/package/);
+  assert.doesNotMatch(JSON.stringify({ progress, messages: result.newMessages }), /private-region|private\/package/);
+});
+
+test('软件库错误只发送本地文案，不拼接服务端错误和原始结构', async () => {
+  const detail = 'https://private.invalid/token /secret';
+  for (const [suffix, hint] of Object.entries({
+    mirrors_unavailable: /暂无.*镜像/, mirrors_exhausted: /镜像.*停止/, integrity_failed: /禁止安装/,
+    budget_exhausted: /预算.*停止/, invalid_request: /timeout_seconds/, region_unavailable: /内网.*不自动/,
+    not_found: /未收录/, unavailable: /暂不可用/, fetch_failed: /取包失败/,
+  })) {
+    const code = `compute_software_${suffix}`;
+    const { bridge } = createHarness({ callTool: () => ({ isError: true, contentText: `${code}: ${detail}`, structured: { detail } }) });
+    const result = await bridge.executeRemoteTool('catsco_compute', { mode: 'ecs', action: 'software_catalog' });
+    assert.equal(result.ok, false);
+    assert.equal(result.errorCode, code);
+    assert.match(result.message, hint);
+    assert.equal(result.message, mapToolErrorMessage(code, detail));
+    assert.doesNotMatch(JSON.stringify(result), /private|secret/);
+  }
+});
+
+test('SDK 只为 ECS 取包在 120 秒服务端预算外留出传输余量', async t => {
+  const { createSdkMcpBridgeClientFactory, MCP_BRIDGE_CALL_TIMEOUT_MS } = await import('../src/mcp/mcp-sdk-client');
+  const client = createSdkMcpBridgeClientFactory()({ url: 'https://mock.invalid', token: 'test' });
+  const sdk = (client as any).client;
+  const timeouts: number[] = [];
+  t.mock.method(sdk, 'connect', async () => {});
+  t.mock.method(sdk, 'callTool', async (_params, _schema, options) => {
+    timeouts.push(options.timeout);
+    return { content: [] };
+  });
+  for (const action of ['software_fetch', 'software_catalog', 'exec']) {
+    await client.callTool('catsco_compute', { mode: 'ecs', action });
+  }
+  await client.close();
+  assert.ok(timeouts[0] > 120_000 && timeouts[0] <= 150_000);
+  assert.deepEqual(timeouts.slice(1), [MCP_BRIDGE_CALL_TIMEOUT_MS, MCP_BRIDGE_CALL_TIMEOUT_MS]);
 });
 
 test('ECS 只对完整逐机 schema 标明通用必填项，保留平台参数和混配语义', async () => {

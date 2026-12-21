@@ -174,6 +174,15 @@ const TOOL_ERROR_MESSAGES: Record<string, string> = {
   invalid_compute_rental: '云主机租用参数不合法。先用 mode=ecs、action=catalog 查询选项，再按任务需求填写配置。',
   compute_rental_not_ready: '云主机尚未就绪，请查询租用状态或等待就绪通知。',
   compute_rental_credentials_unavailable: '当前无法获取云主机登录凭据，请查询租用状态。',
+  compute_software_region_unavailable: '该地域内网库未覆盖此包，不自动转公网。请按授权核对其他来源。',
+  compute_software_not_found: '软件库未收录此包，请核对目录版本和架构，或按授权改用受信包管理器。',
+  compute_software_unavailable: '软件库暂不可用，请评估其他已授权来源及剩余租期。',
+  compute_software_fetch_failed: '取包失败，请核对软件版本、地域、可用空间和剩余租期，勿反复重试。',
+  compute_software_mirrors_unavailable: '该包暂无可用的受信公网镜像，请检查其他已授权来源。',
+  compute_software_mirrors_exhausted: '受信镜像均未能完成下载，停止重复尝试，重估剩余预算。',
+  compute_software_integrity_failed: '软件包完整性校验失败，禁止安装或执行，勿跳过校验。',
+  compute_software_budget_exhausted: '取包时间预算已用尽，停止重试，优先保存和回传已有结果，及时退机。',
+  compute_software_invalid_request: '请核对原 ready 回执的 quote_id、machine_index 和目录 software_id。取包可选 software_source 仅 internal 或 mirrors，timeout_seconds 为 10–120 的整数；旧服务省略新字段。',
   bot_not_owned_by_caller: '上报的 bot 不属于当前登录账号，平台拒绝了这次调用。',
 };
 
@@ -436,12 +445,20 @@ export class CatsCoMcpToolBridge {
   }
 
   private computeDescription(raw: string | undefined, parameters: ToolDefinition['parameters']): string {
+    const source = parameters.properties.software_source;
     const guidance = parameters.properties.mode?.enum?.includes('ecs')
       ? '评估计算耗时、成本或赶工方案，本轮先调用 local_compute_resources 核实本机；能可靠完成的小任务无需询价。' +
         '批量加速、规模不明、缺资源/依赖/安装权限或预计超期时，无需用户先提租机：在允许范围内同轮用 mode=ecs action=catalog 选型，按需查 stock，逐个可行方案独立调用 action=preview 免费试算，与本机比较。' +
         '即使未读到输入也可按明确假设试算租期；规模或样本代表性未核实，不从小样外推全量工期或承诺交付。目录不代表库存，库存提示不保证数量和交付。' +
         '按剩余时间算理论最少并发（立即 ready）和保守并发（扣 startup.max_wait_seconds），均扣准备、回传和余量，按可并行度整批向上取整。截止时间减去准备、计算、回传和余量即最迟 ready；完整窗口超时不代表必然失败，不承诺按时。' +
         '试跑反复失败或时间不足及时重估，区分算法错误与资源瓶颈。' +
+        '租前清点自有已安装环境及获准迁移的无秘密软件包，核对版本、架构、系统依赖和许可；用户文件经同意才可预传。' +
+        '按实测带宽、磁盘、安装权限等限制估算准备、计算、归档和回传的总耗时与成本；未实测须标明假设。' +
+        '支持时先查 action=software_catalog 的兼容版本；regions 仅指私有内网覆盖，优先同地域，不据此限定选机。' +
+        '仅原机 ready 回执可用 action=software_fetch，显式传原 quote_id、machine_index、software_id，不传 URL、命令或附件。' +
+        (source && (!source.enum || source.enum.includes('mirrors'))
+          ? '不传 software_source 或传 internal 只走内网，不自动转公网。缺包且 mirror_count>0、已获联网授权并确认无离线限制，才可显式 software_source=mirrors 用平台受信公网镜像。取包可选 timeout_seconds 为 10–120 的整数，给计算、归档、回传和退机留足预算。'
+          : '仅用同地域内网库，不自动转公网，不传新版取包参数。') +
         '目录中 rental_enabled=false 仅发现、平台未开放，不能查库存、试算或下单；true 仍需核对兼容镜像和库存。region_ids 不是可售地域，discovery_partial=true 或未翻完页不能断言没有某型号；显存未知不猜。' +
         '仅 mode=ecs：对用户按平台方案说明硬件、租期和进度，不透露供应商、专属型号、地域 ID 或接口限制。结算用订单 action=status 核对预占、实扣和退回，未知不猜；仅用户明确要求查账时按可用能力调用 bill_evidence。' +
         '租期从 ready 起至少覆盖准备、计算和回传。只评估时有可比的 preview 即止，预占不是实扣。未经本次授权不得正式报价；未经用户明确同意本次正式报价不得 confirm。\n'
@@ -639,12 +656,13 @@ export class CatsCoMcpToolBridge {
         message: '未配置 CatsCo 登录态（缺少 token 或服务地址），无法调用远端 Agent 工具。',
       };
     }
-    const client = this.createClient(endpoint);
+    let client: McpBridgeClient | undefined;
     // 调用窗口：从发出 prompt 到拿到终态（含自动轮询）这段时间，这个会话里出现的
     // 消息都是执行过程。消息入口据此丢弃它们，避免「目标 bot 的进度被当成新指令」
     // 把两个 bot 带进互刷（见 bot-call-window.ts 里的实测记录）。
     const leaveCallWindow = this.openCallWindow(toolName, route);
     try {
+      client = this.createClient(endpoint);
       // 返问续聊：上一轮以 awaiting_input 收尾、用户又刚补充了一句时，模型这一轮很可能
       // 忘了带 session_id —— 由桥补上（模型没有感知也没关系），而不是靠提示词求它记住。
       const resumeKey = this.resumeKey(toolName, route);
@@ -774,7 +792,7 @@ export class CatsCoMcpToolBridge {
       };
     } finally {
       leaveCallWindow?.();
-      await client.close().catch(() => {});
+      await client?.close().catch(() => {});
     }
   }
 
@@ -1147,6 +1165,7 @@ function isUnknownToolError(error: any): boolean {
 
 export function mapToolErrorMessage(code: string, detail = ''): string {
   const mapped = TOOL_ERROR_MESSAGES[code];
+  if (code.startsWith('compute_software_')) return mapped ?? '软件库请求失败，请核对目录和剩余租期。';
   if (mapped) {
     // 服务端「码: 说明」里的说明不能吞掉：策展文案讲「该怎么办」，服务端说明
     // 讲「哪个字段不对」，两句都要，否则参数校验失败对模型等于没有信息。
