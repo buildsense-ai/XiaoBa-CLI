@@ -17,6 +17,10 @@ import {
 } from '../src/utils/machine-resources';
 import type { ToolExecutionContext } from '../src/types/tool';
 import { BotCallReplyTracker } from '../src/catscompany/bot-call-reply-tracker';
+// Match the bridge's static imports: Node 20 + tsx can otherwise load a second
+// receipt module with a different AsyncLocalStorage for the same test turn.
+import { withEcsReceipt } from '../src/catscompany/ecs-receipt-turn';
+import { ConversationRunner } from '../src/core/conversation-runner';
 
 class FakeClient implements McpBridgeClient {
   closed = false;
@@ -1434,8 +1438,6 @@ test('算力选型提示只在服务端声明 ECS 时前置，保留原描述和
 });
 
 test('ECS 软件目录和取包结果只进入紧接的模型请求，历史与进度不含私有结果', async () => {
-  const { ConversationRunner } = await import('../src/core/conversation-runner');
-  const { withEcsReceipt } = await import('../src/catscompany/ecs-receipt-turn');
   const name = 'catsco_compute';
   const quote_id = `ecs_${'b'.repeat(32)}`;
   const software_id = 'solver@2/linux-arm64';
