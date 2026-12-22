@@ -73,7 +73,13 @@ import {
   stripAssistantArtifactsFromMessages,
   stripAssistantTranscriptArtifacts,
 } from '../utils/transcript-artifacts';
-import { prependToolTargetContext } from '../tools/tool-target-context';
+import { hasToolTargetContext, prependToolTargetContext } from '../tools/tool-target-context';
+import {
+  hasEmbeddedImagePayload,
+  normalizeEmbeddedImageToolContent,
+} from '../tools/embedded-image';
+import { createImageBlock } from '../utils/image-utils';
+import { isPrimaryModelVisionCapable } from '../utils/model-capabilities';
 import {
   buildSyntheticObservationLifecycleEvent,
   buildSyntheticObservationMessages,
@@ -2326,7 +2332,13 @@ export class ConversationRunner {
       text.includes('maximum context length') ||
       text.includes('context_length_exceeded') ||
       text.includes('input is too long') ||
-      text.includes('premature close')
+      text.includes('premature close') ||
+      text.includes('exceed the model context limit') ||
+      text.includes('exceeds the model context limit') ||
+      text.includes('exceed the context limit') ||
+      text.includes('exceeds the context limit') ||
+      (text.includes('context limit') && text.includes('exceed')) ||
+      (text.includes('context window') && (text.includes('exceed') || text.includes('too large') || text.includes('too long')))
     );
   }
 
@@ -2384,6 +2396,7 @@ export class ConversationRunner {
       );
       // A rejected call (including malformed JSON) can echo part of the input.
       result = args.privateCall ? { ...execOutcome.result, sensitiveContent: true } : execOutcome.result;
+      result = await this.normalizeToolResultImages(result);
       abortedByStop = execOutcome.abortedByStop === true;
     } catch (error) {
       if (this.activityObserver && activityCallId) {
@@ -2436,6 +2449,51 @@ export class ConversationRunner {
       deliveredOutbound,
     };
   }
+  private async normalizeToolResultImages(result: ToolResult): Promise<ToolResult> {
+    if (result.sensitiveContent || result.errorCode || typeof result.content !== 'string') {
+      return result;
+    }
+    if (!hasEmbeddedImagePayload(result.content)) return result;
+
+    let attachImages = false;
+    try {
+      const config = typeof (this.aiService as any).getConfig === 'function'
+        ? (this.aiService as any).getConfig()
+        : {};
+      attachImages = isPrimaryModelVisionCapable(config);
+    } catch (error: any) {
+      Logger.warning(`[上下文守门] 检查读图能力失败，按路径引用处理: ${error?.message ?? error}`);
+    }
+
+    try {
+      const normalized = await normalizeEmbeddedImageToolContent(result.content, {
+        attachImages,
+        prepareImageBlock: createImageBlock,
+      });
+      if (!normalized) return result;
+
+      let content: string | ContentBlock[] = normalized.content;
+      if (Array.isArray(content) && result.targetContext && !hasToolTargetContext(normalized.text)) {
+        content = content.map((block, index) => (
+          index === 0 && block.type === 'text'
+            ? { ...block, text: `${result.targetContext}\n\n${block.text}` }
+            : block
+        ));
+      }
+      const attached = Array.isArray(content)
+        ? content.filter(block => block.type === 'image').length
+        : 0;
+      Logger.info(
+        `[上下文守门] 工具结果内嵌图片已转为附件: images=${normalized.assets.length}, `
+        + `removed_chars=${normalized.removedChars}, attached=${attached}`,
+      );
+      return { ...result, content };
+    } catch (error: any) {
+      Logger.warning(`[上下文守门] 工具结果内嵌图片转换失败，保留原文: ${error?.message ?? error}`);
+      return result;
+    }
+  }
+
 
   private async executeToolWithRetry(
     toolCall: ToolCall,
