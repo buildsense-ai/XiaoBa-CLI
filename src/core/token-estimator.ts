@@ -19,19 +19,57 @@ const CJK_REGEX = /[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]/g;
 const ENGLISH_CHARS_PER_TOKEN = 4;
 const CJK_CHARS_PER_TOKEN = 1.5;
 const JSON_CHARS_PER_TOKEN = 3.5;
+// Dense base64 (inline images, data URLs, binary tool output) tokenizes much
+// worse than ordinary English. Provider tokenizers are typically ~1.3-1.5
+// chars/token on random base64; using 1.25 stays conservative so the
+// pre-request context guard does not under-count a huge image blob.
+const BASE64_RUN_MIN_CHARS = 1_024;
+const BASE64_CHARS_PER_TOKEN = 1.25;
+const BASE64_RUN_REGEX = /[A-Za-z0-9+/]{1024,}={0,2}/g;
 
 /**
- * 估算单段文本的 token 数
+ * Long repeated runs (`xxxx...`, `aaaa...`) are ordinary prose fixtures and
+ * tokenize normally. Real base64/binary payloads have a diverse alphabet.
+ */
+function isDenseBase64Run(run: string): boolean {
+  if (run.length < BASE64_RUN_MIN_CHARS) return false;
+  const sample = run.length > 4_096 ? run.slice(0, 4_096) : run;
+  return new Set(sample).size >= 12;
+}
+
+/**
+ * Estimate tokens for one text segment.
  */
 export function estimateTokens(text: string): number {
   if (!text) return 0;
 
-  // 统计 CJK 字符数
-  const cjkMatches = text.match(CJK_REGEX);
-  const cjkCount = cjkMatches ? cjkMatches.length : 0;
-  const nonCjkCount = text.length - cjkCount;
+  let base64Tokens = 0;
+  let textForCounting = text;
+  if (text.length >= BASE64_RUN_MIN_CHARS) {
+    BASE64_RUN_REGEX.lastIndex = 0;
+    const runs = text.match(BASE64_RUN_REGEX);
+    if (runs && runs.length > 0) {
+      let base64Chars = 0;
+      let denseRunCount = 0;
+      for (const run of runs) {
+        if (!isDenseBase64Run(run)) continue;
+        base64Chars += run.length;
+        denseRunCount += 1;
+      }
+      if (denseRunCount > 0) {
+        base64Tokens = Math.ceil(base64Chars / BASE64_CHARS_PER_TOKEN);
+        textForCounting = text.replace(BASE64_RUN_REGEX, run => (
+          isDenseBase64Run(run) ? '' : run
+        ));
+      }
+    }
+  }
 
-  return Math.ceil(
+  const cjkMatches = textForCounting.match(CJK_REGEX);
+  const cjkCount = cjkMatches ? cjkMatches.length : 0;
+  const nonCjkCount = textForCounting.length - cjkCount;
+
+  return base64Tokens + Math.ceil(
     cjkCount / CJK_CHARS_PER_TOKEN + nonCjkCount / ENGLISH_CHARS_PER_TOKEN
   );
 }
