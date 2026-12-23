@@ -4261,12 +4261,14 @@ export class CatsCompanyBot {
     const sessionKey = task.conversationSessionKey;
     const topic = task.conversationTopic || '';
     const senderId = task.actorUserId;
-    const receiptId = receipt.kind === 'ecs' ? receipt.receipt_id : undefined;
-    if (receiptId && !computeTaskReceiptRouter.beginEcsDelivery(task.quoteId, receiptId)) return;
+    const receiptId = typeof receipt.receipt_id === 'string' && receipt.receipt_id.trim()
+      ? receipt.receipt_id.trim()
+      : undefined;
+    if (receipt.kind === 'ecs' && receiptId && !computeTaskReceiptRouter.beginEcsDelivery(task.quoteId, receiptId)) return;
     const label = `quote=${task.quoteId}`;
     if (!sessionKey || !senderId || !topic) {
       Logger.warning(`[CatsCompany] 算力回执缺少会话/发送者，无法唤醒: ${label}`);
-      computeTaskReceiptRouter.complete(task.quoteId, receiptId);
+      computeTaskReceiptRouter.discard(task.quoteId);
       return;
     }
     const summary = buildComputeTaskReceiptSummary(consumed);
@@ -5535,7 +5537,7 @@ export class CatsCompanyBot {
       return;
     }
     if (!this.tryReserveSessionExecution(sessionKey, session)) {
-      const receipt = queue.find(item => item.computeReceiptId);
+      const receipt = queue.find(item => item.ecsReceipt);
       if (receipt) this.scheduleEcsReceiptRetry(sessionKey, receipt);
       return;
     }
@@ -5715,7 +5717,7 @@ export class CatsCompanyBot {
           // deliver a reply or requeue after the connector is gone.
           Logger.info(`[${sessionKey}] destroy 已开始，丢弃迟到出队消息的结果`);
         } else if (result.text === BUSY_MESSAGE) {
-          if (msg.computeReceiptId) {
+          if (msg.ecsReceipt) {
             // ECS 需要继续原任务；忙碌不是交付成功，保留同一份 claim。
             const pending = this.messageQueue.get(sessionKey) ?? [];
             pending.push(msg);

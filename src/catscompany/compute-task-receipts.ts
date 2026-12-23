@@ -27,6 +27,8 @@ export interface PendingComputeTask {
     terminalAcknowledgedAt?: number;
     confirmed?: true;
   };
+  /** Slurm 两阶段回执：settled 先到，final 在资源回收完成后到。 */
+  slurm?: SlurmComputeTaskState;
 }
 
 export interface ComputeTaskClaim {
@@ -34,8 +36,31 @@ export interface ComputeTaskClaim {
   claimedAt: number;
 }
 
+export interface SlurmComputeTaskState {
+  claims: ComputeTaskClaim[];
+  acknowledgedIds: string[];
+  settledSeenAt?: number;
+  finalSeenAt?: number;
+  settledAcknowledgedAt?: number;
+  finalAcknowledgedAt?: number;
+}
+
+function slurmSettledAcknowledged(task: PendingComputeTask): boolean {
+  const state = task.slurm;
+  return !!state && (state.settledAcknowledgedAt !== undefined || state.acknowledgedIds.length > 0);
+}
+
+function isValidSlurmState(value: unknown): value is SlurmComputeTaskState {
+  if (!value || typeof value !== 'object') return false;
+  const state = value as Partial<SlurmComputeTaskState>;
+  return Array.isArray(state.claims)
+    && Array.isArray(state.acknowledgedIds)
+    && state.claims.every(item => !!item && typeof item === 'object' && !!item.receipt && typeof item.receipt === 'object');
+}
+
 interface ComputeTaskReceiptFields {
   contract_version?: string;
+  event?: string;
   status?: string;
   state?: string;
   charged_units?: number;
@@ -134,6 +159,7 @@ export class ComputeTaskReceiptRouter {
     for (const entry of this.store.load()) {
       if (!entry || typeof entry.quoteId !== 'string' || entry.quoteId.length === 0) continue;
       if (entry.ecs && (!Array.isArray(entry.ecs.claims) || !Array.isArray(entry.ecs.acknowledgedIds))) continue;
+      if (entry.slurm && !isValidSlurmState(entry.slurm)) continue;
       if (typeof entry.trackedAt !== 'number' || this.isExpired(entry, now)) {
         this.store.remove(entry.quoteId);
         continue;
@@ -187,6 +213,25 @@ export class ComputeTaskReceiptRouter {
     }
     this.prune();
     if (isEcs && (quoteId !== info.quoteId || this.pending.has(quoteId))) return;
+    // Slurm 等非 ECS 回执可能在同一次任务的后续工具调用里被重复登记（status/confirm
+    // 等），已有登记上可能已经带着 settled 认领或等待 final；只刷新活动时间/路由，
+    // 绝不能覆盖两阶段状态。
+    if (!isEcs) {
+      const existing = this.pending.get(quoteId);
+      if (existing) {
+        const updated: PendingComputeTask = {
+          ...existing,
+          ...(info.toolName ? { toolName: info.toolName } : {}),
+          ...(info.conversationSessionKey ? { conversationSessionKey: info.conversationSessionKey } : {}),
+          ...(info.conversationTopic ? { conversationTopic: info.conversationTopic } : {}),
+          ...(info.actorUserId ? { actorUserId: info.actorUserId } : {}),
+          trackedAt: this.now(),
+        };
+        this.pending.set(quoteId, updated);
+        this.persist(updated);
+        return;
+      }
+    }
     const entry: PendingComputeTask = {
       quoteId,
       toolName: info.toolName ?? 'catsco_compute',
@@ -214,7 +259,8 @@ export class ComputeTaskReceiptRouter {
   }
 
   /**
-   * 认领后写入磁盘，供重启后重放。Slurm 按报价认领一次，ECS 按回执 ID 认领。
+   * 认领后写入磁盘，供重启后重放。旧版/无 event 的 Slurm 回执一次认领即终结；
+   * 新版 Slurm 按 receipt_id 认领，settled 与 final 可以分两次投递，ECS 按回执 ID 认领。
    */
   consume(receipt: ComputeTaskReceipt | null | undefined): ConsumedComputeTaskReceipt | null {
     if (!receipt) return null;
@@ -226,16 +272,56 @@ export class ComputeTaskReceiptRouter {
     this.prune(now);
     if (receipt.kind === 'ecs') return this.consumeEcs(receipt, now);
     if (isEcsComputeQuoteId(quoteId)) return null;
+    const event = typeof receipt.event === 'string' ? receipt.event.trim() : '';
+    if (event) {
+      if (event !== 'settled' && event !== 'final') return null;
+      return this.consumeSlurmEvent(receipt, quoteId, receiptId, event, now);
+    }
     if (receiptId) {
       const seenAt = this.seenReceipts.get(receiptId);
       if (seenAt !== undefined && now - seenAt < this.ttlMs) return null;
-      this.seenReceipts.set(receiptId, now);
     }
     const task = this.pending.get(quoteId);
+    if (!task || task.claimed || task.slurm) return null;
+    const updated = { ...task, claimed: { receipt, claimedAt: now } };
+    if (!this.persist(updated)) return null;
+    this.pending.set(quoteId, updated);
+    if (receiptId) this.seenReceipts.set(receiptId, now);
+    return { receipt, task: updated };
+  }
+
+  private consumeSlurmEvent(
+    receipt: ComputeTaskReceipt,
+    quoteId: string,
+    receiptId: string,
+    event: 'settled' | 'final',
+    now: number,
+  ): ConsumedComputeTaskReceipt | null {
+    if (!receiptId) return null;
+    const task = this.pending.get(quoteId);
     if (!task || task.claimed) return null;
-    task.claimed = { receipt, claimedAt: now };
-    this.persist(task);
-    return { receipt, task };
+    const seenAt = this.seenReceipts.get(receiptId);
+    if (seenAt !== undefined && now - seenAt < this.ttlMs) return null;
+    const state: SlurmComputeTaskState = task.slurm ?? { claims: [], acknowledgedIds: [] };
+    if (state.finalAcknowledgedAt !== undefined) return null;
+    if (event === 'settled') {
+      // 一个任务只接受一条早期 settled；final 已到（或已认领）后不再接受迟到的 settled。
+      if (state.settledSeenAt !== undefined || state.finalSeenAt !== undefined) return null;
+    } else if (state.finalSeenAt !== undefined) {
+      return null;
+    }
+    const updated = {
+      ...task,
+      slurm: {
+        ...state,
+        claims: [...state.claims, { receipt, claimedAt: now }],
+        ...(event === 'settled' ? { settledSeenAt: now } : { finalSeenAt: now }),
+      },
+    };
+    if (!this.persist(updated)) return null;
+    this.pending.set(quoteId, updated);
+    this.seenReceipts.set(receiptId, now);
+    return { receipt, task: updated };
   }
 
   private consumeEcs(receipt: EcsComputeTaskReceipt, now: number): ConsumedComputeTaskReceipt | null {
@@ -324,7 +410,7 @@ export class ComputeTaskReceiptRouter {
     this.deliveringEcsReceiptIds.add(receiptId);
     return true;
   }
-  /** 回合结束后确认对应的回执。ECS 保留原对话，直到终态及已认领的通知均处理完毕。 */
+  /** 回合结束后确认对应的回执。ECS/Slurm 两阶段按 receipt_id 确认；旧登记仍按 quote 删除。 */
   complete(quoteId: string, receiptId?: string): void {
     const key = String(quoteId || '').trim();
     if (!key) return;
@@ -345,6 +431,50 @@ export class ComputeTaskReceiptRouter {
       if (this.persist(updated)) this.pending.set(key, updated);
       return;
     }
+    if (task?.slurm) {
+      const id = String(receiptId || '').trim();
+      if (!id) return;
+      const claim = task.slurm.claims.find(item => item.receipt.receipt_id === id);
+      if (!claim) return;
+      const event = typeof claim.receipt.event === 'string' ? claim.receipt.event.trim() : '';
+      const acknowledgedIds = [...task.slurm.acknowledgedIds, id];
+      if (event === 'final') {
+        // 保留一条带 TTL 的终态墓碑：迟到的 status 工具调用不会重建登记，
+        // 重启后的重复 final 也不会再触发一轮交付；到期由 prune 清理。
+        const updated: PendingComputeTask = {
+          ...task,
+          slurm: {
+            ...task.slurm,
+            claims: [],
+            acknowledgedIds: task.slurm.acknowledgedIds.includes(id)
+              ? task.slurm.acknowledgedIds : [...task.slurm.acknowledgedIds, id],
+            finalAcknowledgedAt: this.now(),
+          },
+        };
+        if (this.persist(updated)) this.pending.set(key, updated);
+        return;
+      }
+      // settled 已说完：保留登记和原对话路由，等 final 回收完成回执。
+      const updated = {
+        ...task,
+        slurm: {
+          ...task.slurm,
+          claims: task.slurm.claims.filter(item => item !== claim),
+          acknowledgedIds,
+          ...(event === 'settled' ? { settledAcknowledgedAt: this.now() } : {}),
+        },
+      };
+      if (this.persist(updated)) this.pending.set(key, updated);
+      return;
+    }
+    this.pending.delete(key);
+    this.forget(key);
+  }
+
+  /** 丢弃无法投递的登记（例如原会话路由已缺失）；与 complete 不同，不保留等待 final。 */
+  discard(quoteId: string): void {
+    const key = String(quoteId || '').trim();
+    if (!key) return;
     this.pending.delete(key);
     this.forget(key);
   }
@@ -354,8 +484,12 @@ export class ComputeTaskReceiptRouter {
     this.ensureLoaded();
     this.prune();
     return [...this.pending.values()]
-      .flatMap(task => (task.ecs?.claims ?? (task.claimed ? [task.claimed] : []))
-        .map(claim => ({ ...claim, task })))
+      .filter(task => task.slurm?.finalAcknowledgedAt === undefined)
+      .flatMap(task => {
+        const claims = task.ecs?.claims
+          ?? (task.slurm?.claims.length ? task.slurm.claims : (task.claimed ? [task.claimed] : []));
+        return claims.map(claim => ({ ...claim, task }));
+      })
       .sort((a, b) => a.claimedAt - b.claimedAt)
       .map(({ receipt, task }) => ({ receipt, task }));
   }
@@ -363,8 +497,10 @@ export class ComputeTaskReceiptRouter {
   get pendingCount(): number {
     this.ensureLoaded();
     this.prune();
-    return [...this.pending.values()].filter(task =>
-      task.ecs?.terminalAcknowledgedAt === undefined || task.ecs.claims.length > 0).length;
+    return [...this.pending.values()].filter(task => {
+      if (task.slurm?.finalAcknowledgedAt !== undefined) return false;
+      return task.ecs?.terminalAcknowledgedAt === undefined || task.ecs.claims.length > 0;
+    }).length;
   }
 
   /** 测试用：清空内存状态（不动磁盘，避免误删真实登记）。 */
@@ -393,6 +529,20 @@ export class ComputeTaskReceiptRouter {
   }
 
   private isExpired(entry: PendingComputeTask, now: number): boolean {
+    if (entry.slurm) {
+      const state = entry.slurm;
+      if (state.finalAcknowledgedAt !== undefined) {
+        return now - state.finalAcknowledgedAt >= this.ttlMs;
+      }
+      const lastActivity = Math.max(
+        entry.trackedAt,
+        state.settledSeenAt ?? 0,
+        state.finalSeenAt ?? 0,
+        state.settledAcknowledgedAt ?? 0,
+        ...state.claims.map(claim => claim.claimedAt),
+      );
+      return now - lastActivity >= this.ttlMs;
+    }
     if (!entry.ecs || this.isProvisionalEcsQuote(entry)) return now - entry.trackedAt >= this.ttlMs;
     const { terminalAcknowledgedAt, claims } = entry.ecs;
     return terminalAcknowledgedAt !== undefined && claims.length === 0
@@ -484,8 +634,10 @@ export function buildComputeTaskReceiptPrompt(consumed: ConsumedComputeTaskRecei
         : ECS_RECEIPT_GUIDANCE[receipt.event]);
   }
   const status = String(receipt.status || receipt.state || 'unknown');
+  const slurmEvent = typeof receipt.event === 'string' ? receipt.event.trim() : '';
   const evidence = JSON.stringify({
     quote_id: receipt.quote_id || task.quoteId,
+    ...(slurmEvent ? { event: slurmEvent } : {}),
     status,
     charged_units: receipt.charged_units,
     progress: publicComputeReceiptProgress(receipt.progress),
@@ -498,13 +650,28 @@ export function buildComputeTaskReceiptPrompt(consumed: ConsumedComputeTaskRecei
     ? `实际扣费 ${formatComputeReceiptCredits(units)} 积分（回执里的 charged_units=${units} 是平台单位，` +
       '1 积分 = 1,000,000 units；不要把 charged_units 原样当成积分数报给用户）。'
     : '平台没有给出实际扣费数额。';
-  return `（算力后台任务回执：工具 ${task.toolName}，quote_id ${task.quoteId}，状态 ${status}）\n` +
+  const header = `（算力后台任务回执：工具 ${task.toolName}，quote_id ${task.quoteId}，状态 ${status}` +
+    `${slurmEvent ? `，事件 ${slurmEvent}` : ''}）\n`;
+  if (slurmEvent === 'settled') {
+    return header + `平台已按作业实际运行时间结算。${charge}\n回执：${evidence}\n` +
+      (status === 'completed'
+        ? '这是作业结果与扣费回执，节点仍由平台在后台回收。请把最终结果和实际扣费简要告知用户，并说明资源回收完成后会再自动更新一次；不要重复提交同一算力任务，也不要让用户等待或轮询。'
+        : '这是作业失败与扣费回执，节点仍由平台在后台回收。请把失败原因和实际扣费简要告知用户，并说明资源回收完成后会再自动更新一次；不要重复提交同一算力任务。');
+  }
+  if (slurmEvent === 'final') {
+    const followUp = slurmSettledAcknowledged(task);
+    return header + `资产回收阶段已结束。${charge}\n回执：${evidence}\n` +
+      (followUp
+        ? '这是资源回收完成回执；作业结果和扣费此前已汇报过时，只需简要告知资源已回收完成，不重复完整结果或再次扣费。不要重复提交同一算力任务。'
+        : '这是最终回收回执；请把任务状态、最终结果（若有）、实际扣费和资源已回收简要告知用户，然后结束当前回合。不要重复提交同一算力任务。');
+  }
+  return header +
     `平台已按作业实际运行时间结算。${charge}\n回执：${evidence}\n` +
     (status === 'completed'
       ? '请把最终结果和实际扣费简要告知用户，然后结束当前回合。不要重复提交同一算力任务。'
       : '请把失败原因、资源回收状态和实际扣费简要告知用户，然后结束当前回合。不要重复提交同一算力任务。');
-}
 
+}
 const RECEIPT_STATUS_TEXT: Record<string, string> = {
   completed: '已完成',
   failed: '失败',
@@ -583,20 +750,31 @@ export function buildComputeTaskReceiptSummary(consumed: ConsumedComputeTaskRece
     return `${buildEcsReceiptNotice(receipt)}\n会话现在是暂停状态，原任务没有被唤醒。要继续查看租用状态的话，恢复会话后再问我。`;
   }
   const status = String(receipt.status || receipt.state || 'unknown').trim() || 'unknown';
-  const lines: string[] = [`算力任务结束：${computeTaskStatusLabel(status)}（quote ${task.quoteId}）。`];
+  const slurmEvent = typeof receipt.event === 'string' ? receipt.event.trim() : '';
+  const followUpFinal = slurmEvent === 'final' && slurmSettledAcknowledged(task);
+  const headline = slurmEvent === 'settled'
+    ? `算力任务作业结束：${computeTaskStatusLabel(status)}（quote ${task.quoteId}，节点后台回收中）。`
+    : slurmEvent === 'final'
+      ? `算力任务资源回收完成：${computeTaskStatusLabel(status)}（quote ${task.quoteId}）。`
+      : `算力任务结束：${computeTaskStatusLabel(status)}（quote ${task.quoteId}）。`;
+  const lines: string[] = [headline];
 
-  const units = receipt.charged_units;
-  if (typeof units === 'number' && Number.isFinite(units) && units >= 0) {
-    lines.push(`实际扣费 ${formatComputeReceiptCredits(units)} 积分。`);
-  }
-  const output = readComputeTaskOutput(receipt.progress);
-  if (output) {
-    const tail = output.length > 1200 ? `…${output.slice(-1200)}` : output;
-    lines.push(`作业输出（末尾）：\n${tail}`);
-  }
-  const problem = publicComputeReceiptProgress(receipt.progress)?.problem || publicComputeReceiptProblem(receipt.error);
-  if (problem) {
-    lines.push(`错误：${problem}`);
+  if (followUpFinal) {
+    lines.push('作业结果和扣费此前已发送；资源回收已完成。');
+  } else {
+    const units = receipt.charged_units;
+    if (typeof units === 'number' && Number.isFinite(units) && units >= 0) {
+      lines.push(`实际扣费 ${formatComputeReceiptCredits(units)} 积分。`);
+    }
+    const output = readComputeTaskOutput(receipt.progress);
+    if (output) {
+      const tail = output.length > 1200 ? `…${output.slice(-1200)}` : output;
+      lines.push(`作业输出（末尾）：\n${tail}`);
+    }
+    const problem = publicComputeReceiptProgress(receipt.progress)?.problem || publicComputeReceiptProblem(receipt.error);
+    if (problem) {
+      lines.push(`错误：${problem}`);
+    }
   }
   lines.push('会话现在是暂停状态，原任务没有被唤醒。要继续分析结果的话，恢复会话后再问我。');
   return lines.join('\n');
