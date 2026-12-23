@@ -519,3 +519,153 @@ test('ECS 不同作业和提醒逐条确认，作业失败不结束租用，结�
   router.complete(quoteId, 'job-c');
   assert.equal(router.pendingCount, 0);
 });
+
+test('Slurm 两阶段回执：settled 后保留登记等 final，重投/重启/重登记边界正确', () => {
+  const store = new MemoryPendingStore();
+  let now = 100;
+  const open = () => new ComputeTaskReceiptRouter(1_000, 4_096, () => now, () => store);
+  const router = open();
+  router.track({ quoteId: 'hpc_stage', conversationSessionKey: 'session:stage', conversationTopic: 'p2p_1_2', actorUserId: '1' });
+  const settled = { receipt_id: 'ctr_stage', quote_id: 'hpc_stage', event: 'settled', status: 'completed', charged_units: 1_000_000 };
+  assert.ok(router.consume(settled));
+  assert.equal(router.consume(settled), null);
+  // 两阶段登记必须按 receipt_id 确认；无 id 的旧调用不能清掉等待 final 的登记。
+  router.complete('hpc_stage');
+  assert.equal(router.pendingCount, 1);
+  router.complete('hpc_stage', settled.receipt_id);
+  assert.equal(router.pendingCount, 1);
+  assert.equal(store.entries.get('hpc_stage')?.slurm?.settledSeenAt, 100);
+  // 同一任务的后续 status/confirm 工具调用会重复 track；不能覆盖已认领/等待状态。
+  now = 110;
+  router.track({ quoteId: 'hpc_stage' });
+  const restarted = open();
+  assert.equal(restarted.claimedTasks().length, 0);
+  assert.equal(restarted.pendingCount, 1);
+  const final = { receipt_id: 'ctr_stage_final', quote_id: 'hpc_stage', event: 'final', status: 'completed', charged_units: 1_000_000 };
+  const consumed = restarted.consume(final);
+  assert.ok(consumed);
+  assert.equal(restarted.consume(final), null);
+  const prompt = buildComputeTaskReceiptPrompt(consumed!);
+  assert.match(prompt, /资源回收完成回执/);
+  assert.match(prompt, /不重复完整结果/);
+  restarted.complete('hpc_stage', final.receipt_id);
+  assert.equal(restarted.pendingCount, 0);
+  assert.equal(open().pendingCount, 0);
+  // 迟到/重复的 settled 或 final 都不会复活登记。
+  assert.equal(restarted.consume({ ...settled, receipt_id: 'ctr_stage_late' }), null);
+  assert.equal(restarted.consume(final), null);
+});
+
+test('Slurm 两阶段回执：final 先到、并发认领和乱序完成都能收敛', () => {
+  const router = new ComputeTaskReceiptRouter();
+  router.track({ quoteId: 'hpc_concurrent' });
+  const settled = router.consume({ receipt_id: 's1', quote_id: 'hpc_concurrent', event: 'settled', status: 'completed' });
+  const final = router.consume({ receipt_id: 'f1', quote_id: 'hpc_concurrent', event: 'final', status: 'completed' });
+  assert.ok(settled);
+  assert.ok(final);
+  assert.equal(router.claimedTasks().length, 2);
+  router.complete('hpc_concurrent', 's1');
+  assert.equal(router.pendingCount, 1);
+  assert.equal(router.claimedTasks().length, 1);
+  router.complete('hpc_concurrent', 'f1');
+  assert.equal(router.pendingCount, 0);
+
+  router.track({ quoteId: 'hpc_final_first' });
+  assert.ok(router.consume({ receipt_id: 'f2', quote_id: 'hpc_final_first', event: 'final', status: 'failed', error: 'Slurm job failed' }));
+  assert.equal(router.consume({ receipt_id: 's2', quote_id: 'hpc_final_first', event: 'settled', status: 'failed' }), null);
+  const finalFirst = router.claimedTasks().find(item => item.task.quoteId === 'hpc_final_first')!;
+  assert.match(buildComputeTaskReceiptPrompt(finalFirst), /最终回收回执/);
+  router.complete('hpc_final_first', 'f2');
+  assert.equal(router.pendingCount, 0);
+});
+
+test('Slurm 未知 event 与缺少 receipt_id 的事件被拒绝，旧版无 event 回执仍一次终结', () => {
+  const router = new ComputeTaskReceiptRouter();
+  router.track({ quoteId: 'hpc_legacy_guard' });
+  assert.equal(router.consume({ receipt_id: 'bad', quote_id: 'hpc_legacy_guard', event: 'unknown' }), null);
+  assert.equal(router.consume({ quote_id: 'hpc_legacy_guard', event: 'settled' }), null);
+  assert.equal(router.pendingCount, 1);
+  const legacy = router.consume({ receipt_id: 'legacy', quote_id: 'hpc_legacy_guard', status: 'completed' });
+  assert.ok(legacy);
+  router.complete('hpc_legacy_guard');
+  assert.equal(router.pendingCount, 0);
+});
+
+test('Slurm settled 提示词说明节点后台回收，最终回执独立提示', () => {
+  const prompt = buildComputeTaskReceiptPrompt({
+    receipt: { receipt_id: 's', quote_id: 'hpc_prompt', event: 'settled', status: 'completed', charged_units: 500_000 },
+    task: { quoteId: 'hpc_prompt', toolName: 'catsco_compute', trackedAt: 0 },
+  });
+  assert.match(prompt, /节点仍由平台在后台回收/);
+  assert.match(prompt, /自动更新一次/);
+  const summary = buildComputeTaskReceiptSummary({
+    receipt: { receipt_id: 'f', quote_id: 'hpc_prompt', event: 'final', status: 'completed', charged_units: 500_000 },
+    task: { quoteId: 'hpc_prompt', toolName: 'catsco_compute', trackedAt: 0, slurm: { claims: [], acknowledgedIds: ['s'], settledSeenAt: 1, settledAcknowledgedAt: 2 } },
+  });
+  assert.match(summary, /资源回收完成/);
+  assert.match(summary, /此前已发送/);
+});
+
+test('Slurm 两阶段回执：final 早于 settled 确认时给完整结果，终态墓碑跨重启去重并在 TTL 后清理', () => {
+  const store = new MemoryPendingStore();
+  let now = 100;
+  const open = () => new ComputeTaskReceiptRouter(1_000, 4_096, () => now, () => store);
+  const router = open();
+  router.track({ quoteId: 'hpc_race', conversationSessionKey: 'session:race', conversationTopic: 'p2p_1_2', actorUserId: '1' });
+  const settled = { receipt_id: 's_race', quote_id: 'hpc_race', event: 'settled', status: 'completed', charged_units: 1_000_000 };
+  const final = { receipt_id: 'f_race', quote_id: 'hpc_race', event: 'final', status: 'completed', charged_units: 1_000_000, progress: { output: 'done' } };
+  assert.ok(router.consume(settled));
+  assert.ok(router.consume(final));
+  const claims = router.claimedTasks();
+  const finalConsumed = claims.find(item => item.receipt.receipt_id === 'f_race')!;
+  // settled 还没确认，final 先到不能谎称“此前已发送”；必须带完整最终结果。
+  assert.match(buildComputeTaskReceiptPrompt(finalConsumed), /这是最终回收回执/);
+  assert.match(buildComputeTaskReceiptPrompt(finalConsumed), /最终结果（若有）/);
+  assert.match(buildComputeTaskReceiptSummary(finalConsumed), /实际扣费 1\.00 积分/);
+  assert.doesNotMatch(buildComputeTaskReceiptSummary(finalConsumed), /此前已发送/);
+  // final 确认先完成：清掉未完成 settled 认领，保留带 TTL 的墓碑。
+  router.complete('hpc_race', 'f_race');
+  assert.equal(router.pendingCount, 0);
+  assert.equal(router.claimedTasks().length, 0);
+  assert.equal(store.entries.get('hpc_race')?.slurm?.finalAcknowledgedAt, 100);
+  router.complete('hpc_race', 's_race');
+  // 重启后墓碑仍在：迟到 track 不会重开，重复 final/settled 被拒。
+  const restarted = open();
+  assert.equal(restarted.pendingCount, 0);
+  now = 150;
+  restarted.track({ quoteId: 'hpc_race', conversationTopic: 'p2p_9_9' });
+  assert.equal(store.entries.get('hpc_race')?.conversationTopic, 'p2p_9_9');
+  assert.equal(store.entries.get('hpc_race')?.slurm?.finalAcknowledgedAt, 100);
+  assert.equal(restarted.consume(final), null);
+  assert.equal(restarted.consume({ ...settled, receipt_id: 's_late' }), null);
+  // TTL 从 finalAcknowledgedAt 起算，不被迟到 track 无限续命。
+  now = 1_100;
+  assert.equal(open().pendingCount, 0);
+  assert.equal(store.entries.has('hpc_race'), false);
+});
+
+test('Slurm 等待 final 按最近活动过期，损坏的 slurm 落盘登记不拖垮加载', () => {
+  const store = new MemoryPendingStore();
+  let now = 0;
+  const open = () => new ComputeTaskReceiptRouter(100, 8, () => now, () => store);
+  const router = open();
+  router.track({ quoteId: 'hpc_wait_ttl' });
+  now = 80;
+  assert.ok(router.consume({ receipt_id: 's_ttl', quote_id: 'hpc_wait_ttl', event: 'settled', status: 'completed' }));
+  router.complete('hpc_wait_ttl', 's_ttl');
+  // trackedAt 已过 100，但 settled 活动在 80，等待 final 不应被提前删掉。
+  now = 150;
+  assert.equal(open().pendingCount, 1);
+  now = 181;
+  assert.equal(open().pendingCount, 0);
+  assert.equal(store.entries.has('hpc_wait_ttl'), false);
+
+  store.entries.set('hpc_corrupt', {
+    quoteId: 'hpc_corrupt', toolName: 'catsco_compute', trackedAt: now,
+    slurm: { claims: 'bad', acknowledgedIds: [] },
+  } as any);
+  store.entries.set('hpc_good', { quoteId: 'hpc_good', toolName: 'catsco_compute', trackedAt: now });
+  const restored = open();
+  assert.equal(restored.pendingCount, 1);
+  assert.equal(restored.consume({ receipt_id: 'g1', quote_id: 'hpc_good', status: 'completed' })?.task.quoteId, 'hpc_good');
+});

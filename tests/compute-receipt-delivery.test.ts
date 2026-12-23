@@ -161,6 +161,90 @@ test('回执回合正常跑完：由模型回复用户，登记随之删除', as
   assert.equal(computeTaskReceiptRouter.pendingCount, 0);
 });
 
+test('两阶段回执：settled 只说作业结果并保留登记，final 回收完成再唤醒并删除', async (t) => {
+  const { bot, replies } = harness(t);
+  const quoteId = 'hpc_two_stage_1';
+  trackQuote(quoteId);
+
+  await (bot as any).handleComputeTaskReceipt({
+    receipt_id: 'ctr_two_stage_1',
+    quote_id: quoteId,
+    event: 'settled',
+    status: 'completed',
+    charged_units: 1_000_000,
+    progress: { phase: 'slurm_done', slurm_job_id: '67' },
+  });
+  assert.deepEqual(replies, ['模型已经总结完毕']);
+  assert.equal(computeTaskReceiptRouter.pendingCount, 1);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
+
+  await (bot as any).handleComputeTaskReceipt({
+    receipt_id: 'ctr_two_stage_1_final',
+    quote_id: quoteId,
+    event: 'final',
+    status: 'completed',
+    charged_units: 1_000_000,
+    progress: { phase: 'released', slurm_job_id: '67' },
+  });
+  assert.equal(replies.length, 2);
+  assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+  assert.equal(computeTaskReceiptRouter.claimedTasks().length, 0);
+});
+
+test('暂停态两阶段回执：settled 保留登记等 final，final 只补回收完成不重复扣费', async (t) => {
+  const { bot, replies } = harness(t, { paused: true });
+  const quoteId = 'hpc_paused_two_stage';
+  trackQuote(quoteId);
+
+  await (bot as any).handleComputeTaskReceipt({
+    receipt_id: 'ctr_paused_2',
+    quote_id: quoteId,
+    event: 'settled',
+    status: 'completed',
+    charged_units: 2_000_000,
+  });
+  assert.equal(replies.length, 1);
+  assert.match(replies[0], /节点后台回收中/);
+  assert.match(replies[0], /实际扣费 2\.00 积分/);
+  assert.equal(computeTaskReceiptRouter.pendingCount, 1);
+  assert.equal(bot.messageQueue.size, 0);
+
+  await (bot as any).handleComputeTaskReceipt({
+    receipt_id: 'ctr_paused_2_final',
+    quote_id: quoteId,
+    event: 'final',
+    status: 'completed',
+    charged_units: 2_000_000,
+  });
+  assert.equal(replies.length, 2);
+  assert.match(replies[1], /资源回收完成/);
+  assert.match(replies[1], /此前已发送/);
+  assert.doesNotMatch(replies[1], /实际扣费/);
+  assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+});
+
+test('算力回执缺少原会话路由：丢弃登记，不留下等待 final 的死项', async (t) => {
+  const { bot, replies } = harness(t);
+  const quoteId = 'hpc_missing_route';
+  computeTaskReceiptRouter.track({ quoteId });
+
+  await (bot as any).handleComputeTaskReceipt({
+    receipt_id: 'ctr_missing_route',
+    quote_id: quoteId,
+    event: 'settled',
+    status: 'completed',
+    charged_units: 1_000_000,
+  });
+  assert.deepEqual(replies, []);
+  assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+  assert.equal(computeTaskReceiptRouter.consume({
+    receipt_id: 'ctr_missing_route_final',
+    quote_id: quoteId,
+    event: 'final',
+    status: 'completed',
+  }), null);
+});
+
 test('认领之后进程死掉：新进程能列出待补说的回执', async () => {
   const quoteId = 'hpc_crash_1';
   trackQuote(quoteId);
