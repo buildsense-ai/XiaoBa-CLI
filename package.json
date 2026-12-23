@@ -1,6 +1,6 @@
 {
   "name": "xiaoba-cli",
-  "version": "1.7.10",
+  "version": "1.8.0",
   "description": "CatsCo - local agent runtime and dashboard",
   "main": "electron/main.js",
   "bin": {
