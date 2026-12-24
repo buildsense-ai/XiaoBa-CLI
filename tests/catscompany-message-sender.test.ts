@@ -268,7 +268,7 @@ describe('CatsCompany MessageSender sent-seq bookkeeping', () => {
     // bot 明明发了文件，调用方什么都收不到，而且两边都看不出发生过什么。
     const sent: any[] = [];
     const sender = new MessageSender({
-      uploadFile: async () => ({ url: '/uploads/images/a.png', name: 'a.png', size: 3 }),
+      uploadFile: async () => ({ url: '/uploads/images/a.png', name: 'a.png', size: 3, sha256: 'b'.repeat(64) }),
       sendStructuredMessage: async (payload: any) => {
         sent.push(payload);
         return 1;
@@ -282,6 +282,7 @@ describe('CatsCompany MessageSender sent-seq bookkeeping', () => {
     assert.equal(sent.length, 1);
     assert.equal(sent[0].type, 'image');
     assert.equal(sent[0].reply_to, 4321);
+    assert.equal(sent[0].content.payload.sha256, 'b'.repeat(64));
   });
 
   test('不带 replyTo 时不出现 reply_to（真人聊天里发文件不该变成引用回复）', async () => {
@@ -299,6 +300,7 @@ describe('CatsCompany MessageSender sent-seq bookkeeping', () => {
     await sender.sendFile('grp_42', filePath, 'a.txt');
 
     assert.equal('reply_to' in sent[0], false);
+    assert.equal('sha256' in sent[0].content.payload, false);
   });
 
   test('does not report transient kinds that never reach history', async () => {

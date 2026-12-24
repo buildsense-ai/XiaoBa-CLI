@@ -1405,6 +1405,7 @@ export class CatsClient extends EventEmitter {
         url: upload.url,
         name: upload.name,
         size: upload.size,
+        ...(upload.sha256 ? { sha256: upload.sha256 } : {}),
       },
     };
     return this.sendStructuredMessage({ topic_id: topic, type: 'image', content });
@@ -1417,6 +1418,7 @@ export class CatsClient extends EventEmitter {
         url: upload.url,
         name: upload.name,
         size: upload.size,
+        ...(upload.sha256 ? { sha256: upload.sha256 } : {}),
       },
     };
     return this.sendStructuredMessage({ topic_id: topic, type: 'file', content });

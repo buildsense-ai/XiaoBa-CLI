@@ -57,7 +57,7 @@ test('large file uploads stop on an early success, bad progress, changed session
     apiKey: 'synthetic', connectorToken: 'connector' });
   const id = 'ad'.repeat(16);
   const ack = (next: number, upload_id = id) => Response.json({ upload_id, next_offset_bytes: next }, { status: 202 });
-  const result = { name, size: part + 1, type: 'file', url: '/uploads/files/test.csv' };
+  const result = { name, size: part + 1, type: 'file', url: '/uploads/files/test.csv', sha256: 'a'.repeat(64) };
   const cases = [
     { replies: [Response.json(result)] },
     { replies: [ack(part - 1)] },
@@ -92,7 +92,7 @@ test('large file uploads stop on an early success, bad progress, changed session
     requests = 0;
     size = scenario.size ?? result.size;
     fs.truncateSync(file, size);
-    if (scenario.success) assert.deepEqual(await bot.uploadFile(file), { url: result.url, name, size });
+    if (scenario.success) assert.deepEqual(await bot.uploadFile(file), { url: result.url, name, size, sha256: result.sha256 });
     else await assert.rejects(bot.uploadFile(file), /进度不匹配|未确认完整文件|上传结果无效/);
     assert.equal(requests, scenario.replies.length);
   }
@@ -265,4 +265,18 @@ test('direct upload fails closed and aborts only validated sessions without leak
       ]));
     });
   }
+});
+
+test('local upload returns only a valid server sha256 and rejects a malformed digest', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cats-upload-sha-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'result.txt');
+  fs.writeFileSync(file, 'abc');
+  const sha = 'a'.repeat(64);
+  const bot = new CatsClient({ serverUrl: 'wss://platform.example', httpBaseUrl: 'https://platform.example', apiKey: 'synthetic' });
+  t.mock.method(Logger, 'info', () => {});
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ url: '/uploads/files/result.txt', name: 'result.txt', size: 3, sha256: sha }));
+  assert.deepEqual(await bot.uploadFile(file), { url: '/uploads/files/result.txt', name: 'result.txt', size: 3, sha256: sha });
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ url: '/uploads/files/result.txt', name: 'result.txt', size: 3, sha256: 'bad' }));
+  await assert.rejects(bot.uploadFile(file), /上传结果无效/);
 });
