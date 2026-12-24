@@ -16,6 +16,7 @@ export interface UploadResult {
   url: string;
   name: string;
   size: number;
+  sha256?: string;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -36,6 +37,10 @@ function limitLogText(value: string, maxLength = 500): string {
 
 function multipartSafeFilename(filename: string): string {
   return filename.replace(/[\r\n"]/g, '_');
+}
+
+function uploadSHA256(value: unknown): string | undefined {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
 }
 
 // Bound stalls (including waiting for the response), not time spent making progress.
@@ -185,8 +190,15 @@ export async function uploadCatsLocalFile(options: {
         if (res.status !== 200 || typeof result?.url !== 'string' || !result.url.trim()) {
           throw new Error('附件上传结果无效');
         }
+        const sha256 = uploadSHA256(result.sha256);
+        if (result.sha256 !== undefined && !sha256) throw new Error('附件上传结果无效');
         Logger.info(`[CatsCompany] 上传成功: ${result.name || filename}, size=${result.size || stat.size} bytes`);
-        return { url: result.url, name: result.name || filename, size: result.size || stat.size };
+        return {
+          url: result.url,
+          name: result.name || filename,
+          size: result.size || stat.size,
+          ...(sha256 ? { sha256 } : {}),
+        };
       } finally {
         body.destroy();
       }

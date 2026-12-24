@@ -493,7 +493,7 @@ export class MessageSender {
     filePath: string,
     fileName: string,
     options?: { replyTo?: number },
-  ): Promise<{ url?: string; relativeUrl?: string; name?: string; size?: number }> {
+  ): Promise<{ url?: string; relativeUrl?: string; name?: string; size?: number; sha256?: string }> {
     try {
       if (!fs.existsSync(filePath)) {
         Logger.error(`文件不存在: ${filePath}`);
@@ -523,6 +523,7 @@ export class MessageSender {
           url: uploadResult.url,
           name: uploadResult.name,
           size: uploadResult.size,
+          ...(uploadResult.sha256 ? { sha256: uploadResult.sha256 } : {}),
         },
       }, undefined, options?.replyTo ? { replyTo: options.replyTo } : undefined);
 
@@ -542,6 +543,7 @@ export class MessageSender {
         ...(rawUrl ? { relativeUrl: rawUrl } : {}),
         name: uploadResult.name || fileName,
         size: typeof uploadResult.size === 'number' && Number.isFinite(uploadResult.size) ? uploadResult.size : fileSize,
+        ...(uploadResult.sha256 ? { sha256: uploadResult.sha256 } : {}),
       };
     } catch (err: any) {
       Logger.error(`文件发送失败 (${fileName}): ${err.message}`);
