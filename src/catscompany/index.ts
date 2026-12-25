@@ -5575,19 +5575,22 @@ export class CatsCompanyBot {
           return;
         }
         const turnRuntimeFeedback: RuntimeFeedbackInput[] = [...(msg.runtimeFeedback ?? [])];
+        task = this.beginConversationTask(
+          sessionKey,
+          msg.topic,
+          msg.artifactTaskRef,
+          msg.deviceContext,
+        );
+        if (!task) return;
+        // Attribution for run-scoped controls; a queued tool dispatch keeps the
+        // dispatch marker so it can never receive a human follow-up.
+        task.originatingSenderId = normalizeCatsUid(msg.senderId);
+        task.dispatchedAsTool = msg.dispatchedAsTool === true;
+        // Internal observation turns have their own replay paths (receipts /
+        // subagent delivery); shutdown must not turn them into interrupted user turns.
+        if (msg.source !== 'user') task.skipInterruptedTurnRecovery = true;
+        Logger.info(`[${sessionKey}] 队列任务已启动: run=${task.runID}, source=${msg.source || 'user'}, queueWaitMs=${Date.now() - msg.receivedAt}`);
         if (msg.source === 'user') {
-          task = this.beginConversationTask(
-            sessionKey,
-            msg.topic,
-            msg.artifactTaskRef,
-            msg.deviceContext,
-          );
-          if (!task) return;
-          // Attribution for run-scoped controls; a queued tool dispatch keeps the
-          // dispatch marker so it can never receive a human follow-up.
-          task.originatingSenderId = normalizeCatsUid(msg.senderId);
-          task.dispatchedAsTool = msg.dispatchedAsTool === true;
-          Logger.info(`[${sessionKey}] 队列任务已启动: run=${task.runID}, queueWaitMs=${Date.now() - msg.receivedAt}`);
           this.recordSessionWatchDeviceContext(sessionKey, msg.topic, {
             executionScope: msg.executionScope,
             deviceGrants: msg.deviceGrants,
@@ -5709,7 +5712,7 @@ export class CatsCompanyBot {
           this.finishConversationTask(sessionKey, task, {
             state: 'cancelled',
             summary: '任务已停止',
-          });
+          }, { preserveInterruptedTurn: msg.source !== 'user' });
           if (msg.computeReceiptId) this.finishReceiptTurn(msg);
         } else if (this.shuttingDown) {
           // Shutdown fence: destroy() may have timed out its quiesce wait and
@@ -5733,6 +5736,10 @@ export class CatsCompanyBot {
             } else {
               Logger.warning(`[${sessionKey}] 回执缺少摘要兜底文本，放弃本次唤醒: source=${msg.source}`);
             }
+            this.finishConversationTask(sessionKey, task, {
+              state: 'completed',
+              summary: '任务已完成',
+            }, { preserveInterruptedTurn: true });
             this.finishReceiptTurn(msg);
           } else {
             const pending = this.messageQueue.get(sessionKey) ?? [];
@@ -5768,7 +5775,7 @@ export class CatsCompanyBot {
               await this.sendReceiptSummary(msg.topic, msg.fallbackSummary, `source=${msg.source}`);
             }
           }
-          this.finishConversationTask(sessionKey, task, this.taskStatusForResult(result, replyDelivered));
+          this.finishConversationTask(sessionKey, task, this.taskStatusForResult(result, replyDelivered), { preserveInterruptedTurn: msg.source !== 'user' });
           // 回合真的跑完了（哪怕 session 静默丢弃、回复失败），登记可以删了。
           this.finishReceiptTurn(msg);
           if (msg.source === 'subagent_feedback') {
@@ -5784,7 +5791,7 @@ export class CatsCompanyBot {
         this.finishConversationTask(sessionKey, task, {
           state: 'cancelled',
           summary: '任务已停止',
-        });
+        }, { preserveInterruptedTurn: msg.source !== 'user' });
         this.finishReceiptTurn(msg);
       } else if (this.shuttingDown) {
         // Shutdown fence: destroy() 已开始时不再重试或发送错误提示，避免越过
@@ -5801,7 +5808,7 @@ export class CatsCompanyBot {
             state: 'failed',
             summary: '任务执行失败',
             error: '任务执行失败',
-          });
+          }, { preserveInterruptedTurn: msg.source !== 'user' });
           Logger.error(`[${sessionKey}] 队列消息连续执行失败，停止重试: ${err?.message || err}`);
         // 连续失败已放弃：删掉磁盘登记，避免下次启动重放同一条失败回执。
         this.finishReceiptTurn(msg);

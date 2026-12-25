@@ -24,6 +24,8 @@ interface Harness {
   bot: any;
   replies: string[];
   feedback: Array<{ source: string; message: string }>;
+  statuses: any[];
+  cleared: string[];
   queue: () => any[];
 }
 
@@ -36,6 +38,8 @@ function harness(
   options: { paused?: boolean; observation?: any } = {},
 ): Harness {
   const replies: string[] = [];
+  const statuses: any[] = [];
+  const cleared: string[] = [];
   const feedback: Array<{ source: string; message: string }> = [];
   const bot = Object.create(CatsCompanyBot.prototype) as any;
   const session = {
@@ -60,8 +64,9 @@ function harness(
   };
   bot.sender = {
     reply: async (_topic: string, text: string) => { replies.push(text); },
-    sendTaskStatus: async () => undefined,
+    sendTaskStatus: async (_topic: string, status: any) => { statuses.push(status); },
   };
+  bot.clearInterruptedTurn = (key: string) => { cleared.push(key); };
   bot.messageQueue = new Map();
   bot.sessionExecutionReservations = new Set();
   bot.sessionClearGenerations = new Map();
@@ -79,7 +84,7 @@ function harness(
     // 别让 100ms 重试定时器在测试收尾后继续跑。
     bot.shuttingDown = true;
   });
-  return { bot, replies, feedback, queue: () => bot.messageQueue.get(SESSION_KEY) ?? [] };
+  return { bot, replies, feedback, statuses, cleared, queue: () => bot.messageQueue.get(SESSION_KEY) ?? [] };
 }
 
 function trackQuote(quoteId: string): void {
@@ -90,6 +95,10 @@ function trackQuote(quoteId: string): void {
     conversationTopic: TOPIC,
     actorUserId: '38',
   });
+}
+
+async function flushTaskStatuses(bot: any): Promise<void> {
+  await Promise.allSettled(Array.from(bot.taskStatusTasks?.values?.() || []));
 }
 
 test('暂停态收到算力回执：直接给用户摘要、写运行时反馈、不起回合', async (t) => {
@@ -122,7 +131,7 @@ test('暂停态收到算力回执：直接给用户摘要、写运行时反馈�
 });
 
 test('回执回合遇到竞态忙碌：改投摘要而不是重新排队', async (t) => {
-  const { bot, replies, queue } = harness(t, {
+  const { bot, replies, queue, statuses } = harness(t, {
     observation: { text: BUSY_MESSAGE, visibleToUser: true },
   });
   const quoteId = 'hpc_busy_1';
@@ -134,6 +143,8 @@ test('回执回合遇到竞态忙碌：改投摘要而不是重新排队', async
     status: 'completed',
     charged_units: 2_000_000,
   });
+  await flushTaskStatuses(bot);
+
 
   assert.equal(replies.length, 1);
   assert.match(replies[0], /已完成（completed）/);
@@ -142,10 +153,13 @@ test('回执回合遇到竞态忙碌：改投摘要而不是重新排队', async
   assert.doesNotMatch(replies[0], /暂停/);
   assert.equal(queue().length, 0, '回执不该留在队列里等重试');
   assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+  assert.deepEqual(statuses.map(status => status.state), ['running', 'completed'],
+    'a busy receipt still owns a run and publishes its terminal');
+  assert.equal(statuses[0].run_id, statuses[1].run_id);
 });
 
-test('回执回合正常跑完：由模型回复用户，登记随之删除', async (t) => {
-  const { bot, replies, queue } = harness(t);
+test('回执回合正常跑完：发布自有 running → completed，且不清除用户中断标记', async (t) => {
+  const { bot, replies, queue, statuses, cleared } = harness(t);
   const quoteId = 'hpc_ok_1';
   trackQuote(quoteId);
 
@@ -155,10 +169,16 @@ test('回执回合正常跑完：由模型回复用户，登记随之删除', as
     status: 'completed',
     charged_units: 1_000_000,
   });
+  await flushTaskStatuses(bot);
 
   assert.deepEqual(replies, ['模型已经总结完毕']);
   assert.equal(queue().length, 0);
   assert.equal(computeTaskReceiptRouter.pendingCount, 0);
+  assert.deepEqual(statuses.map(status => status.state), ['running', 'completed']);
+  assert.equal(statuses[0].run_id, statuses[1].run_id);
+  assert.match(statuses[0].run_id, /^xiaoba-/);
+  assert.deepEqual(cleared, [], 'receipt turns must not clear an unrelated user interrupted marker');
+  assert.equal(bot.activeConversationTasks.size, 0);
 });
 
 test('两阶段回执：settled 只说作业结果并保留登记，final 回收完成再唤醒并删除', async (t) => {
