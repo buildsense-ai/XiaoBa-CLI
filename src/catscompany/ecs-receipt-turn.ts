@@ -12,6 +12,7 @@ import { catsUploadRejection, CHAT_ATTACHMENT_MAX, DELIVERY_MAX, downloadMessage
 interface EcsReceiptTurn {
   quoteId: string;
   jobId?: string;
+  jobIds: Set<string>;
   machineIndex?: number;
   sessionKey: string;
   topic: string;
@@ -23,8 +24,8 @@ interface EcsReceiptTurn {
 
 // Bind the dispatcher's original route, never an identifier parsed from log text.
 const turns = new AsyncLocalStorage<EcsReceiptTurn>();
-export async function withEcsReceipt<T>(binding: Omit<EcsReceiptTurn, 'active'>, run: () => Promise<T>): Promise<T> {
-  const turn = { ...binding, active: true };
+export async function withEcsReceipt<T>(binding: Omit<EcsReceiptTurn, 'active' | 'jobIds'>, run: () => Promise<T>): Promise<T> {
+  const turn = { ...binding, jobIds: new Set(binding.jobId ? [binding.jobId] : []), active: true };
   try { return await turns.run(turn, run); } finally { turn.active = false; }
 }
 
@@ -76,6 +77,8 @@ export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>,
     return args.quote_id === undefined || args.quote_id === turn.quoteId;
   }
   if (args.quote_id !== turn.quoteId) return false;
+  if (args.action === 'exec' && args.background === true && typeof args.job_id === 'string'
+    && /^[a-zA-Z0-9_-]{1,48}$/.test(args.job_id)) turn.jobIds.add(args.job_id);
   if (args.action === 'software_fetch') {
     return turn.machineIndex !== undefined && turn.canFetchSoftware?.() === true;
   }
@@ -83,7 +86,7 @@ export function checkEcsReceiptCall(tool: string, args: Record<string, unknown>,
   switch (args.action) {
     case 'status': case 'exec': case 'put_file': case 'get_file': case 'release': case 'bill_evidence': return true;
     case 'exec_logs': case 'exec_status': case 'collect': case 'list_artifacts': case 'get_artifact':
-      return !turn.jobId || args.job_id === turn.jobId;
+      return !turn.jobId || (typeof args.job_id === 'string' && turn.jobIds.has(args.job_id));
     default: return false;
   }
 }
