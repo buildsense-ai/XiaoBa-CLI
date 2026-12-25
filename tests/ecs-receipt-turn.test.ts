@@ -32,6 +32,29 @@ test('ECS receipt scope expires for detached calls and cannot cross sessions, to
   assert.equal(checkEcsReceiptCall('catsco_compute', { mode: 'slurm', action: 'confirm' }), true);
 });
 
+test('ECS receipt turn can follow up jobs it launched without gaining unrelated job access', async () => {
+  const allowed = (overrides = {}) => checkEcsReceiptCall('catsco_compute', {
+    mode: 'ecs', action: 'exec_status', quote_id: 'q', job_id: 'other', ...overrides,
+  }, 's', 't');
+  let detached!: Promise<boolean>;
+  await withEcsReceipt(binding, async () => {
+    assert.equal(allowed(), false);
+    assert.equal(allowed({ action: 'exec', job_id: 'deliver01', background: true, command: 'true' }), true);
+    for (const action of ['exec_status', 'exec_logs', 'list_artifacts', 'get_artifact']) {
+      assert.equal(allowed({ action, job_id: 'deliver01', artifact_id: 'f' }), true);
+    }
+    assert.equal(allowed({ action: 'collect', job_id: 'deliver01', result_dirs: ['/out'] }), true);
+    assert.equal(allowed({ action: 'get_artifact', job_id: 'deliver01', artifact_id: 'f', deliver_to_chat: true }), false);
+    assert.equal(allowed({ action: 'exec_status', job_id: 'other' }), false);
+    assert.equal(allowed({ action: 'exec', job_id: 'deliver02', background: false, command: 'true' }), true);
+    assert.equal(allowed({ action: 'exec_status', job_id: 'deliver02' }), false);
+    assert.equal(allowed({ action: 'exec', job_id: 'deliver03', background: true, command: 'true', machine_index: 1 }), false);
+    assert.equal(allowed({ action: 'exec_status', job_id: 'deliver03' }), false);
+    detached = new Promise(resolve => setImmediate(() => resolve(allowed({ job_id: 'deliver01' }))));
+  });
+  assert.equal(await detached, false);
+});
+
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
 async function deliver(bytes: Buffer, options: {
