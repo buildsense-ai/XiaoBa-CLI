@@ -72,6 +72,12 @@ exit 0
 set -Eeuo pipefail
 echo "journalctl $*" >> "${log}"
 printf '%s\\n' "\${FAKE_JOURNAL:-已连接, uid=100, model=x}"
+if (( \${FAKE_JOURNAL_REPEAT:-0} > 0 )); then
+  sleep 0.1
+fi
+for ((i = 1; i <= \${FAKE_JOURNAL_REPEAT:-0}; i++)); do
+  printf '[info] trailing startup log %d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' "$i"
+done
 exit 0
 `;
   fs.writeFileSync(path.join(bin, "systemctl"), systemctl, { mode: 0o755 });
@@ -289,6 +295,24 @@ test("rolls back when heartbeat verification fails", { skip: !hasBash || isWindo
     assert.match(log, /journalctl -u catsco-agent\.service --since @/);
     // current must not point at the broken release
     assert.throws(() => fs.readlinkSync(path.join(root, "current")));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("keeps heartbeat success when journalctl has more lines after the match", { skip: !hasBash || isWindows }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uwa-hb-tail-"));
+  try {
+    const { root } = makeWorkerRoot(dir);
+    const fake = makeFakeBins(dir);
+    const art = makeArtifact(dir, { version: "1.4.9", commit: "f".repeat(40) });
+    const res = runScript(
+      ["--artifact", art.artifact, "--sha256", art.sha256, "--version", "1.4.9", "--commit", "f".repeat(40)],
+      { ...baseEnv(root, fake), FAKE_JOURNAL_REPEAT: "5000" },
+    );
+    assert.strictEqual(res.status, 0, `stderr=${res.stderr}`);
+    assert.match(res.stdout, /updated: 1\.4\.9-ffffffff/);
+    assert.strictEqual(fs.realpathSync(path.join(root, "current")), fs.realpathSync(path.join(root, "releases", "1.4.9-ffffffff")));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

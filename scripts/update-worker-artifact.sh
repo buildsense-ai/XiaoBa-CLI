@@ -231,7 +231,7 @@ if [[ "$(systemctl is-active "$SERVICE" 2>/dev/null || true)" != "active" ]]; th
   die "service not active after update; rolled back"
 fi
 if ! journalctl -u "$SERVICE" --since "$SINCE" -n 100 --no-pager -o cat 2>/dev/null \
-   | grep -Eq '已连接|握手成功|uid='; then
+   | grep -E '已连接|握手成功|uid=' >/dev/null; then
   rollback_to "$OLD_TARGET" || true
   die "heartbeat not detected after update; rolled back"
 fi
