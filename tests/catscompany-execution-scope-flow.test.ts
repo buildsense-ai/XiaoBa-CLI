@@ -320,6 +320,36 @@ describe('CatsCompany execution scope flow', () => {
     assert.equal(harness.handledTurns.length, 1);
   });
 
+  test('Tide follows a personal task delivery through the queue, without sticking to the session', async () => {
+    for (const busy of [false, true]) {
+      const { bot, session, handledTurns } = createHarness({ busy });
+      const topic = 'grp_80';
+      const key = expectedCatsCoHistorySessionKey('usr7', topic);
+      const identity = canonicalMetadata('usr7', topic).catsco_identity;
+      const live = { ...identity, actor: { ...identity.actor, account_type: 'human' }, conversation_style: 'tide-v1' };
+      const input = { topic, senderId: 'usr7', text: '今天', content: '今天', isGroup: true, memberCount: 2, seq: 12 };
+      await bot.onMessage({ ...input, metadata: { catsco_identity: live } });
+      if (busy) {
+        session.setBusy(false);
+        await bot.drainMessageQueue(key);
+      }
+      assert.equal(handledTurns[0]?.options.channel.conversationStyle, 'tide-v1');
+      await bot.onMessage({ ...input, seq: 13, text: '明天', content: '明天',
+        metadata: { catsco_identity: identity, conversation_style: 'tide-v1' } });
+      assert.equal(handledTurns.length, 2);
+      assert.equal(handledTurns[1].options.channel.conversationStyle, undefined);
+      for (const metadata of [
+        { catsco_identity: { ...live, permissions: { ...identity.permissions, replay: true } } },
+        { catsco_identity: { ...live, permissions: { source: 'unknown' } } },
+        { catsco_identity: { ...live, agent: { agent_id: 'usr44' } } },
+        { catsco_identity: { ...live, actor: { user_id: 'usr8', account_type: 'human' } } },
+        { catsco_identity: live, catsco_bot_call: true },
+      ]) {
+        assert.equal(createCatsCoMessageEnvelope({ ...input, metadata, botUid: 'usr43' }).conversationStyle, undefined);
+      }
+    }
+  });
+
   test('retains pending web task input when its context cursor cannot be saved', async () => {
     const harness = createHarness({busy: true});
     const topic = 'grp_80';
