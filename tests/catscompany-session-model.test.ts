@@ -346,6 +346,53 @@ describe('CatsCo conversation session model', () => {
     }
   });
 
+  test('loadConversationModelSelection accepts the handshake usr-prefixed bot uid', async () => {
+    const bot = Object.create(CatsCompanyBot.prototype) as any;
+    bot.botUid = 'usr1614';
+    bot.modelApiKey = 'sk-test';
+    bot.modelServerUrl = 'wss://cats.example/ws';
+    bot.bot = { getHttpBaseUrl: () => 'https://cats.example' };
+    const originalFetch = globalThis.fetch;
+    let requestedUrl = '';
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      requestedUrl = String(input);
+      return fakeResponse(200, {
+        uid: '1614',
+        topic_id: 'grp_9401',
+        configured: true,
+        source: 'conversation',
+        session_model_switching_enabled: true,
+        conversation_override: true,
+        conversation_revision: 1,
+        desired: {
+          kind: 'catalog',
+          model_id: 'gpt-6.2-sol',
+          reasoning_effort: 'medium',
+          revision: 1,
+          context_window_tokens: 256_000,
+          runtime: {
+            catalogModelId: 'gpt-6.2-sol',
+            model: 'gpt-6.2-sol',
+            provider: 'openai',
+            contextWindowTokens: 256_000,
+            openaiApiMode: 'responses',
+            toolCalling: true,
+            streaming: true,
+          },
+        },
+      });
+    }) as typeof fetch;
+    try {
+      const selection = await bot.loadConversationModelSelection('grp_9401');
+      assert.match(requestedUrl, /\/api\/bot\/conversation-model\?topic_id=grp_9401$/);
+      assert.equal(selection?.conversationOverride, true);
+      assert.equal(selection?.selection?.modelId, 'gpt-6.2-sol');
+      assert.equal(selection?.selection?.contextWindowTokens, 256_000);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
   test('prepareSessionForTurn applies conversation override and falls back to bot services on inherit', async () => {
     const key = 'session:v2:catscompany:p2p:p2p_7_43#bot:session-2';
     const base = fakeServices('deepseek-flash');
