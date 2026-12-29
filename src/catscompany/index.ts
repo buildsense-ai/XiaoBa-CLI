@@ -2843,7 +2843,7 @@ export class CatsCompanyBot {
     // download / hydration): if destroy() started meanwhile, drop this turn and
     // never enter the model path (review 2026-08-05).
     if (this.shuttingDown) return;
-    if (!session.isBusy() && !this.sessionExecutionReservations?.has(key)) {
+    if (!session.isBusy?.() && !this.sessionExecutionReservations?.has(key)) {
       const syncedSession = await this.prepareSessionForTurn(
         sessionRoute && sessionRoute.sessionKey === key ? sessionRoute : key,
         conversationTopicId,
@@ -4164,7 +4164,7 @@ export class CatsCompanyBot {
     }
 
     let session = this.sessionManager.getOrCreate(sessionKey);
-    if (!session.isBusy()) {
+    if (!session.isBusy?.()) {
       const synced = await this.prepareSessionForTurn(sessionKey, topic, session);
       if (synced) session = synced;
       if (
@@ -5644,7 +5644,7 @@ export class CatsCompanyBot {
       }
       msg.userMessage = prompt;
     }
-    if (!session.isBusy() && !this.sessionExecutionReservations?.has(sessionKey)) {
+    if (!session.isBusy?.() && !this.sessionExecutionReservations?.has(sessionKey)) {
       const syncedSession = await this.prepareSessionForTurn(
         sessionKey,
         msg.conversationTopicId || msg.topic,
@@ -7512,7 +7512,9 @@ export class CatsCompanyBot {
         }
       }
 
-      const existingSession = this.sessionManager.get(sessionKey) ?? undefined;
+      const existingSession = this.sessionManager.peek?.(sessionKey)
+        ?? this.sessionManager.get?.(sessionKey)
+        ?? undefined;
       const syncedSession = await this.prepareSessionForTurn(sessionKey, topic, existingSession);
       const session = syncedSession ?? this.sessionManager.getOrCreate(sessionKey);
       if (this.shuttingDown) {
