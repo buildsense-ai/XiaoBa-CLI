@@ -213,6 +213,7 @@ interface QueuedMessage {
   roster?: CatsGroupRosterMember[];
   /** 这条消息是平台派活来的（另一个 Agent 在等结果）；随队列入队，出队时注入本轮说明。 */
   dispatchedAsTool?: boolean;
+  conversationStyle?: ChannelCallbacks['conversationStyle'];
   localFileGrants?: ScopedLocalFileGrant[];
   /** Device metadata for the interrupted-turn marker if this queued work is running at shutdown. */
   deviceContext?: InterruptedTurnDeviceContext;
@@ -2067,6 +2068,7 @@ export class CatsCompanyBot {
   private buildChannel(
     topic: string,
     opts?: {
+      conversationStyle?: ChannelCallbacks['conversationStyle'];
       sessionKey?: string;
       senderId?: string;
       channelSource?: string;
@@ -2076,6 +2078,7 @@ export class CatsCompanyBot {
     const suppressStructuredProgress = shouldSuppressStructuredToolProgress(opts?.channelSource);
     const channel: ChannelCallbacks & { hasOutbound: boolean } = {
       chatId: topic,
+      conversationStyle: opts?.conversationStyle,
       get hasOutbound() { return _hasOutbound; },
       createFollowUp: () => {
         const replyTo = this.replyOptionsFor(opts?.sessionKey, { progress: true })?.replyTo;
@@ -2777,6 +2780,7 @@ export class CatsCompanyBot {
         targetRoutes: msg.targetRoutes,
         roster: msg.roster,
         dispatchedAsTool: msg.envelope?.dispatchedAsTool === true,
+        conversationStyle: msg.envelope?.conversationStyle,
         localFileGrants,
         deviceContext: sanitizeDeviceContext(msg.metadata, msg.executionScope),
         receivedAt: Date.now(),
@@ -2796,6 +2800,7 @@ export class CatsCompanyBot {
     // 构建通道回调，通过 context 传递给工具（替代 bind/unbind）
     const channel = this.buildChannel(msg.topic, {
       sessionKey: key,
+      conversationStyle: msg.envelope?.conversationStyle,
       senderId: msg.senderId,
       channelSource: msg.executionScope?.channelSource,
     });
@@ -5548,6 +5553,7 @@ export class CatsCompanyBot {
     this.registerSubAgentPlatformCallbacks(sessionKey, msg.topic, msg.senderId, msg.executionScope, clearGeneration, stopGeneration);
     const channel = this.buildChannel(msg.topic, {
       sessionKey,
+      conversationStyle: msg.source === 'user' ? msg.conversationStyle : undefined,
       senderId: msg.senderId,
       channelSource: msg.executionScope?.channelSource,
     });

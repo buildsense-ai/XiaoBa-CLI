@@ -496,6 +496,14 @@ export class ConversationRunner {
       };
     }
     this.removeLegacyArtifactObservations(messages);
+    // Per delivery, never part of the stored transcript or base persona.
+    const tide = this.toolExecutionContext?.surface === 'catscompany'
+      && this.toolExecutionContext.channel?.conversationStyle === 'tide-v1';
+    const chatStyle: Message | undefined = tide ? {
+      role: 'system',
+      content: `${TRANSIENT_RUNNER_HINT_PREFIX}\n${renderRequiredDefaultPromptFile('transient/tide-conversation.md', {})}`,
+      __cacheScope: 'dynamic',
+    } : undefined;
     const availableTools = this.toolExecutor.getToolDefinitions();
     const allTools = ecsReceiptSendFileBlock()
       ? availableTools.filter(tool => tool.name !== 'send_file')
@@ -608,6 +616,7 @@ export class ConversationRunner {
         : null;
       const providerTransientHints = [
         ...runtimeTransientHints,
+        ...(chatStyle ? [chatStyle] : []),
         ...(perTurnRunnerHint ? [perTurnRunnerHint] : []),
         ...nextTurnTransientHints,
         ...orchestrationHints,
@@ -952,7 +961,7 @@ export class ConversationRunner {
           Logger.warning(`[${this.sessionLabel}Turn ${turns}] 已过滤工具前文本里的内部历史回放占位文本`);
         }
         Logger.info(`[${this.sessionLabel}Turn ${turns}] AI文本: ${ConversationRunner.truncateForLog(visiblePrelude, 300)}`);
-        const shouldSurfacePrelude = this.shouldSurfaceToolPrelude(visiblePrelude);
+        const shouldSurfacePrelude = this.shouldSurfaceToolPrelude(visiblePrelude, tide);
         if (callbacks?.onAssistantText && shouldSurfacePrelude) {
           await callbacks.onAssistantText(visiblePrelude);
         } else if (!callbacks?.onAssistantText && callbacks?.onThinking && shouldSurfacePrelude) {
@@ -1866,7 +1875,7 @@ export class ConversationRunner {
     return null;
   }
 
-  private shouldSurfaceToolPrelude(content: string): boolean {
+  private shouldSurfaceToolPrelude(content: string, tide: boolean): boolean {
     const text = content.trim();
     if (!text) return false;
     if (text.length > MAX_VISIBLE_TOOL_PRELUDE_CHARS) return false;
@@ -1878,7 +1887,10 @@ export class ConversationRunner {
     if (/^\s*#{1,6}\s/m.test(text) || /^\s*\|.+\|\s*$/m.test(text)) return false;
     if (TOOL_PRELUDE_INTERNAL_PATTERNS.some(pattern => pattern.test(text))) return false;
 
-    return TOOL_PRELUDE_PROGRESS_PATTERN.test(text);
+    // A small closed set of acknowledgements. Do not admit free-form reasoning
+    // after an acknowledgement, even when it starts on the same line.
+    return TOOL_PRELUDE_PROGRESS_PATTERN.test(text)
+      || (tide && /^(?:嗯，)?我(?:看一下|看看|查一下|查查|对一下|核对一下|试一下|试试)[。！.…]?$/.test(text));
   }
 
   private buildDuplicateOutboundHint(content: string): Message {

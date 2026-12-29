@@ -103,6 +103,7 @@ for (const promptPath of [
   'prompts/transient/plan-status.md',
   'prompts/transient/runner-duplicate-outbound.md',
   'prompts/transient/runner-empty-max-tokens.md',
+  'prompts/transient/tide-conversation.md',
   'prompts/transient/orchestration-initial-complex.md',
   'prompts/transient/orchestration-initial-simple.md',
   'prompts/transient/orchestration-explicit-plan-request.md',

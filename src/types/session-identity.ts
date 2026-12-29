@@ -34,6 +34,8 @@ export interface MessageEnvelope {
    * 它决定这一轮要不要告诉模型「对方看不到你这台机器」—— 见 bot-call-hint.ts。
    */
   dispatchedAsTool?: boolean;
+  /** Presentation only. Never copy into identity snapshots or authorization. */
+  conversationStyle?: 'tide-v1';
   permissionsSource?: string;
   deviceOwnerUserId?: string;
   deviceOwnerSource?: string;

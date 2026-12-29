@@ -120,6 +120,12 @@ export function createCatsCoMessageEnvelope(input: CatsCoEnvelopeInput): Message
   // —— 它会改变回答的语气和交付方式，同样不该由客户端自报。
   const dispatchedAsTool = isCanonicalTrusted
     && (metadata?.catsco_bot_call === true || metadata?.catsco_bot_call === 'true');
+  const personalTide = isCanonicalTrusted && !dispatchedAsTool && permissions?.replay !== true
+    // Personal tasks are two-member groups, verified by the server.
+    && topicType !== 'unknown' && canonicalTopicType === topicType
+    && actor?.account_type === 'human' && sameCatsCoUserId(canonicalActorId, senderId)
+    && sameCatsCoUserId(canonicalAgentId, safeString(input.botUid))
+    && catscoIdentity?.conversation_style === 'tide-v1';
   const route = createSessionRoute({
     source: 'catscompany',
     topicId,
@@ -151,6 +157,7 @@ export function createCatsCoMessageEnvelope(input: CatsCoEnvelopeInput): Message
     actorUserId,
     botSessionId,
     dispatchedAsTool,
+    ...(personalTide ? { conversationStyle: 'tide-v1' as const } : {}),
     agentId,
     agentBodyId,
     channelSeq,

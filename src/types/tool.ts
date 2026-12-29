@@ -212,6 +212,8 @@ export interface SendFileResult {
  * 飞书、CatsCompany 等平台共用此接口，chatId 对应各平台的会话标识。
  */
 export interface ChannelCallbacks {
+  /** Live personal chat style, scoped to this delivery. */
+  conversationStyle?: 'tide-v1';
   /** 当前会话的 chatId（飞书 chatId / CatsCompany topic） */
   chatId: string;
   /** 发送文本消息 */

@@ -139,6 +139,36 @@ function createMockAI(responses: ChatResponse[]) {
   };
 }
 
+test('Tide style is request-only and only admits a closed set of short tool preludes', async () => {
+  for (const [style, phrase, visible] of [
+    [true, '我看一下。', true], [false, '我看一下。', false], [true, '嗯，我试试。', true],
+    [true, '我看一下。\n内部草稿', false], [true, '我看一下。debug', false],
+  ] as const) {
+    const mock = createMockAI([
+      { ...makeToolResponse(makeToolCall('call_1', 'lookup', {})), content: phrase },
+      makeFinalResponse('我喜欢海面上那条亮边。'),
+    ]);
+    const runner = new ConversationRunner(mock.aiService,
+      new MockToolExecutor([{ name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } }],
+        { lookup: 'ok' }), {
+        stream: false, toolExecutionContext: { surface: 'catscompany', channel: {
+          conversationStyle: style ? 'tide-v1' : undefined, chatId: 'grp_80',
+          reply: async () => {}, sendFile: async () => {},
+        } },
+      });
+    const messages: Message[] = [{ role: 'user', content: '看看天空' }];
+    const sent: string[] = [];
+    await runner.run(messages, { onAssistantText: text => { sent.push(text); } });
+    assert.deepEqual(sent, visible ? [phrase] : []);
+    const requests = mock.getReceivedMessages();
+    assert.equal(requests.length, 2);
+    for (const request of requests) {
+      assert.equal(request.filter(m => m.role === 'system' && String(m.content).includes('晴间私聊')).length, style ? 1 : 0);
+    }
+    assert.doesNotMatch(JSON.stringify(messages), /晴间私聊/);
+  }
+});
+
 test('runner exposes assistant text before tool calls separately from working status', async () => {
   const responses = [
     {
