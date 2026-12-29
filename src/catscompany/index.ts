@@ -22,7 +22,9 @@ import { extractCatsCoDeviceGrants } from './device-grants';
 import { extractCatsCoDeviceSelection } from './device-selection';
 import { buildTargetRoutes, extractCatsCoRuntimeContext } from './runtime-context';
 import { extractCatsCoSkillConnectorGrants, mergeSkillConnectorGrants } from './skill-connector-grants';
-import { MessageSessionManager } from '../core/message-session-manager';
+import { MessageSessionManager, type SessionKeyInput } from '../core/message-session-manager';
+import { pullCloudConversationModelSelection, type CloudConversationModelSelection } from '../bot-definition/cloud-client';
+import { buildConversationModelServices, conversationTopicIdFromEnvelope, sessionModelConfigSignature, shouldApplyConversationModelSelection } from './session-model';
 import {
   LocalControlServer,
   resolveLocalControlEnvConfig,
@@ -64,6 +66,7 @@ import {
   type InterruptedTurnRemoteTarget,
 } from '../core/interrupted-turn-recovery';
 import {
+  AgentSession,
   AgentServices,
   BUSY_MESSAGE,
   type DurableRemoteContextEntry,
@@ -199,6 +202,7 @@ interface QueuedMessage {
   transcriptInputIds?: string[];
   approvalInput?: CurrentUserApprovalInput;
   topic: string;
+  conversationTopicId?: string;
   senderId: string;
   seq: number;
   executionScope: ParsedCatsMessage['executionScope'];
@@ -877,6 +881,8 @@ export class CatsCompanyBot {
   private readonly localControlConfig?: CatsCompanyConfig['localControl'];
   private readonly watchBranchAutoStartConfigPath?: string;
   private readonly watchBranchProbeConfigPath?: string;
+  private readonly modelApiKey?: string;
+  private readonly modelServerUrl: string;
   private watchBranchAutoStartRules: WatchBranchAutoStartRule[] = [];
   private watchBranchProbes: WatchBranchProbeTemplate[] = [];
   private sessionWatchDeviceContexts?: Map<string, SessionWatchDeviceContextEntry> = new Map();
@@ -891,6 +897,8 @@ export class CatsCompanyBot {
     this.localControlConfig = config.localControl;
     this.watchBranchAutoStartConfigPath = config.watchBranchAutoStartConfigPath;
     this.watchBranchProbeConfigPath = config.watchBranchProbeConfigPath;
+    this.modelApiKey = config.apiKey;
+    this.modelServerUrl = config.serverUrl;
     this.botUid = String(config.botUid || '').trim() || null;
     const runtimeRole: CatsCompanyRuntimeRole = config.runtimeRole === 'desktop' ? 'desktop' : 'server';
     const deviceCapabilities = capabilitiesForCatsCompanyRuntimeRole(runtimeRole);
@@ -2484,6 +2492,83 @@ export class CatsCompanyBot {
     );
   }
 
+  private async loadConversationModelSelection(
+    topicId: string,
+  ): Promise<CloudConversationModelSelection | undefined> {
+    const botId = String(this.botUid || '').trim();
+    const apiKey = String(this.modelApiKey || '').trim();
+    if (!botId || !apiKey || !topicId) return undefined;
+    try {
+      return await pullCloudConversationModelSelection({
+        botId,
+        topicId,
+        auth: {
+          apiKey,
+          httpBaseUrl: this.bot.getHttpBaseUrl(),
+          serverUrl: this.modelServerUrl,
+          botUid: botId,
+        },
+        timeoutMs: 3000,
+      });
+    } catch (error) {
+      Logger.warning(
+        `[CatsCompany] 会话模型读取失败，保持当前模型: topic=${topicId} `
+        + `${error instanceof Error ? error.message : String(error)}`,
+      );
+      return undefined;
+    }
+  }
+
+  /**
+   * Applies the cloud conversation model at an episode boundary. The session
+   * is rebuilt only when idle; a busy turn or active subagent keeps the current
+   * model and the next episode retries.
+   */
+  private async prepareSessionForTurn(
+    sessionInput: SessionKeyInput,
+    conversationTopicId: string,
+    existingSession?: AgentSession,
+  ): Promise<AgentSession | undefined> {
+    if (!this.sessionManager || !conversationTopicId) return existingSession;
+    const selection = await this.loadConversationModelSelection(conversationTopicId);
+    if (!selection) return existingSession;
+    let desiredServices: AgentServices;
+    if (shouldApplyConversationModelSelection(selection)) {
+      const built = buildConversationModelServices(this.agentServices, selection.selection);
+      if (!built) {
+        Logger.warning(
+          `[CatsCompany] 会话模型不受支持，保持当前模型: topic=${conversationTopicId} `
+          + `model=${selection.selection.modelId}`,
+        );
+        return existingSession;
+      }
+      desiredServices = built;
+    } else {
+      if (selection.conversationBindingUnavailable) {
+        Logger.info(`[CatsCompany] 会话模型绑定不可用，回退 bot 默认模型: topic=${conversationTopicId}`);
+      }
+      desiredServices = this.agentServices;
+    }
+    const desiredSignature = sessionModelConfigSignature(desiredServices.aiService.getConfig());
+    if (!existingSession) {
+      return this.sessionManager.getOrCreateWithServices(sessionInput, desiredServices);
+    }
+    const currentSignature = sessionModelConfigSignature(existingSession.getAiService().getConfig());
+    if (currentSignature === desiredSignature) return existingSession;
+    const result = await this.sessionManager.replaceSessionWithServicesIfIdle(sessionInput, desiredServices);
+    if (result.replaced) {
+      const activeModel = selection.selection?.modelId
+        || String(desiredServices.aiService.getConfig().model || '');
+      Logger.info(
+        `[CatsCompany] 会话模型已切换到 ${activeModel}，topic=${conversationTopicId} `
+        + `revision=${selection.conversationRevision}`,
+      );
+    } else if (result.session.isBusy()) {
+      Logger.info(`[CatsCompany] 会话正忙，模型切换延后到下一个 episode: topic=${conversationTopicId}`);
+    }
+    return result.session;
+  }
+
   private async processParsedMessage(msg: ParsedCatsMessage, key: string): Promise<void> {
     if (!isClearCommand(msg.text)) return this.processSessionMessage(msg, key);
 
@@ -2538,6 +2623,7 @@ export class CatsCompanyBot {
     const entryStopGeneration = this.getSessionStopGeneration(key);
     const nativeFeishuTrigger = shouldHydrateCatsCompanyGroupContext(msg);
     const sessionRoute = msg.envelope ? createCatsCoSessionRoute(msg.envelope) : undefined;
+    const conversationTopicId = conversationTopicIdFromEnvelope(msg.envelope);
     const messageFiles = msg.files && msg.files.length > 0 ? msg.files : (msg.file ? [msg.file] : []);
     const hasPendingAttachments = (this.pendingAttachments.get(key)?.length || 0) > 0;
     if (isCatsCompanyPassiveAcknowledgement(msg.text) && messageFiles.length === 0 && !hasPendingAttachments) {
@@ -2586,7 +2672,7 @@ export class CatsCompanyBot {
         return;
       }
     }
-    const session = this.sessionManager.getOrCreate(sessionRoute && sessionRoute.sessionKey === key ? sessionRoute : key);
+    let session = this.sessionManager.getOrCreate(sessionRoute && sessionRoute.sessionKey === key ? sessionRoute : key);
 
     // 处理斜杠命令
     if (typeof msg.text === 'string' && msg.text.startsWith('/')) {
@@ -2760,6 +2846,19 @@ export class CatsCompanyBot {
     // download / hydration): if destroy() started meanwhile, drop this turn and
     // never enter the model path (review 2026-08-05).
     if (this.shuttingDown) return;
+    if (!session.isBusy?.() && !this.sessionExecutionReservations?.has(key)) {
+      const syncedSession = await this.prepareSessionForTurn(
+        sessionRoute && sessionRoute.sessionKey === key ? sessionRoute : key,
+        conversationTopicId,
+        session,
+      );
+      if (syncedSession) session = syncedSession;
+      if (
+        this.shuttingDown
+        || entryClearGeneration !== this.getSessionClearGeneration(key)
+        || entryStopGeneration !== this.getSessionStopGeneration(key)
+      ) return;
+    }
 
     if (!this.tryReserveSessionExecution(key, session)) {
       const queue = this.messageQueue.get(key) ?? [];
@@ -2768,6 +2867,7 @@ export class CatsCompanyBot {
         transcriptInputIds,
         approvalInput: currentUserApprovalInputFromCatsMessage(msg),
         topic: msg.topic,
+        conversationTopicId,
         senderId: msg.senderId,
         seq: msg.seq,
         executionScope: msg.executionScope,
@@ -3449,7 +3549,16 @@ export class CatsCompanyBot {
       || this.sessionForkController?.isLocked(sessionKey)) return;
     // The session was claimed by resumeOneInterruptedTurn() before any
     // user-visible side effect; this only runs the turn.
-    const session = this.sessionManager.getOrCreate(sessionKey);
+    let session = this.sessionManager.getOrCreate(sessionKey);
+    {
+      const synced = await this.prepareSessionForTurn(sessionKey, topic, session);
+      if (synced) session = synced;
+      if (
+        this.shuttingDown
+        || clearGeneration !== this.getSessionClearGeneration(sessionKey)
+        || stopGeneration !== this.getSessionStopGeneration(sessionKey)
+      ) return;
+    }
     // A resume is a real turn, so it needs its own run. It used to run with no
     // ActiveConversationTask at all: the platform then kept whatever terminal
     // the previous process published (stale) for the whole resume, so the user
@@ -4059,7 +4168,15 @@ export class CatsCompanyBot {
       return;
     }
 
-    const session = this.sessionManager.getOrCreate(sessionKey);
+    let session = this.sessionManager.getOrCreate(sessionKey);
+    if (!session.isBusy?.()) {
+      const synced = await this.prepareSessionForTurn(sessionKey, topic, session);
+      if (synced) session = synced;
+      if (
+        clearGeneration !== this.getSessionClearGeneration(sessionKey)
+        || stopGeneration !== this.getSessionStopGeneration(sessionKey)
+      ) return;
+    }
 
     this.registerSubAgentPlatformCallbacks(sessionKey, topic, senderId, executionScope, clearGeneration, stopGeneration);
 
@@ -5476,7 +5593,7 @@ export class CatsCompanyBot {
       return;
     }
 
-    const session = this.sessionManager.getOrCreate(sessionKey);
+    let session = this.sessionManager.getOrCreate(sessionKey);
     const suppressSubAgentFinalResponse = msg.source === 'subagent_feedback'
       && queuedResultObservationHandling !== 'notify'
       && shouldSuppressSubAgentObservationReply(msg.userMessage as string);
@@ -5531,6 +5648,22 @@ export class CatsCompanyBot {
         return;
       }
       msg.userMessage = prompt;
+    }
+    if (!session.isBusy?.() && !this.sessionExecutionReservations?.has(sessionKey)) {
+      const syncedSession = await this.prepareSessionForTurn(
+        sessionKey,
+        msg.conversationTopicId || msg.topic,
+        session,
+      );
+      if (syncedSession) session = syncedSession;
+      if (this.shuttingDown) return;
+      if (
+        clearGeneration !== this.getSessionClearGeneration(sessionKey)
+        || stopGeneration !== this.getSessionStopGeneration(sessionKey)
+      ) {
+        await this.drainMessageQueue(sessionKey);
+        return;
+      }
     }
     if (msg.ecsReceipt && session.isCreditTaskPaused?.()) {
       this.scheduleEcsReceiptRetry(sessionKey, msg);
@@ -7385,7 +7518,14 @@ export class CatsCompanyBot {
         }
       }
 
-      const session = this.sessionManager.getOrCreate(sessionKey);
+      const existingSession = this.sessionManager.peek?.(sessionKey)
+        ?? this.sessionManager.get?.(sessionKey)
+        ?? undefined;
+      const syncedSession = await this.prepareSessionForTurn(sessionKey, topic, existingSession);
+      const session = syncedSession ?? this.sessionManager.getOrCreate(sessionKey);
+      if (this.shuttingDown) {
+        return { status: 'deferred', reason: 'not_operational' };
+      }
       if (!this.tryReserveSessionExecution(sessionKey, session)) {
         return { status: 'deferred', reason: 'execution_reserved' };
       }

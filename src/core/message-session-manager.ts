@@ -31,6 +31,7 @@ export class MessageSessionManager {
   private sessions = new Map<string, AgentSession>();
   private receiptLoggers = new Map<string, { logger: SessionTurnLogger; lastActiveAt: number }>();
   private destroying = new Set<string>();
+  private replacements = new Map<string, Promise<void>>();
   private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private ttl: number;
   private contextInjector: ((session: AgentSession) => void) | null = null;
@@ -105,26 +106,91 @@ export class MessageSessionManager {
     const { key, route } = this.normalizeSessionInput(input);
     let session = this.sessions.get(key);
     if (!session) {
-      session = new AgentSession(key, this.agentServices, this.sessionType, route, this.receiptLoggers.get(key)?.logger);
-      if (this.systemPromptProviderFactory) {
-        session.setSystemPromptProvider(composeSessionSystemPromptProvider(
-          this.systemPromptProviderFactory(key),
-          { sessionKey: key, sessionType: this.sessionType },
-        ));
-      }
-      if (this.skillReloadHandler) {
-        session.setSkillReloadHandler(this.skillReloadHandler);
-      }
-      session.restoreFromStore();
-      if (this.contextInjector) {
-        this.contextInjector(session);
-      }
-      this.sessions.set(key, session);
-      this.receiptLoggers.delete(key);
-      session.runWithLogContext(() => Logger.info(`新建会话: ${key}`));
+      session = this.createSession(key, route, this.agentServices);
     }
-
     session.lastActiveAt = Date.now();
+    return session;
+  }
+
+  /**
+   * Gets or creates a session with explicit services (used for a per-session
+   * model override before the first turn).
+   */
+  getOrCreateWithServices(input: SessionKeyInput, services: AgentServices): AgentSession {
+    const { key, route } = this.normalizeSessionInput(input);
+    let session = this.sessions.get(key);
+    if (!session) {
+      session = this.createSession(key, route, services);
+    }
+    session.lastActiveAt = Date.now();
+    return session;
+  }
+
+  /**
+   * Rebuilds an idle session with different model services. Running turns and
+   * active subagents are never interrupted: callers keep the existing session
+   * and retry at the next episode boundary.
+   */
+  async replaceSessionWithServicesIfIdle(
+    input: SessionKeyInput,
+    services: AgentServices,
+  ): Promise<{ session: AgentSession; replaced: boolean }> {
+    const { key, route } = this.normalizeSessionInput(input);
+    const previousReplacement = this.replacements.get(key);
+    if (previousReplacement) {
+      await previousReplacement.catch(() => undefined);
+    }
+    const existing = this.sessions.get(key);
+    if (!existing) {
+      const session = this.getOrCreateWithServices(input, services);
+      return { session, replaced: false };
+    }
+    if (this.destroying.has(key) || SubAgentManager.getInstance().hasActiveForParent(key)) {
+      existing.lastActiveAt = Date.now();
+      return { session: existing, replaced: false };
+    }
+    let release!: () => void;
+    const replacement = new Promise<void>(resolve => { release = resolve; });
+    this.replacements.set(key, replacement);
+    this.destroying.add(key);
+    try {
+      const prepared = await existing.prepareForModelSwap();
+      if (!prepared) {
+        existing.lastActiveAt = Date.now();
+        return { session: existing, replaced: false };
+      }
+      const next = this.createSession(key, route, services);
+      next.lastActiveAt = Date.now();
+      return { session: next, replaced: true };
+    } catch (error) {
+      existing.restoreFromStore();
+      Logger.warning(`会话 ${key} 模型切换重建失败，保持原会话: ${error}`);
+      return { session: existing, replaced: false };
+    } finally {
+      this.destroying.delete(key);
+      release();
+      if (this.replacements.get(key) === replacement) this.replacements.delete(key);
+    }
+  }
+
+  private createSession(key: string, route: SessionRoute | undefined, services: AgentServices): AgentSession {
+    const session = new AgentSession(key, services, this.sessionType, route, this.receiptLoggers.get(key)?.logger);
+    if (this.systemPromptProviderFactory) {
+      session.setSystemPromptProvider(composeSessionSystemPromptProvider(
+        this.systemPromptProviderFactory(key),
+        { sessionKey: key, sessionType: this.sessionType },
+      ));
+    }
+    if (this.skillReloadHandler) {
+      session.setSkillReloadHandler(this.skillReloadHandler);
+    }
+    session.restoreFromStore();
+    if (this.contextInjector) {
+      this.contextInjector(session);
+    }
+    this.sessions.set(key, session);
+    this.receiptLoggers.delete(key);
+    session.runWithLogContext(() => Logger.info(`新建会话: ${key}`));
     return session;
   }
 

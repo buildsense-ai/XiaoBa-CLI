@@ -14,6 +14,10 @@ import {
 } from './types';
 
 const CLOUD_MODEL_REQUEST_TIMEOUT_MS = 10_000;
+function resolveCloudRequestTimeoutMs(options: { timeoutMs?: number }): number {
+  const configured = Number(options.timeoutMs);
+  return Number.isFinite(configured) && configured > 0 ? configured : CLOUD_MODEL_REQUEST_TIMEOUT_MS;
+}
 
 export interface CloudBotModelSelection {
   /** Missing means catalog for compatibility with selections created by older callers. */
@@ -32,6 +36,16 @@ export interface CloudBotModelSelection {
   definition?: CloudBotDefinition;
 }
 
+export interface CloudConversationModelSelection {
+  topicId: string;
+  source: 'conversation' | 'bot';
+  sessionModelSwitchingEnabled: boolean;
+  conversationOverride: boolean;
+  conversationRevision: number;
+  selection?: CloudBotModelSelection;
+  conversationBindingUnavailable?: boolean;
+}
+
 export interface CloudBotDefinitionSnapshot {
   configured: boolean;
   revision: number;
@@ -43,6 +57,8 @@ export interface CloudBotModelClientOptions {
   botId: string;
   auth: CatsCoAuthSnapshot;
   fetchImpl?: typeof fetch;
+  /** Per-request timeout override; turn-boundary lookups use a shorter budget. */
+  timeoutMs?: number;
 }
 
 export interface DefaultPromptSnapshotInput {
@@ -97,9 +113,70 @@ export async function pullLegacyCloudBotModelSelection(
   const response = await cloudModelRequest(options, 'GET', '/api/bot/model-config');
   if (response === undefined) return undefined;
   const responseBotId = String(response?.uid ?? '').trim();
+  if (responseBotId !== String(options.botId).trim()) {
+    throw new Error('CatsCo cloud returned an invalid bot model configuration.');
+  }
+  return parseCloudBotModelSelectionResponse(response);
+}
+
+/**
+ * Reads the per-session model for one conversation topic. New control planes
+ * answer with the conversation binding or bot fallback; older servers return
+ * 404/405/501, in which case this falls back to the legacy bot model config.
+ */
+export async function pullCloudConversationModelSelection(
+  options: CloudBotModelClientOptions & { topicId: string },
+): Promise<CloudConversationModelSelection | undefined> {
+  const topicId = String(options.topicId || '').trim();
+  if (!topicId) return undefined;
+  const response = await cloudModelRequest(
+    options,
+    'GET',
+    `/api/bot/conversation-model?topic_id=${encodeURIComponent(topicId)}`,
+  );
+  if (response === undefined) {
+    const legacySelection = await pullLegacyCloudBotModelSelection(options);
+    if (!legacySelection) return undefined;
+    return {
+      topicId,
+      source: 'bot',
+      sessionModelSwitchingEnabled: false,
+      conversationOverride: false,
+      conversationRevision: 0,
+      selection: legacySelection,
+    };
+  }
+  const responseBotId = String(response?.uid ?? '').trim();
+  if (responseBotId !== String(options.botId).trim()) {
+    throw new Error('CatsCo cloud returned an invalid conversation model identity.');
+  }
+  const responseTopicId = String(response?.topic_id ?? '').trim();
+  if (responseTopicId && responseTopicId !== topicId) {
+    throw new Error('CatsCo cloud returned an invalid conversation model topic.');
+  }
+  const conversationRevision = Number(response?.conversation_revision ?? 0);
+  if (!Number.isInteger(conversationRevision) || conversationRevision < 0) {
+    throw new Error('CatsCo cloud returned an invalid conversation model revision.');
+  }
+  const source = response?.source === 'conversation' ? 'conversation' : 'bot';
+  const selection = parseCloudBotModelSelectionResponse(response);
+  return {
+    topicId,
+    source,
+    sessionModelSwitchingEnabled: response?.session_model_switching_enabled === true,
+    conversationOverride: response?.conversation_override === true || source === 'conversation',
+    conversationRevision,
+    ...(selection ? { selection } : {}),
+    ...(response?.conversation_binding_unavailable === true
+      ? { conversationBindingUnavailable: true }
+      : {}),
+  };
+}
+
+function parseCloudBotModelSelectionResponse(response: any): CloudBotModelSelection | undefined {
   const modelId = String(response?.desired?.model_id || '').trim();
   const revision = Number(response?.desired?.revision);
-  if (responseBotId !== String(options.botId).trim() || !modelId || !Number.isInteger(revision) || revision < 0) {
+  if (!modelId || !Number.isInteger(revision) || revision < 0) {
     throw new Error('CatsCo cloud returned an invalid bot model configuration.');
   }
   if (response?.configured !== true) {
@@ -478,7 +555,7 @@ async function cloudDefinitionRequest(
   if (!credential || !httpBaseUrl) return undefined;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), CLOUD_MODEL_REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), resolveCloudRequestTimeoutMs(options));
   try {
     const response = await (options.fetchImpl ?? fetch)(`${httpBaseUrl}${apiPath}`, {
       method,
@@ -521,7 +598,7 @@ async function cloudModelRequest(
   if (!apiKey || !httpBaseUrl) return undefined;
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), CLOUD_MODEL_REQUEST_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), resolveCloudRequestTimeoutMs(options));
   try {
     const response = await (options.fetchImpl ?? fetch)(`${httpBaseUrl}${apiPath}`, {
       method,
