@@ -1975,6 +1975,48 @@ export class AgentSession {
     return this.busy || this.creditTurnInFlight;
   }
 
+  /** Current AI service, used by the connector to compare/rebuild a session model. */
+  getAiService(): AIService {
+    return this.services.aiService;
+  }
+
+  /**
+   * Persists the current context and detaches callbacks before an idle session
+   * is rebuilt with a different model. Returns false when the swap must be
+   * deferred because the session is busy, has active subagents, or its context
+   * could not be persisted.
+   */
+  async prepareForModelSwap(): Promise<boolean> {
+    if (this.isBusy() || SubAgentManager.getInstance().hasActiveForParent(this.key)) {
+      return false;
+    }
+    return this.withLogContext(async () => {
+      if (this.messages.length > 0) {
+        try {
+          const persistResult = this.lifecycleManager.persistAndClear(this.messages);
+          if (!persistResult.saved) {
+            Logger.warning(`[${this.key}] 模型切换前保存会话失败，保持当前模型`);
+            return false;
+          }
+          this.messages = persistResult.messages;
+        } catch (error) {
+          Logger.error(`[${this.key}] 模型切换前保存会话失败: ${error}`);
+          return false;
+        }
+      }
+      this.lifecycleGeneration++;
+      this.checkpointRevision++;
+      this.turnController.clearMemoryBranches();
+      this.cancelCheckpointCandidate();
+      const subAgentManager = SubAgentManager.getInstance();
+      if (typeof (subAgentManager as any).unregisterEventLogger === 'function') {
+        subAgentManager.unregisterEventLogger(this.key);
+      }
+      subAgentManager.unregisterPlatformCallbacks(this.key);
+      return true;
+    });
+  }
+
   /** Snapshot only: no init, compaction, tool execution, or source mutation. */
   exportForkContext(idMap: Record<string, number>, turnCount?: number, totalTurns?: number): { messages: Message[]; currentDirectory: string } {
     if (this.busy || this.resumeInFlight || SubAgentManager.getInstance().hasActiveForParent(this.key)) {
