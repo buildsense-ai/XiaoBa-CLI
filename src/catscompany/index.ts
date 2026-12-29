@@ -2495,7 +2495,9 @@ export class CatsCompanyBot {
   private async loadConversationModelSelection(
     topicId: string,
   ): Promise<CloudConversationModelSelection | undefined> {
-    const botId = String(this.botUid || '').trim();
+    // The WebSocket handshake reports the bot as `usr<N>`, while the cloud
+    // conversation-model endpoint and its identity check use the numeric UID.
+    const botId = String(this.botUid || '').trim().replace(/^usr(?=\d+$)/i, '');
     const apiKey = String(this.modelApiKey || '').trim();
     if (!botId || !apiKey || !topicId) return undefined;
     try {
