@@ -4,7 +4,10 @@ import {
   attachRetrySummary,
   captureModelErrorDiagnostics,
 } from '../src/utils/model-error-observability';
-import { classifyModelError } from '../src/utils/model-error-classifier';
+import {
+  classifyModelError,
+  MODEL_CONTENT_REVIEW_FALLBACK_MESSAGE,
+} from '../src/utils/model-error-classifier';
 
 const noKnownFlags = {
   isImageSafetyError: false,
@@ -141,6 +144,50 @@ describe('model error observability', () => {
       ...noKnownFlags, isTransient: true,
     });
     assert.equal(outage.category, 'transient');
+  });
+
+  test('passes through server content inspection messages without wrapping', () => {
+    const wrapped = new Error(
+      'API错误 (400): {"error":{"code":"content_policy_violation","message":"当前内容未通过模型服务的内容安全审核，请新开会话后重试。"}}',
+    );
+    const structured = Object.assign(new Error('Request failed with status code 400'), {
+      response: {
+        status: 400,
+        data: {
+          error: {
+            code: 'DataInspectionFailed',
+            message: 'Input text data may contain inappropriate content.',
+          },
+        },
+      },
+    });
+    const wrappedClassified = classifyModelError(wrapped, noKnownFlags);
+    assert.equal(wrappedClassified.category, 'content_review');
+    assert.equal(wrappedClassified.error_code, 'content_review_block');
+    assert.equal(wrappedClassified.confidence, 'high');
+    assert.equal(wrappedClassified.retry_strategy, 'none');
+    assert.equal(
+      wrappedClassified.user_message,
+      '当前内容未通过模型服务的内容安全审核，请新开会话后重试。',
+    );
+
+    const structuredClassified = classifyModelError(structured, noKnownFlags);
+    assert.equal(structuredClassified.category, 'content_review');
+    assert.equal(
+      structuredClassified.user_message,
+      'Input text data may contain inappropriate content.',
+    );
+
+    const fallback = Object.assign(new Error('Request failed with status code 400'), {
+      response: {
+        status: 400,
+        data: { error: { code: 'DataInspectionFailed' } },
+      },
+    });
+    assert.equal(
+      classifyModelError(fallback, noKnownFlags).user_message,
+      MODEL_CONTENT_REVIEW_FALLBACK_MESSAGE,
+    );
   });
 
   test('uses explicit provider evidence for high-confidence causes', () => {

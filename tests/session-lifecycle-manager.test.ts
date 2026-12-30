@@ -1127,6 +1127,25 @@ describe('AgentSession lifecycle', () => {
     assert.equal(result.text, '模型服务暂时不稳定，本次处理未能完成，请稍后继续。');
   });
 
+  test('handleMessage surfaces content inspection rejection as a content review notice', async () => {
+    const { AgentSession } = loadSessionModules();
+    const session = new AgentSession('catscompany:lifecycle-content-review', buildMockServices({
+      aiService: {
+        async chatStream() {
+          throw new Error(
+            'API错误 (400): {"error":{"code":"content_policy_violation","message":"当前内容未通过模型服务的内容安全审核，请新开会话后重试。"}}',
+          );
+        },
+      },
+    }), 'catscompany');
+    session.setSystemPromptProvider(() => 'system prompt');
+
+    const result = await session.handleMessage('continue');
+
+    assert.equal(result.text, '当前内容未通过模型服务的内容安全审核，请新开会话后重试。');
+    assert.doesNotMatch(result.text, /模型服务暂时不稳定/);
+  });
+
   test('handleMessage does not treat unrelated 402 text as relay budget exhaustion', async () => {
     const { AgentSession } = loadSessionModules();
     const session = new AgentSession('catscompany:lifecycle-nonbudget-402', buildMockServices({
