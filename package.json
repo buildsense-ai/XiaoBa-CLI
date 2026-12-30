@@ -78,7 +78,7 @@
     "dotenv": "^17.2.3",
     "electron-updater": "^6.8.3",
     "express": "^5.2.1",
-    "glob": "^10.3.10",
+    "glob": "^14.0.6",
     "gray-matter": "^4.0.3",
     "inquirer": "^8.2.7",
     "ora": "^5.4.1",
