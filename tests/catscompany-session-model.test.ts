@@ -293,6 +293,43 @@ describe('CatsCo conversation session model', () => {
     }), undefined);
   });
 
+  test('retargets a CatsCo relay endpoint to Responses for per-session models', () => {
+    const anthropicBase = fakeServices('minimax-m3', {
+      provider: 'anthropic',
+      openaiApiMode: undefined,
+      apiUrl: 'https://relay.catsco.cn/anthropic',
+    });
+    const built = buildConversationModelServices(anthropicBase, conversationSelection().selection);
+    assert.ok(built);
+    const config = built!.aiService.getConfig();
+    assert.equal(config.apiUrl, 'https://relay.catsco.cn/v1');
+    assert.equal(config.provider, 'openai');
+    assert.equal(config.openaiApiMode, 'responses');
+    assert.equal(config.apiKey, BASE_CONFIG.apiKey);
+    assert.equal(config.catsCoRelay, true);
+
+    const rootBase = fakeServices('minimax-m3', {
+      provider: 'anthropic',
+      openaiApiMode: undefined,
+      apiUrl: 'https://relay.catsco.cn',
+    });
+    assert.equal(
+      buildConversationModelServices(rootBase, conversationSelection().selection)?.aiService.getConfig().apiUrl,
+      'https://relay.catsco.cn/v1',
+    );
+
+    const customBase = fakeServices('custom', {
+      provider: 'anthropic',
+      openaiApiMode: undefined,
+      catsCoRelay: false,
+      apiUrl: 'https://api.example.com/anthropic',
+    });
+    assert.equal(
+      buildConversationModelServices(customBase, conversationSelection().selection)?.aiService.getConfig().apiUrl,
+      'https://api.example.com/anthropic',
+    );
+  });
+
   test('derives the conversation topic id with bot-session suffix and group base', () => {
     assert.equal(conversationTopicIdFromEnvelope({
       topicId: 'p2p_7_43', topicType: 'p2p', actorUserId: 'usr7', botSessionId: undefined,
