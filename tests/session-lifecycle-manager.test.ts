@@ -1133,7 +1133,7 @@ describe('AgentSession lifecycle', () => {
       aiService: {
         async chatStream() {
           throw new Error(
-            'API错误 (400): {"error":{"code":"server_error","message":"Input text data may contain inappropriate content."}}',
+            'API错误 (400): {"error":{"code":"content_policy_violation","message":"当前内容未通过模型服务的内容安全审核，请新开会话后重试。"}}',
           );
         },
       },
@@ -1142,7 +1142,7 @@ describe('AgentSession lifecycle', () => {
 
     const result = await session.handleMessage('continue');
 
-    assert.equal(result.text, '当前内容未通过模型服务的内容安全审核，请调整内容后重试。');
+    assert.equal(result.text, '当前内容未通过模型服务的内容安全审核，请新开会话后重试。');
     assert.doesNotMatch(result.text, /模型服务暂时不稳定/);
   });
 
