@@ -2891,6 +2891,7 @@ export class AgentSession {
   ): string {
     if (
       category === 'image_safety'
+      || category === 'content_review'
       || category === 'image_processing_temporary'
       || category === 'relay_route_denied'
       || category === 'vision_unsupported'

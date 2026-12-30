@@ -4,7 +4,7 @@ import {
   attachRetrySummary,
   captureModelErrorDiagnostics,
 } from '../src/utils/model-error-observability';
-import { classifyModelError } from '../src/utils/model-error-classifier';
+import { classifyModelError, MODEL_CONTENT_REVIEW_MESSAGE } from '../src/utils/model-error-classifier';
 
 const noKnownFlags = {
   isImageSafetyError: false,
@@ -141,6 +141,31 @@ describe('model error observability', () => {
       ...noKnownFlags, isTransient: true,
     });
     assert.equal(outage.category, 'transient');
+  });
+
+  test('classifies provider content inspection failures separately from service instability', () => {
+    const wrapped = new Error(
+      'API错误 (400): {"error":{"code":"server_error","message":"Input text data may contain inappropriate content."}}',
+    );
+    const structured = Object.assign(new Error('Request failed with status code 400'), {
+      response: {
+        status: 400,
+        data: {
+          error: {
+            code: 'DataInspectionFailed',
+            message: 'Input text data may contain inappropriate content.',
+          },
+        },
+      },
+    });
+    for (const error of [wrapped, structured]) {
+      const classified = classifyModelError(error, noKnownFlags);
+      assert.equal(classified.category, 'content_review');
+      assert.equal(classified.error_code, 'content_review_block');
+      assert.equal(classified.confidence, 'high');
+      assert.equal(classified.retry_strategy, 'none');
+      assert.equal(classified.user_message, MODEL_CONTENT_REVIEW_MESSAGE);
+    }
   });
 
   test('uses explicit provider evidence for high-confidence causes', () => {
